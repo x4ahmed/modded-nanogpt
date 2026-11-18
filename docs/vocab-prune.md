@@ -692,3 +692,21 @@ changed besides logs. The maintainer retimes on main and merges at his own numbe
 precomputed table inside the timed window. Ours: same layout, statistics.md files added, title in the
 "Track 1: <what> (<gain>, <% same hardware>)" style. Extra compared with them: tests/, the node
 scripts, figure.py and the diagram.
+
+### Port: 13,184-wide sets from step 965 (2026-11-18, seeds 999-1001)
+
+The closest local setting to the width that would fit an unchunked 8-GPU rank (control 3):
+`--label vocab-prune-m0.10-t2048-xe-from965` (m=0.10 exact part, t=2,048 tail, exact end, prune only
+from step 965). Run after the 8xH100 result; it does not change the PR, which chunks the loss instead.
+Folder `logs/pairs/20261118T161145Z`.
+
+| Seed | Baseline loss / s | Candidate loss / s | Loss delta | Time |
+| --- | --- | --- | --- | --- |
+| 999 | 3.295238 / 858.088 | 3.295091 / 841.788 | -0.000147 | -1.900% |
+| 1000 | 3.295800 / 850.486 | 3.294452 / 837.704 | -0.001348 | -1.503% |
+| 1001 | 3.296003 / 849.607 | 3.293940 / 838.360 | -0.002063 | -1.324% |
+| Mean +/- SD | | | -0.00119 +/- 0.00097 | -1.58 +/- 0.29% (-13.4 s) |
+
+Against the 8,192-wide sets on the same steps (five seeds: +0.00100 / -2.12%, -18.3 s): the wider exact
+part removes the loss cost entirely on the port (all three seeds slightly better than their baseline,
+within run-to-run noise) and gives back about a quarter of the time saving.
