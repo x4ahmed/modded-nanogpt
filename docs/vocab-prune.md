@@ -710,3 +710,10 @@ Folder `logs/pairs/20261118T161145Z`.
 Against the 8,192-wide sets on the same steps (five seeds: +0.00100 / -2.12%, -18.3 s): the wider exact
 part removes the loss cost entirely on the port (all three seeds slightly better than their baseline,
 within run-to-run noise) and gives back about a quarter of the time saving.
+
+### Record PR open (2026-11-16)
+
+[KellerJordan/modded-nanogpt#403](https://github.com/KellerJordan/modded-nanogpt/pull/403), "Track 1:
+Stratified sampled Softmax on the widest steps (-0.53s, -1.32% same hardware, n=18)", from
+x4ahmed:experiment/vocab-prune-h100 at 8cc2da9. Waiting for the maintainer's review and retiming. The
+Notion write-up (all rows and the timeline) is on Transferred Ideas under the same title.
