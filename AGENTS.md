@@ -87,7 +87,7 @@
 - Phase 2 (paired, seed 999; experiment/attnres-last-init): zero-init block AttnRes +0.0369 / +10.5%;
   last-state init +0.0330 / +11.2%. Init explains at most ~0.004 of the regression.
 - Phase 2 ideas (Notion 2026-11-05): AttnRes init (done), vocab pruning (this branch), mHC (not started).
-  Notion "Ideas vs Results" rows: 1-2 AttnRes, 3-6 ranked, 7-9 stratified, 10-11 exact end, 12-13 tail 4096, 14-16 stage gate, 17 per-stage mass, 18 tail power, 19-20 tail draws, 21-22 five seeds (sweep 681-1106, 965-1106), 23-24 controls (fewer steps, GPU-built sets); notes = Setup / Result / Takeaway.
+  Notion (2026-11-18): "Ideas vs Results" Phase 2 = one row per idea (1 AttnRes, 2 stratified 8xH100, green); all vocab rows 3-26 + timeline on Transferred Ideas > Stratified (41c0b758a24e80a0ab8df5673ee7c94f); notes = Setup / Result / Takeaway.
 - Canonical-mask warnings and rebuild time remain part of measured training time.
 
 ## Logging
