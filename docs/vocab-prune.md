@@ -717,3 +717,11 @@ within run-to-run noise) and gives back about a quarter of the time saving.
 Stratified sampled Softmax on the widest steps (-0.53s, -1.32% same hardware, n=18)", from
 x4ahmed:experiment/vocab-prune-h100 at 8cc2da9. Waiting for the maintainer's review and retiming. The
 Notion write-up (all rows and the timeline) is on Transferred Ideas under the same title.
+
+### Mentioned in #404 (2026-11-19)
+
+[KellerJordan/modded-nanogpt#404](https://github.com/KellerJordan/modded-nanogpt/pull/404) (caraxesml, built on
+the open #397, 30.245 s) lists "#403's stratified sampled softmax, ported onto #397" among changes tried and
+not included: -0.29 s, +2.5 millinats, dropped for loss. Run count not given and its logs are not in the PR.
+Not a comment on #403 against master (-0.533 s, +0.62 millinats, n=18). If #397 merges first, #403 has to be
+re-measured on it; at +2.5 millinats it would cost about 116 ms per millinat, under #360's 120-250 ms price.
