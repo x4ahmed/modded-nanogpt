@@ -86,7 +86,7 @@
   kept on its own branch). Gram NS: little total-run potential.
 - Phase 2 (paired, seed 999; experiment/attnres-last-init): zero-init block AttnRes +0.0369 / +10.5%;
   last-state init +0.0330 / +11.2%. Init explains at most ~0.004 of the regression.
-- Phase 2 ideas (Notion 2026-11-05): AttnRes init (done), vocab pruning (this branch), mHC (not started).
+- PHASE 2 CLOSED (user, 2026-11-20): AttnRes init (done), vocab pruning (PR #403 open), mHC (not started). Phase 3 starts in a new chat, routed by need to the agents researcher / engineer / writer (../.claude/agents, procedures ../.claude/skills/speedrun-*, routing ../CLAUDE.md); generic copies in ~/.claude/agents and ~/.claude/skills.
   Notion (2026-11-18): "Ideas vs Results" Phase 2 = one row per idea (1 AttnRes, 2 stratified 8xH100, green); all vocab rows 3-26 + timeline on Transferred Ideas > Stratified (41c0b758a24e80a0ab8df5673ee7c94f); notes = Setup / Result / Takeaway.
 - Canonical-mask warnings and rebuild time remain part of measured training time.
 
