@@ -725,3 +725,9 @@ the open #397, 30.245 s) lists "#403's stratified sampled softmax, ported onto #
 not included: -0.29 s, +2.5 millinats, dropped for loss. Run count not given and its logs are not in the PR.
 Not a comment on #403 against master (-0.533 s, +0.62 millinats, n=18). If #397 merges first, #403 has to be
 re-measured on it; at +2.5 millinats it would cost about 116 ms per millinat, under #360's 120-250 ms price.
+
+Update (2026-11-21, the author's reply to our comment): the port had n=2 (val 3.2817 / 3.2809, 30.462 /
+30.485 s) against #397's n=16 on the same node, within noise; the line was removed from #404. Their port put
+the weight into #397's CPLM LUT CE kernel ([exact ids][sampled tail], w = rest/2048 per 16K-row chunk) but
+left #371's sampled-dW path as is and never ran the kernel tests, so a biased normalizer is possible. Logs are
+gone; they offered the patch. Implied #397 mean on that node ~3.2788: little loss buffer under 3.28 there.
