@@ -3,7 +3,7 @@
 ## Working rules
 - Keep replies short and outcome first. Never omit failed checks or material limits.
 - Preserve the RTX adaptation and unrelated user changes. Do not restore old v1 plans.
-- User permits commits and pushes. Never force-push or move the frozen baseline.
+- User permits commits and pushes; push right after every commit, without asking (2026-11-28). Never force-push or move the frozen baseline. This file (main checkout) is the only live AGENTS.md; the copies in experiment worktrees (../modded-nanogpt-<idea>) go stale by design, idea details live in docs/<idea>.md.
 - Every experiment branches directly from baseline; never stack or merge experiments.
 - PHASE 2 RULE (user, 2026-11-08): every experiment runs as a pair with a fresh baseline run: same
   seed, GPU allocation, environment, data and validation settings. Compare loss AND time only within
