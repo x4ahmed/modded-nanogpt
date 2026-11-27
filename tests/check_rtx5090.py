@@ -16,6 +16,8 @@ import sys
 import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
+# resid_lambdas rows the forward never reads (layer 6 attention: the skip; layer 10: MUDD's mu[8], mu[12]).
+RESID_UNUSED_ROWS = ((6, 0), (10, 0), (10, 1))
 
 
 class Tee:
@@ -34,7 +36,9 @@ class Tee:
 
 
 def configure(args):
-    # Stale debug flags must not turn this into a different execution path.
+    # Stale debug flags must not turn this into a different execution path. This branch's knob stays:
+    # RTX_RESID_GROUPS=G checks the grouped resid lambdas (tools/run_pair.py passes it to this gate).
+    resid_groups = os.environ.get("RTX_RESID_GROUPS")
     for key in list(os.environ):
         if key.startswith("RTX_"):
             del os.environ[key]
@@ -43,10 +47,13 @@ def configure(args):
                       RTX_MICROBATCH_TOKENS="16384", RTX_NGRAM_DIVISOR="32",
                       RTX_VAL_SEQ_LEN=str(args.val_seq_len), RTX_EVAL_CE_SLAB_ROWS="4096",
                       RTX_WARMUP_MICROBATCHES="2", RTX_MIN_HEADROOM_GIB="1.5")
+    if resid_groups:
+        os.environ["RTX_RESID_GROUPS"] = resid_groups
+    return int(resid_groups or "0")
 
 
 def run_check(args):
-    configure(args)
+    resid_groups = configure(args)
     import torch
 
     if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
@@ -71,7 +78,8 @@ def run_check(args):
     finally:
         sys.argv[0] = entry_path
 
-    state = {"reset": False, "updates": 0, "final_loss": None, "memory": False}
+    state = {"reset": False, "updates": 0, "final_loss": None, "memory": False,
+             "resid_param": None, "resid_proof": False, "resid_grad": False}
 
     def finite(label, tensor):
         if tensor is None or not tensor.is_floating_point() or tensor.numel() == 0:
@@ -91,6 +99,8 @@ def run_check(args):
             print0(message, console=console)
             if message == "Resetting model":
                 state["reset"] = True
+            if message == f"RTX_RESID_GROUPS={resid_groups} resid_lambdas=(11,2,{resid_groups})":
+                state["resid_proof"] = True
             if message.startswith(("step:", "final_val_loss=")):
                 match = re.search(r"(?:val_loss:|final_val_loss=)(\S+)", message)
                 if match:
@@ -116,6 +126,20 @@ def run_check(args):
         original_release(accumulator, do_adam)
         for i, param in enumerate(accumulator.params):
             finite(f"accumulated gradient {i}", param.grad)
+        param = state["resid_param"]
+        if resid_groups and do_adam and param is not None:
+            # The grouped backward on the compiled GPU path: one gradient per group, distinct across
+            # groups, and exact zeros on the rows the forward never reads.
+            grad = param.grad
+            if grad is None or tuple(grad.shape) != (11, 2, resid_groups):
+                raise RuntimeError(f"resid_lambdas gradient missing or misshaped: {None if grad is None else tuple(grad.shape)}")
+            grad = grad.float()
+            if resid_groups > 1 and not bool(((grad.amax(-1) - grad.amin(-1)) > 0).any()):
+                raise RuntimeError("resid_lambdas gradient is identical across groups on every row")
+            if any(bool(grad[row].any()) for row in RESID_UNUSED_ROWS):
+                raise RuntimeError("an unused resid_lambdas row got a nonzero gradient")
+            state["resid_grad"] = True
+            print(f"CHECK RESID_GROUPS grad shape=(11,2,{resid_groups}) distinct_groups=yes unused_rows_zero=yes")
 
     trainer.GradAccumulator.release = checked_release
     original_accumulate = trainer.LocalNgramTable.accumulate_grad
@@ -130,6 +154,7 @@ def run_check(args):
     original_step = trainer.Trainer.train_step
 
     def checked_step(instance, step, batches, tables):
+        state["resid_param"] = instance.uncompiled.resid_lambdas
         compiled_model = instance.model
         microbatch = 0
 
@@ -177,6 +202,8 @@ def run_check(args):
     trainer.main()
     if state["updates"] != 2 or state["final_loss"] is None or not state["memory"]:
         raise RuntimeError(f"Incomplete verification: {state}")
+    if resid_groups and not (state["resid_proof"] and state["resid_grad"]):
+        raise RuntimeError(f"RTX_RESID_GROUPS={resid_groups} not verified: {state}")
     print(f"RTX5090_CHECK status=pass updates=2 final_val_loss={state['final_loss']:.6f}")
 
 

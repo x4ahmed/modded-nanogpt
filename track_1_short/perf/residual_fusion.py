@@ -20,7 +20,9 @@ The gains are record #360's measurements; they were not re-measured separately h
 
 Invariants:
   - scale / scale_add take 0-D scalars only: a per-token coefficient (the MUDD layer's mu[k]) keeps plain
-    autograd, since its gradient is not a whole-tensor reduction.
+    autograd, since its gradient is not a whole-tensor reduction. The one exception is a [G] resid lambda
+    (RTX_RESID_GROUPS, experiment/resid-groups): one value per group of D/G channels, its gradient a
+    reduction over the rows and each group's channels, formed from the same reads; p stays 0-D.
   - Forward values are the plain expressions' exactly. The scalar gradients accumulate in fp32, as the
     compiled plain graph does; in eager bf16 they differ from plain autograd, which rounds each
     product to bf16 before summing.
@@ -65,14 +67,68 @@ class _ScaleAddResidual(torch.autograd.Function):
         return grad_rp[0].to(r.dtype), r * grad, grad_rp[1].to(p.dtype), p * grad
 
 
+def _per_group(r: Tensor, x: Tensor) -> Tensor:
+    """r[g] * x over G = r.numel() equal channel groups: r repeated to one value per channel, so the
+    product is elementwise r[g] * x (as r * x for a 0-D r) and the result is a new tensor, not a view."""
+    return x * r.repeat_interleave(x.size(-1) // r.numel())
+
+
+def _group_row_sums(t: Tensor, groups: int) -> Tensor:
+    """[groups, rows]: each row's sum over the channels of each group (for one group, the scalar path's
+    row sums in the same layout)."""
+    return t.unflatten(-1, (groups, -1)).sum(dim=-1).reshape(-1, groups).T
+
+
+def _acc(t: Tensor) -> Tensor:
+    """t in the gradient sums' dtype: fp32 for bf16 / fp32 (as the 0-D path's .float()), fp64 kept (tests)."""
+    return t.to(torch.promote_types(t.dtype, torch.float32))
+
+
+class _ScaleResidualGrouped(torch.autograd.Function):
+    """r[g] * x[..., group g] for a [G] r (RTX_RESID_GROUPS)."""
+    @staticmethod
+    def forward(ctx, r, x):
+        ctx.save_for_backward(r, x)
+        return _per_group(r, x)
+
+    @staticmethod
+    def backward(ctx, grad):
+        r, x = ctx.saved_tensors
+        grad_r = _group_row_sums(_acc(grad) * _acc(x), r.numel()).sum(dim=-1)
+        return grad_r.to(r.dtype), _per_group(r, grad)
+
+
+class _ScaleAddResidualGrouped(torch.autograd.Function):
+    """r[g] * x[..., group g] + p * y for a [G] r and a 0-D p (RTX_RESID_GROUPS)."""
+    @staticmethod
+    def forward(ctx, r, x, p, y):
+        ctx.save_for_backward(r, x, p, y)
+        return _per_group(r, x) + p * y
+
+    @staticmethod
+    def backward(ctx, grad):
+        r, x, p, y = ctx.saved_tensors
+        groups = r.numel()
+        grad_f = _acc(grad)
+        # r's G group sums and p's row sums per row, in one reduction.
+        rows = torch.cat([_group_row_sums(grad_f * _acc(x), groups), (grad_f * _acc(y)).sum(dim=-1).reshape(1, -1)])
+        grad_rp = rows.sum(dim=-1)
+        return grad_rp[:groups].to(r.dtype), _per_group(r, grad), grad_rp[groups].to(p.dtype), p * grad
+
+
 def scale(r: Tensor, x: Tensor) -> Tensor:
-    """r * x, for a 0-D scalar r."""
+    """r * x, for a 0-D scalar r; a [G] r scales G equal channel groups of x (RTX_RESID_GROUPS)."""
+    if r.ndim == 1:
+        return _ScaleResidualGrouped.apply(r, x)
     assert r.ndim == 0
     return _ScaleResidual.apply(r, x)
 
 
 def scale_add(r: Tensor, x: Tensor, p: Tensor, y: Tensor) -> Tensor:
-    """r * x + p * y, for 0-D scalars r and p."""
+    """r * x + p * y, for 0-D scalars r and p; a [G] r scales G equal channel groups of x (RTX_RESID_GROUPS)."""
+    if r.ndim == 1:
+        assert p.ndim == 0
+        return _ScaleAddResidualGrouped.apply(r, x, p, y)
     assert r.ndim == 0 and p.ndim == 0
     return _ScaleAddResidual.apply(r, x, p, y)
 

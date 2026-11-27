@@ -4,7 +4,7 @@
 #   RTX_PREFLIGHT=1 bash run_rtx.sh   memory preflight: warmup + one validation forward, PASS/FAIL, exit
 #   bash run_rtx.sh                   full run
 # Knobs (environment): RTX_MICROBATCH_TOKENS, RTX_NGRAM_DIVISOR, RTX_VAL_SEQ_LEN, RTX_EVAL_CE_SLAB_ROWS,
-# RTX_MAX_STEPS, TRAIN_SEED (track_1_short/portable/config.py).
+# RTX_MAX_STEPS, RTX_RESID_GROUPS, TRAIN_SEED (track_1_short/portable/config.py).
 set -euo pipefail
 cd "$(dirname "$0")"
 export PORTABLE=1
@@ -20,7 +20,7 @@ if [[ "${RTX_WANDB_UPLOAD:-1}" == "1" && "${RTX_PREFLIGHT:-0}" != "1" ]]; then
     upload_args=("$console_log" --entity i-learn --project speedrun)
     [[ -z "${TRAIN_SEED:-}" ]] || upload_args+=(--seed "$TRAIN_SEED")
     [[ -z "$training_commit" ]] || upload_args+=(--training-commit "$training_commit")
-    upload_args+=(--name "baseline-1gpu-seed-${TRAIN_SEED:-unseeded}")
+    upload_args+=(--name "resid-groups-g${RTX_RESID_GROUPS:-0}-1gpu-seed-${TRAIN_SEED:-unseeded}")
     echo "Training finished. Uploading recorded metrics to i-learn/speedrun."
     if ! "$upload_python" tools/upload_wandb.py "${upload_args[@]}"; then
         echo "WARNING: training succeeded but W&B upload failed. Local results are safe: $console_log" >&2

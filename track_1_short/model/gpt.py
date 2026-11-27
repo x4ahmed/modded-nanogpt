@@ -355,7 +355,11 @@ class GPT(nn.Module):
 
         # Per-sublayer residual scaling: [num_layers, 2] where [:,0]=attn, [:,1]=mlp
         # sqrt(1.1) per sublayer so cumulative per-layer scaling is 1.1
-        self.resid_lambdas = nn.Parameter(torch.full((num_layers, 2), 1.1**0.5))
+        # RTX_RESID_GROUPS=G: [num_layers, 2, G], one lambda per group of model_dim / G channels, each
+        # starting at the scalar's value; forward's [G] slices take the grouped residual_fusion path.
+        groups = portable_config.RESID_GROUPS
+        assert groups == 0 or model_dim % groups == 0, "RTX_RESID_GROUPS must divide model_dim"
+        self.resid_lambdas = nn.Parameter(torch.full((num_layers, 2, groups) if groups else (num_layers, 2), 1.1**0.5))
 
         pad = (-num_layers * 2 - 2) % self.world_size
         self.scalars = nn.Parameter(
