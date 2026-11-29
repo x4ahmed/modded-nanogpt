@@ -96,10 +96,22 @@ pair JSON `logs/pairs/20261129T223046Z/seed-999.json`; W&B `baseline-for-hc-delt
 - Which of P2's three extras carried its gain (per-token gains, 4 streams, layers 7-10) is not separable
   from this run. P2's learned writes differed most in layers 0-6 (1.1-2.05x, late 1.05x) and its
   per-token scale grew 3-9x, so the late layers are the least likely source.
-- Not yet seen: the candidate's `HC_DELTA sublayer=` lines and the gate's `CHECK HC_DELTA` line. a gets
-  no gradient while D = 0, so if d stayed near 0 the variant barely left the record's forward.
+- Not yet seen: the gate's `CHECK HC_DELTA` line (`grep -h "CHECK HC_DELTA" logs/pair-hc-delta*.console.txt`).
 
-Next, on the cluster checkout (prints the console log, the proof line, the learned gains, the gate check):
-```bash
-cd ~/speed-run/modded-nanogpt && L=$(python3 -c "import json; print(json.load(open('logs/pairs/20261129T223046Z/seed-999.json'))['candidate']['console_log'])") && echo "$L" && grep -E "RTX_HC_DELTA=1 last_layer|HC_DELTA sublayer=|final_val_loss=" "$L"; grep -h "CHECK HC_DELTA" logs/pair-hc-delta*.console.txt
-```
+### Learned weights (seed 999, candidate)
+From `logs/run-20261129T224708Z-2111401.console.txt` (proof line present; peak allocated 19.99 GiB):
+
+| Sublayer | 0a | 0m | 1a | 1m | 2a | 2m | 3a | 3m | 4m | 5a | 5m | 6m |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| a init | - | +0.75 | -0.75 | +0.75 | -0.75 | +0.75 | -0.75 | +0.75 | -0.75 | +0.75 | -0.75 | +0.75 |
+| a learned | - | +0.9297 | +0.7202 | +1.4700 | +0.8257 | +1.3263 | +0.8781 | +1.2233 | +0.7305 | +0.9296 | -0.2697 | +0.3428 |
+| d learned (init 0) | -0.3112 | -0.5474 | -0.1813 | -0.4242 | -0.0097 | +0.1233 | +0.1688 | +0.6240 | +0.6284 | -0.1516 | +1.4059 | - |
+
+- The mechanism engaged: d left 0 on every write (largest 5m +1.41; 0m, 3m, 4m 0.55-0.63), so the
+  two-stream writes (1 + d, 1 - d) split strongly; at 5m the second stream gets a negative write (-0.41).
+- Reads: 4 of the 5 sites that started at -0.75 flipped positive; 5m kept its sign but shrank to -0.27.
+  1m, 2m and 3m have a > 1, so their read weights ((1 + a) / 2, (1 - a) / 2) leave the 0-1 range (they
+  subtract the other stream). Writes go mostly to one stream early (d < 0, layers 0-2a) and to the other
+  later (d > 0, 2m-4m, 5m).
+- So a learned and used static early split gave only -1.1 mnat (noise-level). Of P2's extras, per-token
+  weights and/or 4 streams are the likelier source of its -6.3 mnat; the late layers stay the least likely.
