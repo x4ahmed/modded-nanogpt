@@ -16,6 +16,15 @@ import sys
 import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
+# RTX_HC_STREAMS (experiment/hc-streams): the model's 17 stream sublayers, 15 of which read the streams.
+HC_SUBLAYERS, HC_READS = 17, 15
+
+
+def hc_proof_line(n):
+    """The startup line train_gpt_rtx.py prints with RTX_HC_STREAMS=n, its parameter count derived here."""
+    params = HC_SUBLAYERS * (n * 768 * 2 * n + 2 + 2 * n)  # hc_phi [17, n, 768, 2n], hc_alpha [17, 2], hc_bias [17, 2n]
+    return (f"RTX_HC_STREAMS={n} hc_sublayers={HC_SUBLAYERS} hc_reads={HC_READS} hc_params={params} "
+            "init=replicate readout=mean h_res=identity")
 
 
 class Tee:
@@ -34,7 +43,9 @@ class Tee:
 
 
 def configure(args):
-    # Stale debug flags must not turn this into a different execution path.
+    # Stale debug flags must not turn this into a different execution path. This branch's knob stays:
+    # RTX_HC_STREAMS=n checks the n-stream model (tools/run_pair.py passes it to this gate).
+    hc_streams = os.environ.get("RTX_HC_STREAMS")
     for key in list(os.environ):
         if key.startswith("RTX_"):
             del os.environ[key]
@@ -43,10 +54,13 @@ def configure(args):
                       RTX_MICROBATCH_TOKENS="16384", RTX_NGRAM_DIVISOR="32",
                       RTX_VAL_SEQ_LEN=str(args.val_seq_len), RTX_EVAL_CE_SLAB_ROWS="4096",
                       RTX_WARMUP_MICROBATCHES="2", RTX_MIN_HEADROOM_GIB="1.5")
+    if hc_streams:
+        os.environ["RTX_HC_STREAMS"] = hc_streams
+    return int(hc_streams or "0")
 
 
 def run_check(args):
-    configure(args)
+    hc_streams = configure(args)
     import torch
 
     if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
@@ -71,7 +85,8 @@ def run_check(args):
     finally:
         sys.argv[0] = entry_path
 
-    state = {"reset": False, "updates": 0, "final_loss": None, "memory": False}
+    state = {"reset": False, "updates": 0, "final_loss": None, "memory": False, "hc_proof": False, "hc_grad": False}
+    hc_model = []  # the uncompiled model, once the first step starts
 
     def finite(label, tensor):
         if tensor is None or not tensor.is_floating_point() or tensor.numel() == 0:
@@ -91,6 +106,8 @@ def run_check(args):
             print0(message, console=console)
             if message == "Resetting model":
                 state["reset"] = True
+            if hc_streams and message == hc_proof_line(hc_streams):
+                state["hc_proof"] = True
             if message.startswith(("step:", "final_val_loss=")):
                 match = re.search(r"(?:val_loss:|final_val_loss=)(\S+)", message)
                 if match:
@@ -116,6 +133,21 @@ def run_check(args):
         original_release(accumulator, do_adam)
         for i, param in enumerate(accumulator.params):
             finite(f"accumulated gradient {i}", param.grad)
+        if hc_streams and do_adam and hc_model:
+            model = hc_model[0]
+            # The stream gates' backward on the compiled GPU path: phi gets a gradient, and the post gates'
+            # gradients differ across streams (the rotating H_pre biases break the symmetry).
+            n = hc_streams
+            bias_grad, phi_grad = model.hc_bias.grad, model.hc_phi.grad
+            if bias_grad is None or phi_grad is None or tuple(bias_grad.shape) != (HC_SUBLAYERS, 2 * n):
+                raise RuntimeError("hc_bias / hc_phi gradient missing or misshaped")
+            post = bias_grad.float()[:, n:]
+            if not bool(((post.amax(-1) - post.amin(-1)) > 0).any()):
+                raise RuntimeError("hc_bias post gradients are identical across streams on every sublayer")
+            if not bool(phi_grad.any()):
+                raise RuntimeError("hc_phi gradient is all zero")
+            state["hc_grad"] = True
+            print(f"CHECK HC_STREAMS grad hc_bias=({HC_SUBLAYERS},{2 * n}) distinct_post=yes phi_nonzero=yes")
 
     trainer.GradAccumulator.release = checked_release
     original_accumulate = trainer.LocalNgramTable.accumulate_grad
@@ -130,6 +162,7 @@ def run_check(args):
     original_step = trainer.Trainer.train_step
 
     def checked_step(instance, step, batches, tables):
+        hc_model[:] = [instance.uncompiled]
         compiled_model = instance.model
         microbatch = 0
 
@@ -177,6 +210,8 @@ def run_check(args):
     trainer.main()
     if state["updates"] != 2 or state["final_loss"] is None or not state["memory"]:
         raise RuntimeError(f"Incomplete verification: {state}")
+    if hc_streams and not (state["hc_proof"] and state["hc_grad"]):
+        raise RuntimeError(f"RTX_HC_STREAMS={hc_streams} not verified: {state}")
     print(f"RTX5090_CHECK status=pass updates=2 final_val_loss={state['final_loss']:.6f}")
 
 

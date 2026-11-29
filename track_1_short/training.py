@@ -106,6 +106,18 @@ class TrainingManager():
             "mlp_bank",
         ]
 
+        if getattr(model, "hc_n", 0):
+            # RTX_HC_STREAMS (experiment/hc-streams): only when the model has the hc_* parameters. hc_bias
+            # as post_lambdas, hc_phi as mudd_w2, hc_alpha as _mudd_gate_scale; next to post_lambdas.
+            self.param_table.update({
+                "hc_bias":  {"optim": "adam", "comms": "replicated", "adam_betas": [0.9, 0.95], "lr_mul": 1.0, "wd_mul": 0.0},
+                "hc_phi":   {"optim": "adam", "comms": "replicated", "adam_betas": [0.9, 0.99], "lr_mul": 0.25},
+                "hc_alpha": {"optim": "adam", "comms": "replicated", "adam_betas": [0.9, 0.99], "lr_mul": 0.1, "wd_mul": 0.0},
+            })
+            for order in (self.scatter_order, self.work_order):
+                at = order.index("post_lambdas") + 1
+                order[at:at] = ["hc_bias", "hc_phi", "hc_alpha"]
+
         self.adam_defaults = adam_defaults = dict(
             lr=0.008,
             eps=1e-10,
