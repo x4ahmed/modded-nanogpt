@@ -106,6 +106,15 @@ class TrainingManager():
             "mlp_bank",
         ]
 
+        if getattr(model, "hc_delta", False):
+            # RTX_HC_DELTA (experiment/hc-delta): only when the model has the hc_delta_* parameters. Both as
+            # post_lambdas, next to it in both orders.
+            hc = ["hc_delta_a", "hc_delta_d"]
+            self.param_table.update({label: dict(self.param_table["post_lambdas"]) for label in hc})
+            for order in (self.scatter_order, self.work_order):
+                at = order.index("post_lambdas") + 1
+                order[at:at] = hc
+
         self.adam_defaults = adam_defaults = dict(
             lr=0.008,
             eps=1e-10,

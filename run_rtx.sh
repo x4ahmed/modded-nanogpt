@@ -4,7 +4,7 @@
 #   RTX_PREFLIGHT=1 bash run_rtx.sh   memory preflight: warmup + one validation forward, PASS/FAIL, exit
 #   bash run_rtx.sh                   full run
 # Knobs (environment): RTX_MICROBATCH_TOKENS, RTX_NGRAM_DIVISOR, RTX_VAL_SEQ_LEN, RTX_EVAL_CE_SLAB_ROWS,
-# RTX_MAX_STEPS, TRAIN_SEED (track_1_short/portable/config.py).
+# RTX_MAX_STEPS, RTX_HC_DELTA (+ _LAST_LAYER, _A_INIT, _D_INIT), TRAIN_SEED (track_1_short/portable/config.py).
 set -euo pipefail
 cd "$(dirname "$0")"
 export PORTABLE=1

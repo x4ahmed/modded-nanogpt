@@ -1,0 +1,75 @@
+# hc-delta: two residual streams in their lean form (Phase 3, P2 follow-up)
+
+Branch `experiment/hc-delta` from `baseline` 5be1ba0, plus the pair runner (5201819) and the gate's
+allocator fix (the gate half of 0e3f8d5). Knob off = the record's code path.
+
+## Why
+The n = 4 probe (`experiment/hc-streams`, docs/hc-streams.md) gave -6.34 mnat at +54.3% time on seed 999,
+with an unfused 4-D stream state. Its learned write gains differed across streams mainly in layers 0-6.
+The researcher's cost model: nearly all of the overhead is memory traffic, and only n = 2, early layers,
+static gains can come near the +2.7% break-even (0.43% per mnat). User, 2026-11-29: build the 2-stream
+variant, as fast as possible; later rounds tune it by knobs (layer range, static vs per-token, a / d init).
+
+## Math
+n = 2 streams without mixing (mHC 2512.24880, H_res = r I, static gains), written as the record's stream
+C = (X1 + X2) / 2 (the model's x, its code and fused kernels unchanged) plus a deviation stream
+D = (X1 - X2) / 2:
+- read, H_pre = ((1 + a) / 2, (1 - a) / 2): the sublayer's norm input is C + a D;
+- write, H_post = (1 + d, 1 - d): C <- r C + y (the record's write), D <- r D + d y, with r the record's
+  resid lambda and y its added term (attention: o_gain carries the post-lambda; MLP: fp8 fold_p, or
+  post_lambda * mlp_out in validation);
+- merge: the mean readout is C, so D is dropped before layer RTX_HC_DELTA_LAST_LAYER + 1.
+Caches, the layer-6 skip and the MUDD gates read C (the mean readout); the x0 / n-gram injections add to
+both streams alike, so to C only. Layer 4's attention row (scale only) also scales D.
+
+Sites at the default last layer 6: reads 0m 1a 1m 2a 2m 3a 3m 4m 5a 5m 6m, writes 0a 0m 1a 1m 2a 2m 3a 3m
+4m 5a 5m (11 each, 22 fp32 parameters). 0a has no read (D = 0), 6m no write (D is dropped after it).
+
+## Knobs (RTX_*, track_1_short/portable/config.py)
+| knob | default | meaning |
+| --- | --- | --- |
+| RTX_HC_DELTA | 0 | 1 = on; 0 = the record (no hc_delta_* parameters, record optimizer table) |
+| RTX_HC_DELTA_LAST_LAYER | 6 | D spans layers 0..L, L in 0-6 (sites per L: 1 3 5 7 8 10 11) |
+| RTX_HC_DELTA_A_INIT | 0.75 | read gains +a, -a, +a, ... (mirrors hc-streams' 0.7 / 0.1 rotation) |
+| RTX_HC_DELTA_D_INIT | 0 | write gains; 0 = the record's forward at init |
+The three settings require RTX_HC_DELTA=1 (config asserts). hc_delta_a / hc_delta_d: Adam as post_lambdas
+(betas 0.9 / 0.95, lr_mul 1, wd 0, replicated), next to it in scatter_order and work_order.
+
+Proof line (startup): `RTX_HC_DELTA=1 last_layer=6 reads=11 writes=11 params=22 init=a+-0.75,d0 static`.
+After the final result, off the clock: one `HC_DELTA sublayer=<s> a=<read gain> d=<write gain>` line
+per live sublayer ('-' where the sublayer has no read or no write).
+
+## Implementation and cost (track_1_short/portable/hc_delta.py, model/gpt.py)
+D is one bf16 [1, T, 768] tensor, carried as (tensor, 0-D scale), so the first write aliases 0a's output
+(no pass) and the 4a row multiplies the scale (no pass). A read is `x + (a s) D` as the norm's input: the
+min-cut partitioner keeps the sum unsaved (CPU probe: one extra saved tensor, the input D), so Inductor
+can fuse it into the norm kernel as one extra tensor read. A write is one `scale_add` (fused residual
+helper; its backward forms the scalar gradients as row sums from the same reads). No 4-D tensors, no
+einsum, no per-token coefficients, no fp32 copies; the port captures no CUDA graphs, so no new slots.
+
+Estimate (not measured): a 16,384-token microbatch tensor is 25.2 MB. Forward ~31-41 extra passes (10
+writes x 2-3, depending on whether Inductor fuses D's write with C's write over the shared y; 11 reads x 1),
+backward ~55-77 (the D gradient chain, d y into y's gradient, the a / d / r row sums). 2.2-3.0 GB per
+microbatch, ~1.4-2.0 ms at ~1.5 TB/s, against the ~41.7 ms average microbatch (837.5 s / 20,060):
+about +3.3-4.8% time, above the +2.7% that -6.34 mnat pays for. Cheaper settings: LAST_LAYER=3 (7 sites,
+~60% of the cost) or 5 (10 sites).
+
+## Tests
+CPU: tests/test_hc_delta.py (31): knobs; knob off builds nothing; the lean form equals an explicit two-
+stream net (H_pre / H_post as above, mean readout, merge) to 1e-12 for random a, d at every last layer,
+with matching a / d gradients; gradcheck; GPT.forward in fp64 (kernels as plain-torch stand-ins) at init
+equals knob off exactly, training and validation; reads and writes in the spec order; one backward: d gets
+a gradient on every site, a exactly 0 while D = 0, the record's parameters the record's gradients; a gets
+gradients once d moves; fullgraph aot_eager traces (toy and the model) equal eager; optimizer table; the
+gate keeps RTX_HC_DELTA* through its RTX_* wipe and sets the trainer's allocator config.
+GPU gate (tests/check_rtx5090.py, run by run_pair.py first): the proof line, and after the first Adam
+update a non-zero hc_delta_d gradient (`CHECK HC_DELTA grad d_nonzero=.../11 a_abs_max=0`).
+
+## Pre-registered rule (researcher, 2026-11-29)
+Seed-999 pair, `python -u tools/run_pair.py --seeds 999 --label hc-delta-early --candidate-env RTX_HC_DELTA=1`.
+- Kill if loss delta > -4 mnat.
+- Go to paired seeds 1000-1003 if loss delta <= -6 mnat AND time% <= 0.43 x |loss delta in mnat|.
+- Between: the user decides.
+
+## Results
+None yet.

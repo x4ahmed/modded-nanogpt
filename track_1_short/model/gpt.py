@@ -26,6 +26,7 @@ from track_1_short.perf.kernels.sampled_cross_entropy import SampledSoftcappedCr
 from track_1_short.perf.kernels.value_embed import value_embed_lookup
 from track_1_short.perf.residual_fusion import rms_norm_with_head, scale, scale_add
 from track_1_short.portable import config as portable_config
+from track_1_short.portable import hc_delta
 from track_1_short.sampled_softmax import SampledLoss
 
 # Layer topology (11 layers). Depth cut from record #360 (ANVIL2): layer 7 is removed whole -- its
@@ -106,6 +107,11 @@ MUDD_GATE_SCALE = 0.1  # the gates' output scale at init; biases are stored pre-
 NUM_MLP_SLOTS = 12
 # MLP hidden size, cut from 4 * 768 = 3072 in record #360.
 MLP_HIDDEN_DIM = 2816
+# RTX_HC_DELTA (experiment/hc-delta, portable/hc_delta.py): the compute sublayers the deviation stream D can
+# span, as (layer, 0 = attention | 1 = MLP), in forward order: 0a 0m 1a 1m 2a 2m 3a 3m 4m 5a 5m 6m. Layer 4's
+# attention row only rescales (D too); layer 6's adds the skip to C only.
+HC_DELTA_SUBLAYERS = tuple((i, kind) for i in range(hc_delta.MAX_LAST_LAYER + 1) for kind in (0, 1)
+                           if (i in ATTN_LAYERS if kind == 0 else i not in NO_MLP_LAYERS))
 
 # Static FP8 scales of the attention projection's input (e4m3, saturates entries beyond |8|) and of
 # its incoming gradient, both from record #360.
@@ -193,6 +199,10 @@ class GPT(nn.Module):
         self.init_misc(model_dim, num_layers)
         self.init_mudd(num_layers, model_dim)
         self.init_mudd_gate(model_dim)
+        # RTX_HC_DELTA: 0 = the record's single residual stream (no hc_delta_* parameters).
+        self.hc_delta = bool(portable_config.HC_DELTA)
+        if self.hc_delta:
+            self.init_hc_delta()
 
         # Auto-label parameters
         for name, param in self.named_parameters():
@@ -464,6 +474,27 @@ class GPT(nn.Module):
         bs_init[1, post_skip_lane].fill_(skip_gate_bias)
         self.mudd_gate_b2 = nn.Parameter(bs_init)
 
+    def init_hc_delta(self):
+        """RTX_HC_DELTA = 1: D in layers 0..RTX_HC_DELTA_LAST_LAYER, a read gain hc_delta_a and a write gain
+        hc_delta_d per site, both fp32 (cast_matrix_weights_bf16 leaves them). Registered after the GPT's own
+        parameters, so the record's keep their relative order (and the replicated Adam flat buffers their
+        relative layout)."""
+        self.hc_delta_last_layer = portable_config.HC_DELTA_LAST_LAYER
+        self.hc_delta_reads, self.hc_delta_writes = hc_delta.sites(HC_DELTA_SUBLAYERS, self.hc_delta_last_layer)
+        # The MLP writes take the record's added term as is: no MUDD layer and no parallel MLP in range.
+        assert self.hc_delta_last_layer < min(PARALLEL_MLP_LAYER, self.num_layers - 1)
+        self.hc_delta_a = nn.Parameter(hc_delta.initial_a(len(self.hc_delta_reads), portable_config.HC_DELTA_A_INIT))
+        self.hc_delta_d = nn.Parameter(torch.full((len(self.hc_delta_writes),), portable_config.HC_DELTA_D_INIT))
+
+    def hc_delta_proof_line(self) -> str:
+        return hc_delta.proof_line(self.hc_delta_last_layer, len(self.hc_delta_reads), len(self.hc_delta_writes),
+                                   self.hc_delta_a.numel() + self.hc_delta_d.numel(),
+                                   portable_config.HC_DELTA_A_INIT, portable_config.HC_DELTA_D_INIT)
+
+    def hc_delta_report_lines(self) -> list[str]:
+        return hc_delta.report_lines(HC_DELTA_SUBLAYERS, self.hc_delta_reads, self.hc_delta_writes,
+                                     self.hc_delta_a, self.hc_delta_d)
+
     def forward_mudd_gate(self, x, id, num_coef):
         x = F.gelu(F.linear(x, self.mudd_gate_w1[id]))
         return (F.linear(x, self.mudd_gate_w2[id, :num_coef]) + self.mudd_gate_b2[id, :num_coef]) * self._mudd_gate_scale.type_as(x)
@@ -598,6 +629,10 @@ class GPT(nn.Module):
         mlp_all = self.mlp_bank.flatten(0, 1).unbind(0)  # 24 tensors of [mlp_hdim, dim]
         mlp_fcs = mlp_all[0::2]    # even indices: c_fc
         mlp_projs = mlp_all[1::2]  # odd indices: c_proj
+        if self.hc_delta:
+            # RTX_HC_DELTA: the deviation stream D = hc_scale * hc_D (portable/hc_delta.py), 0 until the first write.
+            hc_a, hc_d = self.hc_delta_a.unbind(0), self.hc_delta_d.unbind(0)
+            hc_D = hc_scale = None
 
         # ---- Embeddings and input preparation ----
         x = self.embed(input_seq) # embed is synced from lm_head during tied phase by optimizer
@@ -665,12 +700,16 @@ class GPT(nn.Module):
             elif i in NO_ATTN_LAYERS:
                 # No attention sublayer: keep the residual scaling and the x0 / bigram injections.
                 x = self._inject(i, scale(resid_lambdas_attn[i], x), x0, x0_bigram, x0_gates, bigram_gates)
+                if self.hc_delta and i <= self.hc_delta_last_layer:
+                    hc_scale = hc_delta.rescale(hc_scale, resid_lambdas_attn[i])  # D <- r D, on the 0-D scale
             else:
                 ve_gate_head = None  # norm(attn input)[..., :VALUE_EMBED_GATE_CHANNELS], on VALUE_EMBED_GATE_LAYERS
                 if late_attn_in is not None:
                     attn_in_normed, attn_x_f8 = late_attn_in
                 else:
                     attn_in = cache.get(7, x)
+                    if self.hc_delta and (i, 0) in self.hc_delta_reads:
+                        attn_in = hc_delta.read(attn_in, hc_D, hc_scale, hc_a[self.hc_delta_reads[i, 0]])
                     if i in VALUE_EMBED_GATE_LAYERS:
                         attn_in_normed, ve_gate_head = rms_norm_with_head(attn_in, VALUE_EMBED_GATE_CHANNELS)
                     else:
@@ -734,6 +773,9 @@ class GPT(nn.Module):
                     x[..., :self.ngram_dim] = x[..., :self.ngram_dim] + mu[11] * x0_bigram
                 else:
                     x = scale(resid_lambdas_attn[i], x) + attn_out  # attn_out carries post_lambdas_attn[i]
+                    if self.hc_delta and (i, 0) in self.hc_delta_writes:
+                        hc_D, hc_scale = hc_delta.write(hc_D, hc_scale, resid_lambdas_attn[i],
+                                                        hc_d[self.hc_delta_writes[i, 0]], attn_out)
                     x = self._inject(i, x, x0, x0_bigram, x0_gates, bigram_gates)
 
             # process mlp
@@ -742,7 +784,10 @@ class GPT(nn.Module):
                 if i in CACHE_LAYERS:
                     cache[i] = x
                 continue
-            mlp_in = norm(x)
+            if self.hc_delta and (i, 1) in self.hc_delta_reads:
+                mlp_in = norm(hc_delta.read(x, hc_D, hc_scale, hc_a[self.hc_delta_reads[i, 1]]))
+            else:
+                mlp_in = norm(x)
             # fp8 only: the post-lambda is folded into the down-projection scale, so the MLP output
             # already carries it. Not on the MUDD layer, whose post-lambda mu[13] is per-token.
             fold_p = post_lambdas_mlp[i] if use_fp8 and mu is None else None
@@ -759,6 +804,11 @@ class GPT(nn.Module):
                 x = scale(resid_lambdas_mlp[i], x) + mlp_out
             else:
                 x = scale_add(resid_lambdas_mlp[i], x, post_lambdas_mlp[i], mlp_out)
+            if self.hc_delta and (i, 1) in self.hc_delta_writes:
+                # y = the record's added term: mlp_out, times the post-lambda unless fp8 folded it in.
+                hc_gain = hc_d[self.hc_delta_writes[i, 1]]
+                hc_D, hc_scale = hc_delta.write(hc_D, hc_scale, resid_lambdas_mlp[i],
+                                                hc_gain if fold_p is not None else hc_gain * post_lambdas_mlp[i], mlp_out)
             if i == PARALLEL_MLP_LAYER:
                 # Same input and the same post-lambda as the layer's own MLP.
                 k = PARALLEL_MLP_SLOT

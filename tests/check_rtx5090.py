@@ -16,6 +16,17 @@ import sys
 import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
+# RTX_HC_DELTA (experiment/hc-delta): read sites (= write sites) when D spans layers 0..L, indexed by L: the
+# compute sublayers of layers 0..L (0a 0m 1a 1m 2a 2m 3a 3m 4m 5a 5m 6m) minus one.
+HC_DELTA_SITES = (1, 3, 5, 7, 8, 10, 11)
+
+
+def hc_delta_proof_line(env):
+    """The startup line train_gpt_rtx.py prints with RTX_HC_DELTA=1 and env's other RTX_HC_DELTA_* knobs."""
+    last = int(env.get("RTX_HC_DELTA_LAST_LAYER") or "6")
+    a, d = float(env.get("RTX_HC_DELTA_A_INIT") or "0.75"), float(env.get("RTX_HC_DELTA_D_INIT") or "0")
+    n = HC_DELTA_SITES[last]
+    return f"RTX_HC_DELTA=1 last_layer={last} reads={n} writes={n} params={2 * n} init=a+-{a:g},d{d:g} static"
 
 
 class Tee:
@@ -34,7 +45,9 @@ class Tee:
 
 
 def configure(args):
-    # Stale debug flags must not turn this into a different execution path.
+    # Stale debug flags must not turn this into a different execution path. This branch's knobs stay:
+    # RTX_HC_DELTA=1 (and its RTX_HC_DELTA_* settings) checks that model (tools/run_pair.py passes them here).
+    hc_delta = {k: v for k, v in os.environ.items() if k.startswith("RTX_HC_DELTA")}
     for key in list(os.environ):
         if key.startswith("RTX_"):
             del os.environ[key]
@@ -43,15 +56,17 @@ def configure(args):
                       RTX_MICROBATCH_TOKENS="16384", RTX_NGRAM_DIVISOR="32",
                       RTX_VAL_SEQ_LEN=str(args.val_seq_len), RTX_EVAL_CE_SLAB_ROWS="4096",
                       RTX_WARMUP_MICROBATCHES="2", RTX_MIN_HEADROOM_GIB="1.5")
+    os.environ.update(hc_delta)
     # The trainer's allocator setting (top of train_gpt_rtx.py) only takes effect if it is in the
     # environment before CUDA initializes; this gate initializes CUDA (get_device_name) before it imports
     # the trainer, so it sets it here (callers import torch only after configure). Without it the gate
     # measures ~4 GiB of block-splitting slack that the training run (run_rtx.sh) does not have.
     os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+    return os.environ.get("RTX_HC_DELTA") == "1"
 
 
 def run_check(args):
-    configure(args)
+    hc_delta = configure(args)
     import torch
 
     if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
@@ -76,7 +91,8 @@ def run_check(args):
     finally:
         sys.argv[0] = entry_path
 
-    state = {"reset": False, "updates": 0, "final_loss": None, "memory": False}
+    state = {"reset": False, "updates": 0, "final_loss": None, "memory": False, "hc_proof": False, "hc_grad": False}
+    hc_model = []  # the uncompiled model, once the first step starts
 
     def finite(label, tensor):
         if tensor is None or not tensor.is_floating_point() or tensor.numel() == 0:
@@ -96,6 +112,8 @@ def run_check(args):
             print0(message, console=console)
             if message == "Resetting model":
                 state["reset"] = True
+            if hc_delta and message == hc_delta_proof_line(os.environ):
+                state["hc_proof"] = True
             if message.startswith(("step:", "final_val_loss=")):
                 match = re.search(r"(?:val_loss:|final_val_loss=)(\S+)", message)
                 if match:
@@ -121,6 +139,15 @@ def run_check(args):
         original_release(accumulator, do_adam)
         for i, param in enumerate(accumulator.params):
             finite(f"accumulated gradient {i}", param.grad)
+        if hc_delta and do_adam and state["reset"] and hc_model:
+            # The compiled backward reaches the write gains (through the reads' a != 0); the read gains get
+            # a gradient tensor, exactly zero while D = 0 (d = 0 until this first Adam update).
+            a_grad, d_grad = hc_model[0].hc_delta_a.grad, hc_model[0].hc_delta_d.grad
+            if a_grad is None or d_grad is None or not bool(d_grad.any()):
+                raise RuntimeError("hc_delta_a / hc_delta_d gradient missing, or hc_delta_d's all zero")
+            state["hc_grad"] = True
+            print(f"CHECK HC_DELTA grad d_nonzero={int((d_grad != 0).sum())}/{d_grad.numel()} "
+                  f"a_abs_max={a_grad.abs().max().item():.3g}")
 
     trainer.GradAccumulator.release = checked_release
     original_accumulate = trainer.LocalNgramTable.accumulate_grad
@@ -135,6 +162,7 @@ def run_check(args):
     original_step = trainer.Trainer.train_step
 
     def checked_step(instance, step, batches, tables):
+        hc_model[:] = [instance.uncompiled]
         compiled_model = instance.model
         microbatch = 0
 
@@ -182,6 +210,8 @@ def run_check(args):
     trainer.main()
     if state["updates"] != 2 or state["final_loss"] is None or not state["memory"]:
         raise RuntimeError(f"Incomplete verification: {state}")
+    if hc_delta and not (state["hc_proof"] and state["hc_grad"]):
+        raise RuntimeError(f"RTX_HC_DELTA=1 not verified: {state}")
     print(f"RTX5090_CHECK status=pass updates=2 final_val_loss={state['final_loss']:.6f}")
 
 

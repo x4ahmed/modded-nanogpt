@@ -162,6 +162,8 @@ def main():
         ngram_dim=NGRAM_DIM, world_size=1, device=device,
     ).cuda()
     model.cast_matrix_weights_bf16()
+    if model.hc_delta:
+        print0(model.hc_delta_proof_line(), console=True)
     ngram = LocalNgramTable(max_events=schedule.total_steps, device=device)
     # The forward reads the table at the row ids themselves (portable/tables.py): it IS the row cache.
     model.ngram_cache = ngram.table
@@ -321,6 +323,10 @@ def main():
     memory.verdict()
     print0(f"final_val_loss={val_loss.item():.6f} training_time_ms={training_time_ms:.0f} "
            f"peak_memory_allocated={gib(torch.cuda.max_memory_allocated())}", console=True)
+    if uncompiled.hc_delta:
+        # Off the clock: each live sublayer's learned read gain a and write gain d.
+        for line in uncompiled.hc_delta_report_lines():
+            print0(line, console=True)
     flush_log()
     dist.destroy_process_group()
 

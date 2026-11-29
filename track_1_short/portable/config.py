@@ -13,6 +13,11 @@ under PORTABLE and default to values sized for one 32 GB RTX 5090:
   RTX_WARMUP_MICROBATCHES  microbatches per warmup step (default 2: compiles every graph and exercises
                          the accumulation path; the warmup is untimed and its state is discarded).
   RTX_MAX_STEPS          stop after this many optimizer steps (smoke tests); the run then validates.
+  RTX_HC_DELTA           experiment/hc-delta: 0 (default) = the record's one residual stream; 1 = two streams
+                         in the lean form, the record's stream plus a deviation stream D (portable/hc_delta.py).
+                         With 1 only: RTX_HC_DELTA_LAST_LAYER (default 6, range 0-6: D is dropped before the next
+                         layer), RTX_HC_DELTA_A_INIT (default 0.75: read gains +a, -a, +a, ...) and
+                         RTX_HC_DELTA_D_INIT (default 0: write gains; 0 = the record's forward at init).
 """
 import os
 
@@ -28,9 +33,17 @@ VAL_SEQ_LEN = int(os.environ.get("RTX_VAL_SEQ_LEN", "262144"))
 EVAL_CE_SLAB_ROWS = int(os.environ.get("RTX_EVAL_CE_SLAB_ROWS", "4096"))
 WARMUP_MICROBATCHES = int(os.environ.get("RTX_WARMUP_MICROBATCHES", "2"))
 MAX_STEPS = int(os.environ["RTX_MAX_STEPS"]) if os.environ.get("RTX_MAX_STEPS") else None
+HC_DELTA = int(os.environ.get("RTX_HC_DELTA") or "0")
+HC_DELTA_LAST_LAYER = int(os.environ.get("RTX_HC_DELTA_LAST_LAYER") or "6")
+HC_DELTA_A_INIT = float(os.environ.get("RTX_HC_DELTA_A_INIT") or "0.75")
+HC_DELTA_D_INIT = float(os.environ.get("RTX_HC_DELTA_D_INIT") or "0")
 
 assert MICROBATCH_TOKENS % 2048 == 0, "microbatches are whole 2048-token units"
 assert NGRAM_DIVISOR >= 1 and NGRAM_DIVISOR & (NGRAM_DIVISOR - 1) == 0 and NGRAM_DIVISOR <= 2048
 assert VAL_SEQ_LEN % 128 == 0, "validation forwards are whole attention blocks"
 assert EVAL_CE_SLAB_ROWS > 0 and WARMUP_MICROBATCHES >= 1
 assert MAX_STEPS is None or MAX_STEPS >= 1
+assert HC_DELTA in (0, 1), "RTX_HC_DELTA: 0 (off) or 1"
+assert HC_DELTA or not any(os.environ.get(f"RTX_HC_DELTA_{k}") for k in ("LAST_LAYER", "A_INIT", "D_INIT")), \
+    "RTX_HC_DELTA_LAST_LAYER / _A_INIT / _D_INIT need RTX_HC_DELTA=1"
+assert 0 <= HC_DELTA_LAST_LAYER <= 6, "RTX_HC_DELTA_LAST_LAYER: 0-6 (layer 7 has no sublayer; later layers read norm(cache[7]))"
