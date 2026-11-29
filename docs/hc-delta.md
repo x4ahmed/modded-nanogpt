@@ -67,7 +67,8 @@ update a non-zero hc_delta_d gradient (`CHECK HC_DELTA grad d_nonzero=.../11 a_a
 
 ## Pre-registered rule (researcher, 2026-11-29)
 Seed-999 pair, `python -u tools/run_pair.py --seeds 999 --label hc-delta-early --candidate-env RTX_HC_DELTA=1`.
-- Kill if loss delta > -4 mnat.
+- Kill if loss delta >= -2 mnat (gain of 2 mnat or less). Changed from "> -4 mnat" by the user on
+  2026-11-29, before any result, to leave room for tuning rounds (LAST_LAYER, init, cheaper kernels).
 - Go to paired seeds 1000-1003 if loss delta <= -6 mnat AND time% <= 0.43 x |loss delta in mnat|.
 - Between: the user decides.
 
