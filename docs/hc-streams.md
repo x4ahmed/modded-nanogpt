@@ -6,12 +6,18 @@ tells us the real ceiling". Spec: the researcher's (AGENTS.md handoff, 2026-11-2
 (arXiv 2512.24880, eq. 7-8, Table 1), Hyper-Connections (arXiv 2409.19606). cmHC's no-mixing variant is
 assumed to be mHC with H_res = I and dynamic H_pre / H_post (only its abstract was readable).
 
-Status: implemented and CPU-tested. First smoke (85b07c1, 2026-11-29) failed the headroom check: peak
-allocated 22.01 GiB (under the 29.5 stop), reserved 26.23, outside 4.80, headroom 0.32 GiB. Cause: the gate
-initialized CUDA before the trainer set `PYTORCH_ALLOC_CONF=expandable_segments:True`, so the gate (not the
-training run) ran without expandable segments: ~4.2-4.5 GiB of slack on every gate run, the knob off too
-(AttnRes smoke 2026-10-22: 20.01 / 24.48 / 4.79 -> 2.08 GiB; full runs: 19.99 / 20.76 / 4.79 -> 5.81 GiB).
-Fixed in the gate (`configure()` sets it); rerun the smoke. Equivalence check and the pair not yet run.
+Status (2026-11-29): seed-999 pair done, INCONCLUSIVE by the pre-registered rule. Loss -6.336 mnat
+(3.295381 -> 3.289045), inside the (-7, -3] band; time +54.29% (+454.7 s), far above the +10-25% guess.
+The gain is well outside seed noise but only 0.66 mnat short of Go, so one seed cannot place it on
+either side of -7. Continuing or closing is the user's decision. Not yet seen: the learned gate lines, the
+post-fix gate memory, and whether `tests/check_hc_equivalence.py` was run. See "Seed-999 pair" below.
+
+First smoke (85b07c1, 2026-11-29) failed the headroom check: peak allocated 22.01 GiB (under the 29.5
+stop), reserved 26.23, outside 4.80, headroom 0.32 GiB. Cause: the gate initialized CUDA before the trainer
+set `PYTORCH_ALLOC_CONF=expandable_segments:True`, so the gate (not the training run) ran without
+expandable segments: ~4.2-4.5 GiB of slack on every gate run, the knob off too (AttnRes smoke 2026-10-22:
+20.01 / 24.48 / 4.79 -> 2.08 GiB; full runs: 19.99 / 20.76 / 4.79 -> 5.81 GiB). Fixed in the gate
+(`configure()` sets it, 0e3f8d5); the user then ran the pair.
 
 ## Pre-registered rule (2026-11-29, before any GPU run)
 
@@ -90,3 +96,36 @@ python -u tools/run_pair.py --seeds 999 --label hc-streams-4 --candidate-env RTX
 ```
 
 Stop after step 1 if `peak memory allocated` is above 29.5 GiB (30,208 MiB) and report it.
+
+## Seed-999 pair (2026-11-29)
+
+Question: with 4 streams and no mixing, how much loss does the record leave on the table (the ceiling)?
+
+```bash
+python -u tools/run_pair.py --seeds 999 --label hc-streams-4 --candidate-env RTX_HC_STREAMS=4 2>&1 | tee logs/pair-hc-streams-4.console.txt
+```
+
+### Result (2026-11-29, seed 999, 85b07c1 + gate fix 0e3f8d5, Sarmata RTX 5090, same allocation)
+
+| Run | Baseline loss / s | Candidate loss / s | Loss delta | Time delta |
+| --- | --- | --- | --- | --- |
+| RTX_HC_STREAMS=4 | 3.295381 / 837.477 | 3.289045 / 1292.178 | -0.006336 | +454.7 s (+54.29%) |
+
+W&B: `baseline-for-hc-streams-4-1gpu-seed-999`, `hc-streams-4-1gpu-seed-999`.
+
+- Rule: inconclusive (-6.34 mnat is inside (-7, -3]); the user decides. Against the port's paired-delta
+  SD of 0.45-1.36 mnat, the gain is 4.7-14 SD from zero (real), but -7 is only 0.5-1.5 SD away. A second
+  seed is what could move it across -7 or back toward -3.
+- Compared with: P1 per-group decay (resid-groups) -0.41 +/- 1.36 mnat over 3 seeds, Kill; this is about
+  15x more loss gain. The cmHC paper's 124M no-mixing gain was -73.2 mnat against a plain 1-stream nanoGPT;
+  the record keeps about 9% of that headroom (it already has MUDD, skips, resid lambdas and injections).
+- Time: +54.3% against the researcher's +10-25%. Not profiled; likely sources are the unfused 4-D bf16
+  state (every read, write and broadcast touches n = 4 copies of the residual), the per-sublayer einsum
+  plus rstd over n * D on 17 sublayers, and their backward. Treat it as the cost of this implementation,
+  not of the idea.
+- Price: -6.34 mnat is worth +2.7% port time at 0.43%/mnat, or 0.76-1.58 s on 8xH100 at 120-250 ms/mnat
+  (1.9-3.9% of the 40.2 s same-node record). DeepSeek-V4's fused mHC overhead of 6.7% (arXiv 2606.19348)
+  would need about 16 mnat on the port, or 11-22 mnat on 8xH100, at this pricing. The measured +54.3% is
+  about 8x that fused overhead and about 20x the break-even.
+- Not checked yet: the learned gate lines (did the streams specialise or collapse?), the post-fix gate's
+  peak memory, and whether `tests/check_hc_equivalence.py` was run.
