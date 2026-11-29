@@ -6,7 +6,12 @@ tells us the real ceiling". Spec: the researcher's (AGENTS.md handoff, 2026-11-2
 (arXiv 2512.24880, eq. 7-8, Table 1), Hyper-Connections (arXiv 2409.19606). cmHC's no-mixing variant is
 assumed to be mHC with H_res = I and dynamic H_pre / H_post (only its abstract was readable).
 
-Status: implemented and CPU-tested; GPU smoke, equivalence check and the pair not yet run.
+Status: implemented and CPU-tested. First smoke (85b07c1, 2026-11-29) failed the headroom check: peak
+allocated 22.01 GiB (under the 29.5 stop), reserved 26.23, outside 4.80, headroom 0.32 GiB. Cause: the gate
+initialized CUDA before the trainer set `PYTORCH_ALLOC_CONF=expandable_segments:True`, so the gate (not the
+training run) ran without expandable segments: ~4.2-4.5 GiB of slack on every gate run, the knob off too
+(AttnRes smoke 2026-10-22: 20.01 / 24.48 / 4.79 -> 2.08 GiB; full runs: 19.99 / 20.76 / 4.79 -> 5.81 GiB).
+Fixed in the gate (`configure()` sets it); rerun the smoke. Equivalence check and the pair not yet run.
 
 ## Pre-registered rule (2026-11-29, before any GPU run)
 
@@ -63,13 +68,13 @@ Facts the tests pinned down (not decisions):
 
 ## Tests
 
-CPU (`tests/test_hc_streams.py`, 27 tests): knob parsing; knob off builds no hc_* parameters and the
+CPU (`tests/test_hc_streams.py`, 29 tests): knob parsing; knob off builds no hc_* parameters and the
 record's optimizer table; coefficients vs flatten -> RMSNorm -> matmul (fp64, 1e-12); read / write /
 readout vs hand loops, gradcheck; a toy net with gpt.py's wiring reproduces the n = 1 net to 1e-12 for
 any positive H_pre (and H_post = 1/n does not); symmetry break after one backward; aot_eager fullgraph
 trace equals eager; GPT.forward itself in fp64 with plain-torch kernel stand-ins (training and validation
 paths) reproduces the knob-off forward to 1e-12; every forward change sits under `if self.hc_n`; the gate
-keeps RTX_HC_STREAMS through its RTX_* wipe.
+keeps RTX_HC_STREAMS through its RTX_* wipe and sets the trainer's PYTORCH_ALLOC_CONF before CUDA starts.
 
 GPU (the user runs these, in order, inside tmux on the 5090 allocation; never on the laptop):
 

@@ -12,6 +12,7 @@ import importlib.abc
 import importlib.machinery
 import math
 import os
+import re
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -373,6 +374,30 @@ class GateTests(unittest.TestCase):
         streams, env = self.configure()
         self.assertEqual(streams, 0)
         self.assertNotIn("RTX_HC_STREAMS", env)
+
+    def test_gate_uses_the_trainers_allocator(self):
+        # The gate initializes CUDA before importing the trainer, so the trainer's own PYTORCH_ALLOC_CONF
+        # came too late and the smoke measured ~4 GiB of slack the training run does not have.
+        source = (ROOT / "train_gpt_rtx.py").read_text(encoding="utf-8")
+        trainer_conf = re.search(r'os\.environ\["PYTORCH_ALLOC_CONF"\] = "([^"]+)"', source).group(1)
+        with patch.dict(os.environ, PYTORCH_ALLOC_CONF="stale"):
+            _, env = self.configure(RTX_HC_STREAMS="4")
+        self.assertEqual(env["PYTORCH_ALLOC_CONF"], trainer_conf)
+
+    def test_configure_runs_before_torch_is_imported(self):
+        # The allocator reads PYTORCH_ALLOC_CONF once, when CUDA initializes: configure() must come first.
+        for script, function in (("check_rtx5090.py", "run_check"), ("check_hc_equivalence.py", "run")):
+            tree = ast.parse((ROOT / "tests" / script).read_text(encoding="utf-8"))
+            top_imports = [a.name for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom))
+                           for a in node.names] + [node.module for node in tree.body
+                                                   if isinstance(node, ast.ImportFrom)]
+            self.assertNotIn("torch", top_imports, script)
+            body = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == function).body
+            lines = lambda pred: [n.lineno for n in body for sub in ast.walk(n) if pred(sub)]
+            configure_at = lines(lambda s: isinstance(s, ast.Call) and getattr(s.func, "id", None) == "configure")
+            torch_at = lines(lambda s: isinstance(s, ast.Import) and any(a.name == "torch" for a in s.names))
+            self.assertTrue(configure_at and torch_at, script)
+            self.assertLess(min(configure_at), min(torch_at), script)
 
 
 class ModelWiringTests(unittest.TestCase):
