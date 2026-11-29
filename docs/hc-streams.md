@@ -9,8 +9,10 @@ assumed to be mHC with H_res = I and dynamic H_pre / H_post (only its abstract w
 Status (2026-11-29): seed-999 pair done, INCONCLUSIVE by the pre-registered rule. Loss -6.336 mnat
 (3.295381 -> 3.289045), inside the (-7, -3] band; time +54.29% (+454.7 s), far above the +10-25% guess.
 The gain is well outside seed noise but only 0.66 mnat short of Go, so one seed cannot place it on
-either side of -7. Continuing or closing is the user's decision. Not yet seen: the learned gate lines, the
-post-fix gate memory, and whether `tests/check_hc_equivalence.py` was run. See "Seed-999 pair" below.
+either side of -7. Continuing or closing is the user's decision. Learned gates: partial specialisation,
+not a collapse (unequal writes in layers 0-6, near-uniform late; static reads still on the init's
+rotation). Not yet seen: the post-fix gate memory, and whether `tests/check_hc_equivalence.py` was run.
+See "Seed-999 pair" and "Learned gates" below.
 
 First smoke (85b07c1, 2026-11-29) failed the headroom check: peak allocated 22.01 GiB (under the 29.5
 stop), reserved 26.23, outside 4.80, headroom 0.32 GiB. Cause: the gate initialized CUDA before the trainer
@@ -127,5 +129,53 @@ W&B: `baseline-for-hc-streams-4-1gpu-seed-999`, `hc-streams-4-1gpu-seed-999`.
   (1.9-3.9% of the 40.2 s same-node record). DeepSeek-V4's fused mHC overhead of 6.7% (arXiv 2606.19348)
   would need about 16 mnat on the port, or 11-22 mnat on 8xH100, at this pricing. The measured +54.3% is
   about 8x that fused overhead and about 20x the break-even.
-- Not checked yet: the learned gate lines (did the streams specialise or collapse?), the post-fix gate's
-  peak memory, and whether `tests/check_hc_equivalence.py` was run.
+- Not checked yet: the post-fix gate's peak memory, and whether `tests/check_hc_equivalence.py` was run.
+
+### Learned gates (seed 999, end of training)
+
+Source: the 17 `HC_STREAMS sublayer=..` lines after the final result in
+`logs/pair-hc-streams-4.console.txt` (the first 17 such lines in that file are the smoke gate, near init).
+They show only the static parts: pre = sigmoid(b_pre), post = 2 sigmoid(b_post), and alpha. The per-token
+part alpha * h (h from phi, which started at zero) comes on top and is not printed.
+
+| Sublayer | Read favourite (init) | Favourite / next read | Write mean | Write max / min | alpha pre / post |
+| --- | --- | --- | --- | --- | --- |
+| 0a | 1 (1) | 0.757 / 0.148 | 1.059 | 1.35 | 0.0635 / 0.0342 |
+| 0m | 2 (2) | 0.685 / 0.097 | 0.769 | 1.79 | 0.0488 / 0.0509 |
+| 1a | 3 (3) | 0.614 / 0.132 | 0.976 | 1.29 | 0.0682 / 0.0474 |
+| 1m | 4 (4) | 0.720 / 0.087 | 0.817 | 1.31 | 0.0483 / 0.0476 |
+| 2a | 1 (1) | 0.665 / 0.136 | 0.994 | 1.36 | 0.0895 / -0.0425 |
+| 2m | 2 (2) | 0.667 / 0.137 | 0.818 | 1.12 | 0.0562 / 0.0418 |
+| 3a | 3 (3) | 0.689 / 0.123 | 1.028 | 1.26 | 0.0712 / 0.0526 |
+| 3m | 4 (4) | 0.738 / 0.102 | 0.797 | 1.37 | 0.0642 / 0.0411 |
+| 4m | 1 (1) | 0.616 / 0.122 | 0.733 | 2.05 | 0.0854 / 0.0499 |
+| 5a | 2 (2) | 0.693 / 0.108 | 1.091 | 1.24 | 0.0746 / 0.0621 |
+| 5m | 3 (3) | 0.656 / 0.112 | 0.833 | 1.25 | 0.0525 / 0.0464 |
+| 6m | 4 (4) | 0.669 / 0.113 | 0.878 | 1.12 | 0.0882 / 0.0402 |
+| 8a | write only | 0.700 / 0.100 (unused) | 1.012 | 1.05 | 0.0100 / -0.0613 |
+| 8m | 2 (2) | 0.683 / 0.101 | 0.852 | 1.05 | 0.0525 / 0.0385 |
+| 9m | 3 (3) | 0.676 / 0.101 | 0.822 | 1.07 | 0.0942 / 0.0390 |
+| 10a | write only | 0.700 / 0.100 (unused) | 1.023 | 1.18 | 0.0100 / -0.0246 |
+| 10m | 1 (1) | 0.667 / 0.113 | 0.899 | 1.00 | 0.0340 / 0.0384 |
+
+Init: read 0.7 on stream (s mod 4) and 0.1 elsewhere (favourite / next = 7.0), write 1.0, alpha 0.01.
+
+- Partial specialisation, not a collapse. Write weights differ within a sublayer by 1.12-2.05x in layers
+  0-6 (4m stream 3 = 0.45 vs 0.92; 0m stream 4 = 0.51 vs 0.92; 0a 1.24 vs 0.92), and only 1.05-1.07x in
+  8m and 9m. 10m is exactly equal, as expected: it is the last write and the mean readout weighs every
+  stream alike, so its gradients are equal across streams.
+- Static read routing stayed where the init put it. The favourite is still the init's favourite on all 15
+  read sublayers, at 0.61-0.76 against 0.07-0.15 for the others (favourite / next 4.6-8.3, init 7.0). Only
+  the ratios matter where a norm follows the read (it is scale-invariant). 8a and 10a keep exactly
+  0.700 / 0.100 and pre alpha 0.0100: they read the cache, so these get no gradient. This confirms the
+  wiring.
+- Writes split by sublayer kind: MLP write means 0.73-0.90 (average 0.82), attention 0.98-1.09 (average
+  1.03). This is the static gate only. A uniform scale across streams can be traded against the record's
+  own scalars (resid lambdas, o_gain, fold_p), so it does not by itself mean that MLP outputs got smaller.
+- On the 15 read sublayers alpha_pre is now 0.034-0.094 (3.4-9.4x its 0.01 init). alpha gets no gradient
+  until phi moves, so phi is non-zero and the per-token routing is active. Its size is unknown: it is
+  alpha times h, and phi's size is not printed. The sign of a post alpha (negative on 2a, 8a and 10a) means
+  nothing alone, because phi's sign can absorb it.
+- Takeaway: the streams carry different content (unequal early writes), but the static read routing is the
+  init's rotation. How much of the -6.3 mnat comes from per-token routing, and how much from simply having
+  4 differently weighted copies, these lines cannot say.
