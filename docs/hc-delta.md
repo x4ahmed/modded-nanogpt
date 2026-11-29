@@ -1,5 +1,8 @@
 # hc-delta: two residual streams in their lean form (Phase 3, P2 follow-up)
 
+**Status (2026-11-30):** seed-999 pair done: -1.085 mnat / +4.615% time (code da9c457). Kill by the
+pre-registered rule (gain under 2 mnat), noise-level. Whether to keep tuning is the user's call.
+
 Branch `experiment/hc-delta` from `baseline` 5be1ba0, plus the pair runner (5201819) and the gate's
 allocator fix (the gate half of 0e3f8d5). Knob off = the record's code path.
 
@@ -73,4 +76,30 @@ Seed-999 pair, `python -u tools/run_pair.py --seeds 999 --label hc-delta-early -
 - Between: the user decides.
 
 ## Results
-None yet.
+
+### Seed-999 pair (2026-11-30, seed 999, code da9c457, rule 1cc402e)
+Sarmata RTX 5090, one allocation, label `hc-delta-early`, `RTX_HC_DELTA=1` (last layer 6, a 0.75, d 0),
+pair JSON `logs/pairs/20261129T223046Z/seed-999.json`; W&B `baseline-for-hc-delta-early-1gpu-seed-999`,
+`hc-delta-early-1gpu-seed-999`.
+
+| Run | Baseline loss / s | Candidate loss / s | Loss delta | Time delta |
+| --- | --- | --- | --- | --- |
+| hc-delta, layers 0-6, static | 3.295129 / 838.819 | 3.294044 / 877.534 | -0.001085 | +38.7 s (+4.615%) |
+
+- Kill by the rule: -1.085 mnat is a gain of less than 2 mnat. n = 1; the port's paired-delta SD is
+  0.45-1.36 mnat, so the gain is 0.8-2.4 SD from zero: noise-level.
+- Time +4.615%, inside the +3.3-4.8% estimate above (the cost model held). Break-even is 0.43% per mnat,
+  so -1.085 mnat pays for only +0.47%; the run costs 4.25% per mnat (P2 n = 4: 8.57; P1 groups: 2.44).
+- Against P2 (n = 4, per-token gains, all 11 layers; -6.336 mnat / +54.29%): this kept 17% of the gain
+  for 8.5% of the time. Against P1 (static per-group decay; -0.41 mnat / +1.0%, 3 seeds): the same
+  pattern, static reweighting of the residual moves the loss little.
+- Which of P2's three extras carried its gain (per-token gains, 4 streams, layers 7-10) is not separable
+  from this run. P2's learned writes differed most in layers 0-6 (1.1-2.05x, late 1.05x) and its
+  per-token scale grew 3-9x, so the late layers are the least likely source.
+- Not yet seen: the candidate's `HC_DELTA sublayer=` lines and the gate's `CHECK HC_DELTA` line. a gets
+  no gradient while D = 0, so if d stayed near 0 the variant barely left the record's forward.
+
+Next, on the cluster checkout (prints the console log, the proof line, the learned gains, the gate check):
+```bash
+cd ~/speed-run/modded-nanogpt && L=$(python3 -c "import json; print(json.load(open('logs/pairs/20261129T223046Z/seed-999.json'))['candidate']['console_log'])") && echo "$L" && grep -E "RTX_HC_DELTA=1 last_layer|HC_DELTA sublayer=|final_val_loss=" "$L"; grep -h "CHECK HC_DELTA" logs/pair-hc-delta*.console.txt
+```
