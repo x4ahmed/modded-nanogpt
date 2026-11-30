@@ -138,7 +138,7 @@ Question: does the -6.3 mnat of seed 999 reproduce on a second seed? Same setup 
 `RTX_HC_STREAMS=4`, per-token read and write weights, all layers, h_res = identity, unfused).
 
 ```bash
-python -u tools/run_pair.py --seeds 1000 --label hc-streams-4 --candidate-env RTX_HC_STREAMS=4 2>&1 | tee logs/pair-hc-streams-4-s1000.console.txt
+python -u tools/run_pair.py --seeds 1000 --label hc-streams-4 --candidate-env RTX_HC_STREAMS=4
 ```
 
 ### Result (2026-11-30, seeds 999-1000, 85b07c1 + gate fix 0e3f8d5, Sarmata RTX 5090, same allocation per pair)
@@ -149,7 +149,7 @@ python -u tools/run_pair.py --seeds 1000 --label hc-streams-4 --candidate-env RT
 | 1000 | 3.295132 / 843.205 | 3.289168 / 1297.909 | -0.005964 | +454.7 s (+53.93%) |
 | Mean +/- SD | | | -0.006150 +/- 0.000263 | +54.11 +/- 0.26% |
 
-Seed 1000: `logs/pairs/20261130T143647Z/seed-1000.json` (cluster). W&B:
+Seed 1000: `logs/pairs/20261130T143647Z/seed-1000.json` (cluster; console log name not reported). W&B:
 `baseline-for-hc-streams-4-1gpu-seed-1000`, `hc-streams-4-1gpu-seed-1000`.
 
 - Reproduced: seed 1000 is 0.37 mnat from seed 999. SE of the mean 0.19 mnat (n = 2, so the SD itself is
