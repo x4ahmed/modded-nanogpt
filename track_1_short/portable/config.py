@@ -13,8 +13,27 @@ under PORTABLE and default to values sized for one 32 GB RTX 5090:
   RTX_WARMUP_MICROBATCHES  microbatches per warmup step (default 2: compiles every graph and exercises
                          the accumulation path; the warmup is untimed and its state is discarded).
   RTX_MAX_STEPS          stop after this many optimizer steps (smoke tests); the run then validates.
+  RTX_SNAPSHOT_STEPS     experiment/snapshot-vote: comma list of steps (e.g. 900,925,950); after step n's
+                         optimizer update (the weights a `step:n` validation would read) the full model
+                         state is saved to logs/snapshots/<run_id>/step-<n>.snap, plus final-preavg.snap
+                         and final.snap at the end (portable/snapshots.py). Empty (default) = off.
 """
 import os
+import re
+
+
+def parse_snapshot_steps(text: str) -> tuple[int, ...]:
+    """RTX_SNAPSHOT_STEPS -> sorted step numbers; empty -> (). Strict: positive integers, comma-separated,
+    no spaces, no duplicates. The trainer checks the range (1 <= n < its step count) at startup."""
+    if not text:
+        return ()
+    items = text.split(",")
+    if not all(re.fullmatch(r"[1-9][0-9]*", item) for item in items):
+        raise ValueError(f"RTX_SNAPSHOT_STEPS={text!r}: a comma list of positive integers, e.g. 900,925,950")
+    steps = [int(item) for item in items]
+    if len(set(steps)) != len(steps):
+        raise ValueError(f"RTX_SNAPSHOT_STEPS={text!r}: duplicate steps")
+    return tuple(sorted(steps))
 
 PORTABLE = os.environ.get("PORTABLE") == "1"
 
@@ -28,6 +47,7 @@ VAL_SEQ_LEN = int(os.environ.get("RTX_VAL_SEQ_LEN", "262144"))
 EVAL_CE_SLAB_ROWS = int(os.environ.get("RTX_EVAL_CE_SLAB_ROWS", "4096"))
 WARMUP_MICROBATCHES = int(os.environ.get("RTX_WARMUP_MICROBATCHES", "2"))
 MAX_STEPS = int(os.environ["RTX_MAX_STEPS"]) if os.environ.get("RTX_MAX_STEPS") else None
+SNAPSHOT_STEPS = parse_snapshot_steps(os.environ.get("RTX_SNAPSHOT_STEPS", ""))
 
 assert MICROBATCH_TOKENS % 2048 == 0, "microbatches are whole 2048-token units"
 assert NGRAM_DIVISOR >= 1 and NGRAM_DIVISOR & (NGRAM_DIVISOR - 1) == 0 and NGRAM_DIVISOR <= 2048

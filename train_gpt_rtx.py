@@ -57,6 +57,7 @@ from track_1_short.portable.data import MicrobatchLoader, microbatch_cu_seqlens_
 from track_1_short.portable.grads import GradAccumulator
 from track_1_short.portable.memory import MemoryReport, gib
 from track_1_short.portable.sampled import PortableSampledSoftmax
+from track_1_short.portable.snapshots import FINAL, FINAL_PREAVG, SNAPSHOT_ROOT, SnapshotSaver, model_tensors
 from track_1_short.portable.tables import LocalNgramTable, LocalTables, LocalValueEmbeds
 from track_1_short.schedule import TrainingSchedule
 from track_1_short.tail_average import TailAverages
@@ -183,6 +184,16 @@ def main():
     memory.component("n-gram table + gradient + Adam state", ngram.nbytes)
     memory.component("fp32 gradient accumulators", grads.nbytes)
     memory.component("value_embeds gradient buffer", value_embeds.grad_accum.nbytes)
+    snapshots = None
+    if rtx.SNAPSHOT_STEPS:  # experiment/snapshot-vote (portable/snapshots.py); off = the baseline's path
+        snapshots = SnapshotSaver(
+            rtx.SNAPSHOT_STEPS, total_steps, SNAPSHOT_ROOT / args.run_id, model_tensors(uncompiled, ngram.table),
+            dict(run_id=args.run_id, seed=args.train_seed, total_steps=total_steps, schedule_total_steps=schedule.total_steps,
+                 num_scheduled_iterations=args.num_scheduled_iterations, num_extension_iterations=args.num_extension_iterations,
+                 full_run=full_run, val_seq_len=val_seq, val_tokens=args.val_tokens, eval_ce_slab_rows=rtx.EVAL_CE_SLAB_ROWS,
+                 ngram_divisor=rtx.NGRAM_DIVISOR, microbatch_tokens=mb_tokens, train_files=args.train_files,
+                 val_files=args.val_files, snapshot_steps=list(rtx.SNAPSHOT_STEPS)),
+            print0)
 
     ########################################
     #            Warmup kernels            #
@@ -274,6 +285,9 @@ def main():
                 training_manager.apply_final_ws_ext()
                 canon_mask_builder.wait()
                 canon_mask_builder.collect(model.canon_mask)
+                if snapshots is not None:  # the last iterate, before the tail averages ship
+                    snapshots.capture_state(FINAL_PREAVG, step, uncompiled, ngram.table, training_manager, step,
+                                            tail_averaged=False)
                 if full_run:
                     tail_averages.ship()  # on the clock, as in the record
             uncompiled.complete_yarn_tables()
@@ -303,10 +317,14 @@ def main():
 
         stage, _ = schedule.lookup(step)
         batches = loader.next_step(stage.batch_size // mb_tokens, stage.train_max_seq_len)
+        if snapshots is not None:
+            snapshots.observe(step, batches)
         loss_window += trainer.train_step(step, batches, tables)
         tokens_window += stage.batch_size
         if full_run:
             tail_averages.tick(step)
+        if snapshots is not None:
+            snapshots.after_update(step + 1, uncompiled, ngram.table, training_manager)
 
         if (step + 1) % PRINT_EVERY == 0 or step + 1 >= total_steps - 1:
             approx_ms = training_time_ms + 1000 * (time.perf_counter() - t0)
@@ -321,6 +339,11 @@ def main():
     memory.verdict()
     print0(f"final_val_loss={val_loss.item():.6f} training_time_ms={training_time_ms:.0f} "
            f"peak_memory_allocated={gib(torch.cuda.max_memory_allocated())}", console=True)
+    if snapshots is not None:  # the weights that produced final_val_loss
+        snapshots.capture_state(FINAL, total_steps, uncompiled, ngram.table, training_manager, total_steps,
+                                extra=dict(canon_mask=uncompiled.canon_mask.cpu()), tail_averaged=full_run,
+                                final_val_loss=val_loss.item())
+        snapshots.close()
     flush_log()
     dist.destroy_process_group()
 
