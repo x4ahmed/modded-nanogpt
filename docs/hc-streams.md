@@ -6,7 +6,12 @@ tells us the real ceiling". Spec: the researcher's (AGENTS.md handoff, 2026-11-2
 (arXiv 2512.24880, eq. 7-8, Table 1), Hyper-Connections (arXiv 2409.19606). cmHC's no-mixing variant is
 assumed to be mHC with H_res = I and dynamic H_pre / H_post (only its abstract was readable).
 
-Status (2026-11-30): P2 (n = 4, per-token weights, all layers) is confirmed over seeds 999 and 1000:
+**Status (2026-11-30): PARKED** by the stage-0 rule the user registered before the run (docs 8c49007,
+AGENTS.md eeabff1). The compiled bandwidth floor of 4 streams is 8.14% port time, above the 2.6% that P2's
+-6.15 mnat can pay for, so no implementation of P2 can pay on the port; stage A is not built. See "Stage 0
+result" at the end. History below.
+
+P2 (n = 4, per-token weights, all layers) is confirmed over seeds 999 and 1000:
 -6.150 +/- 0.263 mnat SD (SE 0.19), time +54.11 +/- 0.26% SD; the gain is real, as built it is far too slow.
 Ablation (user, 2026-11-30: subtract pieces from P2, keep the per-token weights), both seed 999 and both
 BETWEEN by the pre-registered rule (KEEPS <= -4.5, LOSES >= -2 mnat), so the rule calls for a second seed of
@@ -394,3 +399,27 @@ bandwidth); then the compiled summary `HC_FLOOR touch_floor_pct=.. p2_ops_pct=..
 CPU: `tests/test_bench_hc_floor.py` (8 tests: projection, verdict at 2.6, record and p2 ops vs fp64
 references, gradient wiring, `--cpu-tiny`). The eager path also ran once on a laptop RTX 3050 (graph
 capture works; numbers meaningless there); the compiled path was not run before the 5090.
+
+### Stage 0 result (2026-11-30, 8c49007, Sarmata RTX 5090, cc 12.0, torch 2.10.0+cu128)
+
+Console log: `logs/hc-floor.console.txt` (cluster). Every case was timed as one CUDA-graph replay (capture
+worked, no warning). Port time = extra us x 17 sublayers x 20,060 microbatches against 840.5 s.
+
+| Mode | Record ops (us) | P2 ops (us) | P2 extra (% port time) | Touch n=1 / n=4 (us) | Touch floor (% port time) | Bandwidth |
+| --- | --- | --- | --- | --- | --- | --- |
+| eager | 362.0 | 4740.6 | +4378.6 us (177.65%) | 67.6 / 266.3 | +198.7 us (8.06%) | |
+| compiled | 135.7 | 1372.2 | +1236.5 us = 421.7 s (50.17%) | 67.6 / 268.3 | +200.7 us = 68.4 s (8.14%) | 1505 GB/s |
+
+`HC_FLOOR verdict=PARK touch_floor_pct=8.14 threshold_pct=2.6`
+
+- Rule: 8.14% > 2.6%, so PARK; stage A (`RTX_HC_STREAMS_IMPL`) is not built. The researcher predicted 7-9%.
+- The floor alone is 3.1x what -6.15 mnat pays for: 1.32% port time per mnat against the 0.43% break-even.
+  It is a lower bound: P2's other n-wide ops (injections, cache readouts, layer-6 skip, MUDD recombination)
+  are not counted. The researcher's estimate for 8xH100 is a 3-7x miss.
+- The compiled P2 stream ops explain 50.17 of P2's measured +54.11 percentage points (~93%), so the
+  benchmark accounts for nearly all of P2's overhead. Eager ops (177.65%) are not what training runs.
+- Sanity: the touch floor moves 12 extra stream passes of 25.2 MB in 200.7 us = 1505 GB/s, near the
+  5090's bandwidth; eager and compiled floors agree (8.06 vs 8.14%), as a pure copy should.
+- Untested alternative (researcher): low-rank deviation streams (rank 96-128), floor about 1-1.3%; they
+  would need about -3 mnat to pay, but static lean streams (hc-delta row 4) kept only 18% of P2's gain.
+  Whether to continue in any form is the user's decision.
