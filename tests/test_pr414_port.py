@@ -179,6 +179,23 @@ class InplaceGradientTests(unittest.TestCase):
         self.acc.release(do_adam=True)  # the window restarts: nothing seen, no gradient
         self.assertIsNone(self.bank.grad)
 
+    def test_inplace_bank_after_params_of_other_shapes(self):
+        """Regression (5090 smoke, 86e6f01): membership of a parameter in a list compared tensors elementwise
+        (`p in list` falls back to ==) and failed on the first parameter of another shape before the bank."""
+        cfg = lambda label, optim: types.SimpleNamespace(label=label, optim=optim)
+        gate = torch.nn.Parameter(torch.zeros(6, 12, dtype=torch.bfloat16))
+        lm = torch.nn.Parameter(torch.zeros(768, 50, dtype=torch.bfloat16))
+        bank = torch.nn.Parameter(torch.zeros(5, 2, 768, dtype=torch.bfloat16))
+        buffer = torch.zeros(5, 2, 768, dtype=torch.bfloat16)
+        acc = GradAccumulator({gate: cfg("scalars", "adam"), lm: cfg("lm_head", "adam"),
+                               bank: cfg("moe_bank", "anvil")}, {bank: buffer})
+        buffer.fill_(1.0)
+        acc.collect()
+        acc.release(do_adam=False)
+        torch.testing.assert_close(bank.grad.float(), torch.full((5, 2, 768), 1.0 / VIRTUAL_WORLD))
+        with self.assertRaises(AssertionError):  # a buffer for a parameter the optimizer does not own
+            GradAccumulator({gate: cfg("scalars", "adam")}, {bank: buffer})
+
     def test_an_autograd_gradient_on_an_inplace_bank_fails(self):
         self.bank.grad = torch.ones(4, 3, dtype=torch.bfloat16)
         with self.assertRaises(AssertionError):
@@ -304,6 +321,77 @@ class LoaderTests(unittest.TestCase):
                     self.assertEqual(int(cu[-1]), 2048)
             for name in ("track_1_short.data", "track_1_short.portable.data"):
                 sys.modules.pop(name, None)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The local tables' update event, through the record's own merge Adam entry point (its Python checks run for real)
+
+
+def exec_nodes(path, names, namespace):
+    """Run the named top-level assignments / functions of a module's source in `namespace` (no imports of it)."""
+    for node in ast.parse(module_source(path)).body:
+        target = (node.targets[0].id if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+                  else getattr(node, "name", None))
+        if target in names:
+            exec(compile(ast.Module([node], []), path, "exec"), namespace)
+    return namespace
+
+
+class LocalTablesTests(unittest.TestCase):
+    ROWS = 32
+
+    def import_tables(self):
+        launches = []
+
+        class Kernel:  # stands in for the Triton launch; records the grid and the row-entry count
+            def __getitem__(self, grid):
+                return lambda *args, **kwargs: launches.append((grid, args[8], kwargs))
+        ngram = exec_nodes("track_1_short/ngram_table.py",
+                           {"NGRAM_DIM", "NGRAM_LR_MUL", "NGRAM_WD_MUL", "NGRAM_ADAM_BETA2", "NGRAM_ADAM_PERIOD4_START",
+                            "NGRAM_WD_MUL_PERIOD4", "GRAD_ACCUM_DTYPE", "adam_beta2_and_wd_mul"}, {"torch": torch})
+        adam = exec_nodes("track_1_short/perf/kernels/ngram_adam.py", {"merge_adam_rows_", "_check_state"},
+                          {"torch": torch, "_merge_adam_kernel": Kernel(),
+                           "triton": types.SimpleNamespace(next_power_of_2=lambda n: 1 << (n - 1).bit_length())})
+        modules = {
+            "track_1_short.ngram_table": types.SimpleNamespace(NGRAM_VOCAB_SIZE=self.ROWS, **{
+                k: ngram[k] for k in ("GRAD_ACCUM_DTYPE", "NGRAM_ADAM_BETA2", "NGRAM_DIM", "NGRAM_LR_MUL",
+                                      "adam_beta2_and_wd_mul")}),
+            "track_1_short.optim.anvil": types.SimpleNamespace(AnvilAndAdam=object),
+            "track_1_short.perf.kernels.ngram_adam": types.SimpleNamespace(merge_adam_rows_=adam["merge_adam_rows_"]),
+            "track_1_short.perf.kernels.row_scatter": types.SimpleNamespace(
+                scatter_add_rows=lambda src, idx, dst: dst.index_add_(0, idx.long(), src.to(dst.dtype))),
+            "track_1_short.perf.kernels.value_embed": types.SimpleNamespace(GRAD_DTYPE=torch.float16),
+        }
+        with patch.dict(sys.modules, modules):
+            sys.modules.pop("track_1_short.portable.tables", None)
+            from track_1_short.portable import tables
+        sys.modules.pop("track_1_short.portable.tables", None)
+        return tables, launches
+
+    def test_the_event_runs_the_records_merge_adam_over_every_row(self):
+        tables, launches = self.import_tables()
+        ngram = tables.LocalNgramTable(max_events=8, device=torch.device("cpu"))
+        sink = ngram.grad_sink(4)
+        ids = torch.tensor([3, 3, 9, 31, 0, 5, 3, 7], dtype=torch.int32)
+        ngram.accumulate_grad(ids, torch.ones(8, 768, dtype=torch.bfloat16))
+        self.assertIsNotNone(sink)
+        shard_calls = []
+        optimizer = types.SimpleNamespace(adam_update_shard=lambda p, g: shard_calls.append((p, g.clone())))
+        param = torch.nn.Parameter(torch.zeros(10, 4))
+        value_embeds = tables.LocalValueEmbeds(param, optimizer, torch.device("cpu"))
+        value_embeds.grad_accum.fill_(8.0)
+        event = tables.LocalTables(ngram, value_embeds, lambda step: step == 1).optimizer_event(1, 0.01, 0.0, 1e-8)
+        self.assertIsNone(tables.LocalTables(ngram, value_embeds, lambda step: False).optimizer_event(2, 0.01, 0.0, 1e-8))
+        for phase in ("launch_ngram", "launch_value_embeds", "update", "finish"):  # AnvilAndAdam.step's order
+            getattr(event, phase)()
+        self.assertEqual(len(launches), 1)
+        grid, entries, kwargs = launches[0]
+        self.assertEqual((grid, entries, kwargs["D"]), ((self.ROWS,), self.ROWS, 768))  # one own entry per row
+        self.assertEqual(int(ngram.grad.abs().sum()), 0)  # cleared for the next cycle
+        self.assertEqual(ngram.adam_events, 1)
+        self.assertIs(shard_calls[0][0], param)
+        torch.testing.assert_close(shard_calls[0][1], torch.full((10, 4), 1.0, dtype=torch.float16))  # 8 / 8 ranks
+        self.assertEqual(int(value_embeds.grad_accum.abs().sum()), 0)
 
 
 # ---------------------------------------------------------------------------------------------------------------------

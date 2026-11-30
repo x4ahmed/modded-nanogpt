@@ -30,7 +30,9 @@ class GradAccumulator:
         """inplace_grads: {parameter: the buffer its backward writes its gradient into, overwriting it}."""
         self.inplace = dict(inplace_grads or {})
         self.params = [p for p, cfg in param_cfgs.items() if cfg.label not in SPARSE_LABELS]
-        assert all(p in self.params for p in self.inplace)
+        # By identity: `p in list` falls back to tensor ==, which compares (and broadcasts) elementwise.
+        owned = {id(p) for p in self.params}
+        assert all(id(p) in owned for p in self.inplace), "an in-place gradient for a parameter the optimizer does not own"
         self.anvil = [p for p in self.params if param_cfgs[p].optim == "anvil"]
         self.adam = [p for p in self.params if param_cfgs[p].optim == "adam"]
         self.acc = {p: torch.zeros_like(p, dtype=torch.float32) for p in self.params}
