@@ -187,7 +187,7 @@ def check_truncated_backward(device: torch.device, compile: bool = True, tokens:
     with torch.no_grad():
         trunc = truncated_reference(q, k, v, doc, window, window_bwd, dim ** -0.5, grad_out)
         exact = truncated_reference(q, k, v, doc, window, window, dim ** -0.5, grad_out)
-    rel = lambda a, b: float((a - b).norm() / b.norm())
+    rel = lambda a, b: float((a.detach() - b.detach()).norm() / b.detach().norm())
     errors = [rel(got, want) for got, want in zip((out, q.grad, k.grad, v.grad), trunc)]
     # Truncated and exact dq differ by ~10% here; fp32 kernels (TF32 or not) agree with the reference far closer.
     if max(errors) > 1e-2:
