@@ -26,6 +26,16 @@ SAMPLE_STRIDE = 8     # the counter advances by this per call; ranks start at ra
 SAMPLE_RANK = 0
 COUNTER = None
 assert GROUP >= 1 and GROUP & (GROUP - 1) == 0, "GROUP must be a power of two"
+# The single-GPU port (PORTABLE=1, train_gpt_rtx.py) runs each step as fixed-size microbatches, one per rank slice; it
+# sets STEP_ROWS to the record's rows per rank on the step (stage batch / 8), so the decision follows the record's stages
+# instead of the microbatch size. None (the record): the backward's own rows decide.
+STEP_ROWS: int | None = None
+
+
+def sample_dw(n_rows: int) -> bool:
+    """Whether the CE backward over n_rows rows takes the sampled dW. Read in the CE forwards (cplm.py), so a compiled
+    graph specializes on it (and recompiles when the port's STEP_ROWS changes at a stage boundary)."""
+    return (n_rows if STEP_ROWS is None else STEP_ROWS) >= MIN_ROWS
 
 
 def init(device, rank=0):

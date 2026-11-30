@@ -5,9 +5,29 @@ comparison is not repeated at start-up), not argued."""
 import torch
 import triton
 import triton.language as tl
+from triton.runtime.errors import OutOfResources
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 from track_1_short.perf.kernels import polar_express as _pe
+
+# num_stages that fits this device, per launch variant. The tiles below are H100-tuned (227 KB of shared memory per
+# block); an RTX 5090 (SM120) has 99 KB, so a launch that overflows steps its pipeline depth down (as perf/kernels/mlp.py
+# and moe_mlp.py do). The depth only changes how the K loop is pipelined, never the arithmetic or its order. Every caller
+# is eager (the optimizer tail; on H100 inside a CUDA-graph capture, where the first configuration always fits).
+_FIT_STAGES: dict = {}
+
+
+def _launch_fitting(key, num_stages: int, launch):
+    stages = _FIT_STAGES.get(key, num_stages)
+    while True:
+        try:
+            launch(stages)
+            break
+        except OutOfResources:
+            if stages <= 1:
+                raise
+            stages -= 1
+    _FIT_STAGES[key] = stages
 
 
 @triton.jit
@@ -128,13 +148,14 @@ def gram_tall(X, out, copy=None):
     grid = (n_gram,)
     common = dict(M=M, K=K, a_stride_b=X.stride(0), a_stride_r=X.stride(1), a_stride_c=X.stride(2),
                   c_stride_b=out.stride(0), c_stride_r=out.stride(1), c_stride_c=out.stride(2),
-                  BLOCK_SIZE_M=bm, BLOCK_SIZE_N=bn, BLOCK_SIZE_K=bk, GROUP_SIZE_M=8, LOWER_UPPER=1, num_stages=ns, num_warps=nw)
+                  BLOCK_SIZE_M=bm, BLOCK_SIZE_N=bn, BLOCK_SIZE_K=bk, GROUP_SIZE_M=8, LOWER_UPPER=1, num_warps=nw)
     if copy is None:
-        _pe.XTX_kernel[grid](A_ptr=X, C_ptr=out, **common)
+        _launch_fitting(("XTX", K), ns, lambda stages: _pe.XTX_kernel[grid](A_ptr=X, C_ptr=out, **common, num_stages=stages))
     else:
         assert copy.is_contiguous() and X.is_contiguous() and copy.shape == X.shape
         assert X.stride(0) == copy.stride(0) and X.stride(1) == copy.stride(1) and X.stride(2) == copy.stride(2)
-        _xtx_copy_kernel[(n_gram + B * triton.cdiv(M, bm),)](A_ptr=X, C_ptr=out, COPY_ptr=copy, num_gram=n_gram, **common)
+        _launch_fitting(("XTX+copy", K), ns, lambda stages: _xtx_copy_kernel[(n_gram + B * triton.cdiv(M, bm),)](
+            A_ptr=X, C_ptr=out, COPY_ptr=copy, num_gram=n_gram, **common, num_stages=stages))
     return out
 
 
@@ -206,13 +227,14 @@ def gram_wide(X, out, copy=None):
     grid = (n_gram,)
     common = dict(M=M, K=K, a_stride_b=X.stride(0), a_stride_r=X.stride(1), a_stride_c=X.stride(2),
                   c_stride_b=out.stride(0), c_stride_r=out.stride(1), c_stride_c=out.stride(2),
-                  BLOCK_SIZE_M=bm, BLOCK_SIZE_N=bn, BLOCK_SIZE_K=bk, GROUP_SIZE_M=8, LOWER_UPPER=1, num_stages=ns, num_warps=nw)
+                  BLOCK_SIZE_M=bm, BLOCK_SIZE_N=bn, BLOCK_SIZE_K=bk, GROUP_SIZE_M=8, LOWER_UPPER=1, num_warps=nw)
     if copy is None:
-        _pe.XXT_kernel[grid](A_ptr=X, C_ptr=out, **common)
+        _launch_fitting(("XXT", M), ns, lambda stages: _pe.XXT_kernel[grid](A_ptr=X, C_ptr=out, **common, num_stages=stages))
     else:
         assert copy.is_contiguous() and X.is_contiguous() and copy.shape == X.shape
         assert X.stride(0) == copy.stride(0) and X.stride(1) == copy.stride(1) and X.stride(2) == copy.stride(2)
-        _xxt_copy_kernel[(n_gram + B * triton.cdiv(M, bm),)](A_ptr=X, C_ptr=out, COPY_ptr=copy, num_gram=n_gram, **common)
+        _launch_fitting(("XXT+copy", M), ns, lambda stages: _xxt_copy_kernel[(n_gram + B * triton.cdiv(M, bm),)](
+            A_ptr=X, C_ptr=out, COPY_ptr=copy, num_gram=n_gram, **common, num_stages=stages))
     return out
 
 
@@ -220,10 +242,10 @@ def poly_gram(A, alpha, beta, out):
     """out = beta * A + alpha * A @ A (A symmetric [B, M, M])."""
     B, M, _ = A.shape
     bm, bn, bk, nw, ns = _GRAM_CFG[("baAA", M)]
-    _pe.ba_plus_cAA_kernel[(B * triton.cdiv(M, bm) * triton.cdiv(M, bn),)](
+    _launch_fitting(("baAA", M), ns, lambda stages: _pe.ba_plus_cAA_kernel[(B * triton.cdiv(M, bm) * triton.cdiv(M, bn),)](
         A_ptr=A, C_ptr=out, M=M, a_stride_b=A.stride(0), a_stride_r=A.stride(1), a_stride_c=A.stride(2),
         c_stride_b=out.stride(0), c_stride_r=out.stride(1), c_stride_c=out.stride(2), alpha=alpha, beta=beta,
-        BLOCK_SIZE_M=bm, BLOCK_SIZE_N=bn, BLOCK_SIZE_K=bk, GROUP_SIZE_M=8, LOWER_UPPER=1, num_stages=ns, num_warps=nw)
+        BLOCK_SIZE_M=bm, BLOCK_SIZE_N=bn, BLOCK_SIZE_K=bk, GROUP_SIZE_M=8, LOWER_UPPER=1, num_stages=stages, num_warps=nw))
     return out
 
 
@@ -286,8 +308,8 @@ def gemm_xb_add(X, B, out, alpha, BM=128, BN=128, BK=64, num_warps=4, num_stages
     cd = TensorDescriptor.from_tensor(O2, [BM, BN])
     nsm = torch.cuda.get_device_properties(X.device).multi_processor_count
     tiles = Bt * triton.cdiv(M, BM) * triton.cdiv(N, BN)
-    _gemm_xb_kernel[(min(nsm, tiles),)](xa, bd, xe, cd, alpha, M, N, N, BATCH=Bt, BM=BM, BN=BN, BK=BK, NUM_SMS=nsm,
-                                        num_warps=num_warps, num_stages=num_stages)
+    _launch_fitting(("xb", BM, BN, BK), num_stages, lambda stages: _gemm_xb_kernel[(min(nsm, tiles),)](
+        xa, bd, xe, cd, alpha, M, N, N, BATCH=Bt, BM=BM, BN=BN, BK=BK, NUM_SMS=nsm, num_warps=num_warps, num_stages=stages))
     return out
 
 

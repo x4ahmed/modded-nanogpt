@@ -52,12 +52,17 @@ from track_1_short.ngram_norm_map import NORM_MAP
 from track_1_short.perf.kernels.ngram_adam import bring_rows_current, merge_adam_rows_
 from track_1_short.exact_levers import NGRAM_PRESCATTER
 from track_1_short.perf.kernels.row_scatter import scatter_add_rows
+from track_1_short.portable import config as portable_config
 from track_1_short.sharded_rows import RowOwners, RowPull, all_to_all_rows
 
 # 224x the 377,280-row bigram table of earlier records. The even rows are the bigram channel, the odd
 # rows the trigram channel (ngram_row_ids), so every owner's contiguous shard holds half of each.
 # Divisible by 8 (the shard) and < 2**31 (row ids are int32).
 NGRAM_VOCAB_SIZE = 84_602_880
+if portable_config.PORTABLE:
+    # One GPU cannot hold the record's 130 GB table: keep 1/NGRAM_DIVISOR of its rows (same hashes,
+    # reduced modulo the smaller channels). See track_1_short/portable/tables.py.
+    NGRAM_VOCAB_SIZE //= portable_config.NGRAM_DIVISOR
 NGRAM_DIM = 768
 # The shared +-1 sign pool. A power of two, so `& (rows - 1)` is the non-negative remainder of the
 # wrapped int32 hash (values ~500-15000 gave similar results in the bigram record).

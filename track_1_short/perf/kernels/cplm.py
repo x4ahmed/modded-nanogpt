@@ -548,12 +548,13 @@ class FusedCPLMCrossEntropy(torch.autograd.Function):
                               targets.contiguous(), prefix_targets.contiguous())
         ctx.scales = (x_s, w_s, grad_s)
         ctx.n_predict = mtp_weights.shape[0]
+        ctx.sample_dw = sampled_head.sample_dw(x.shape[0])
         return losses
 
     @staticmethod
     def backward(ctx, grad_output):
         x_f8, w_f8_row, grad_input, d_pc, d_as, copy_col, targets, prefix_targets = ctx.saved_tensors
-        if grad_input.shape[0] >= sampled_head.MIN_ROWS:
+        if ctx.sample_dw:
             # Stage 3 Taper full-vocab sampled dW (positive part 1 row in GROUP, negative part & <copy> exact; dX exact).
             grad_x, grad_w = sampled_head.ce_backward(
                 grad_input, w_f8_row, x_f8, *ctx.scales, ctx.n_predict, copy_col, targets, prefix_targets)
@@ -580,12 +581,13 @@ class SampledCPLMCrossEntropy(torch.autograd.Function):
         ctx.save_for_backward(x_f8, rows_t, grad_input, vocab_pos, d_pc, d_as, copy_col, target_pos, prefix_pos)
         ctx.scales = (x_s, w_s, grad_s)
         ctx.n_predict = mtp_weights.shape[0]
+        ctx.sample_dw = sampled_head.sample_dw(n_rows)
         return losses
 
     @staticmethod
     def backward(ctx, grad_output):
         x_f8, rows_t, grad_input, vocab_pos, d_pc, d_as, copy_col, target_pos, prefix_pos = ctx.saved_tensors
-        if grad_input.shape[0] >= sampled_head.MIN_ROWS:
+        if ctx.sample_dw:
             # sampled dW (positive part 1 row in GROUP, negative part and <copy> exact); dX exact
             grad_x, grad_w_c = sampled_head.ce_backward(grad_input, rows_t, x_f8, *ctx.scales, ctx.n_predict, copy_col,
                                                         target_pos, prefix_pos)
