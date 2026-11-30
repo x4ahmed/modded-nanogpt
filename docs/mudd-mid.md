@@ -2,8 +2,9 @@
 
 **Status (2026-11-30):** seed-999 pair done (Phase 3 row 5, label mudd-mid-10, code 7bf7786): -1.30 mnat /
 +2.073% time. Between Kill (> -1) and Go (<= -2 with time <= 0.43%/mnat): the user decides. Noise-level on one
-seed; time just under the 2.1% ceiling, ~2x the estimate. Still to check: the `MUDD_MID site=` lines
-(mix_ratio, fair test?). Result section at the end.
+seed; time just under the 2.1% ceiling, ~2x the estimate. Fairly tested (7 of 10 lanes mix_ratio >= 0.05); the
+large reads are the cache[3] lanes at 5a / 5m, nearly static per token. Next, pre-registered and pending the
+user's go: the lean round mudd-mid-c3 (4 cache[3] lanes, knob only), sections at the end.
 
 Branch `experiment/mudd-mid` from `baseline` 5be1ba0, plus the pair runner (bd254c4) and the gate's allocator
 fix (dc97aff), both cherry-picked from experiment/hc-delta. One idea; knob off = the record's code path.
@@ -107,6 +108,39 @@ W&B: baseline-for-mudd-mid-10-1gpu-seed-999, mudd-mid-10-1gpu-seed-999.
   -1.09 / +4.6 (4.3); row 4 n=4 static -1.17 / +12.3 (10.6); P1 resid-groups seed 999 -1.40 / +1.10, 3-seed
   mean -0.41 / +1.00 (2.4); this row -1.30 / +2.07 (1.6). Best loss-per-time so far after P1's seed 999, and 21%
   of P2's loss for 3.8% of its time; per-token reads alone are no larger than static streams on one seed.
-- Not yet seen: the proof line, the gate line, the ten `MUDD_MID site=` lines (mix_ratio; < 0.05 at every site
-  would mean "not tested fairly"). Both final losses end in "00" (the trainer prints 6 decimals): confirm them
-  from the logs' final_val_loss lines.
+- Logs (user, 2026-11-30): baseline logs/run-20261130T014404Z-2397984.console.txt (5be1ba0), candidate
+  logs/run-20261130T020025Z-2400092.console.txt (7bf7786). The trainer's own lines confirm final_val_loss=3.294800 /
+  training_time_ms=839427 and 3.293500 / 856830 (the "00" endings are real values). Peak memory 19.99 GiB in both
+  arms. Proof line present. The gate's `CHECK MUDD_MID grad ...` line is not in this console log (it may live
+  in the smoke gate's own output; not seen).
+
+### Diagnostics (2026-11-30, seed 999, candidate, one validation batch after the result)
+| Lane | c_mean | c_sd | c_absmax | sd / abs(mean) | mix_ratio |
+| --- | --- | --- | --- | --- | --- |
+| 4m:0 | -2.46 | 1.449 | 8.438 | 0.59 | 0.0853 |
+| 5a:0 | -1.682 | 0.4821 | 4.25 | 0.29 | 0.03338 |
+| 5a:3 | -1.127 | 0.1121 | 1.797 | 0.10 | 0.5824 |
+| 5m:0 | +0.1673 | 1.261 | 4.438 | 7.5 | 0.02617 |
+| 5m:3 | -0.5358 | 0.09521 | 0.9961 | 0.18 | 0.3102 |
+| 6m:0 | +3.046 | 2.023 | 9.812 | 0.66 | 0.05813 |
+| 8m:0 | +0.6344 | 1.103 | 3.453 | 1.7 | 0.04171 |
+| 8m:3 | +0.06952 | 0.07409 | 0.4844 | 1.07 | 0.08975 |
+| 9m:0 | -3.12 | 0.7214 | 7.219 | 0.23 | 0.05781 |
+| 9m:3 | +0.2919 | 0.06451 | 0.5703 | 0.22 | 0.149 |
+- Fair test: 7 of 10 lanes have mix_ratio >= 0.05 (only 5a:0, 5m:0, 8m:0 are below), so not "not tested fairly".
+- The big reads are cache[3] at layer 5: 5a (mix 0.58, c ~ -1.13) and 5m (0.31, c ~ -0.54) subtract the layer-3
+  snapshot, so attention and MLP 5 read mostly what layers 3-4 added after it. Then 9m:3 (0.15) and 8m:3 (0.09).
+- The 5a / 5m / 9m cache[3] coefficients barely vary per token (sd / abs(mean) 0.10-0.22): they act almost as
+  static weights. 8m:3 is the exception (1.07), but it is small (c_absmax 0.48).
+- cache[0] lanes vary a lot per token but add little: mix 0.026-0.085 (4m 0.085, 6m 0.058, 9m 0.058 are the
+  largest; the lean round drops them).
+
+## Lean round: 4 cache[3] lanes, mudd-mid-c3 (pre-registered 2026-11-30, PENDING THE USER'S GO)
+Question: do the four cache[3] lanes keep row 5's loss at about 40% of its time? Knob only, no code change.
+```bash
+python -u tools/run_pair.py --seeds 999 --label mudd-mid-c3 --candidate-env RTX_MUDD_MID=1 --candidate-env RTX_MUDD_MID_SITES=5a:3,5m:3,8m:3,9m:3
+```
+- Time estimate: 4 x the measured 0.21% per lane = about +0.8% (assumes the cost scales per lane; part may be fixed).
+- Rule: Go to seeds 1000-1003 if loss <= -1.5 mnat AND time% <= 0.43 x |mnat|; Kill if loss > -0.8 mnat; between
+  = the user decides.
+- Note: at the estimated +0.83%, the price part of Go needs loss <= -1.93 mnat; Go at -1.5 mnat needs time <= 0.65%.
