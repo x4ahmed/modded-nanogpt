@@ -1,7 +1,9 @@
 # mudd-mid: per-token reads from existing snapshots at middle layers (Phase 3, design B)
 
-**Status (2026-11-30):** built and CPU-tested (user, 2026-11-30: "Build B"); not yet run on a GPU. Next: the
-smoke gate, then the seed-999 pair below.
+**Status (2026-11-30):** seed-999 pair done (Phase 3 row 5, label mudd-mid-10, code 7bf7786): -1.30 mnat /
++2.073% time. Between Kill (> -1) and Go (<= -2 with time <= 0.43%/mnat): the user decides. Noise-level on one
+seed; time just under the 2.1% ceiling, ~2x the estimate. Still to check: the `MUDD_MID site=` lines
+(mix_ratio, fair test?). Result section at the end.
 
 Branch `experiment/mudd-mid` from `baseline` 5be1ba0, plus the pair runner (bd254c4) and the gate's allocator
 fix (dc97aff), both cherry-picked from experiment/hc-delta. One idea; knob off = the record's code path.
@@ -85,3 +87,26 @@ source ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt && git fetc
 RTX_MUDD_MID=1 python -u tests/check_rtx5090.py --seed 999 2>&1 | tee logs/smoke-mudd-mid.console.txt
 python -u tools/run_pair.py --seeds 999 --label mudd-mid-10 --candidate-env RTX_MUDD_MID=1 2>&1 | tee logs/pair-mudd-mid-10.console.txt
 ```
+
+## Row 5: seed-999 pair, default 10 lanes (2026-11-30)
+Question: do per-token reads of cache[0] / cache[3] at six middle sublayers recover part of P2's -6.3 mnat at
+a small time cost? Command as above (label mudd-mid-10, `--candidate-env RTX_MUDD_MID=1`, default sites).
+
+### Result (2026-11-30, seed 999, code 7bf7786, Sarmata RTX 5090, logs/pairs/20261130T014404Z)
+| Run | Baseline loss / s | Candidate loss / s | Loss delta | Time delta |
+| --- | --- | --- | --- | --- |
+| 10 lanes (default sites) | 3.294800 / 839.427 | 3.293500 / 856.830 | -0.001300 | +17.403 s (+2.073%) |
+
+W&B: baseline-for-mudd-mid-10-1gpu-seed-999, mudd-mid-10-1gpu-seed-999.
+- By the rule: -1.30 mnat is between Kill (> -1) and Go (<= -2): the user decides. n=1; with the project's
+  paired SD of 0.45-1.36 mnat it is 1.0-2.9 SD from 0, 0.2-0.7 SD from -1 and 0.5-1.6 SD from -2: noise-level.
+- Time +2.073%: inside the 2.1% ceiling (no profiling forced by the rule), 1.7-3.5x the +0.6-1.2% estimate;
+  0.21% per lane against 0.06-0.10%. At 0.43%/mnat, -1.3 mnat pays for only +0.56%; the time costs ~4.8 mnat,
+  net ~+3.5 mnat worse. Passing Go at -2 mnat would need <= 0.86%.
+- Against Phase 3 (loss mnat / time %, %/mnat): P2 hc-streams -6.34 / +54.3 (8.6); hc-delta row 3 n=2 static
+  -1.09 / +4.6 (4.3); row 4 n=4 static -1.17 / +12.3 (10.6); P1 resid-groups seed 999 -1.40 / +1.10, 3-seed
+  mean -0.41 / +1.00 (2.4); this row -1.30 / +2.07 (1.6). Best loss-per-time so far after P1's seed 999, and 21%
+  of P2's loss for 3.8% of its time; per-token reads alone are no larger than static streams on one seed.
+- Not yet seen: the proof line, the gate line, the ten `MUDD_MID site=` lines (mix_ratio; < 0.05 at every site
+  would mean "not tested fairly"). Both final losses end in "00" (the trainer prints 6 decimals): confirm them
+  from the logs' final_val_loss lines.
