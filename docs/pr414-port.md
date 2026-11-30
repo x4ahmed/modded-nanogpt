@@ -32,7 +32,8 @@ New for #414:
 - Truncated attention backward (#404, stages 1-2, short layers 384->256 and 640->384 tokens): FlexAttention's backward
   rebuilds P from the forward's LSE under mask_mod, so the short masks read their window from a device scalar that the
   trainer narrows between forward and backward (`portable/attention.py` ShortWindow). CPU test: equals an fp64
-  reference of FA3's truncated estimator to 1e-9.
+  reference of FA3's truncated estimator to 1e-9. At start-up the trainer checks the same on the GPU with compiled
+  FlexAttention (`check_truncated_backward`), so a backward that ignored the narrowed window fails loudly.
 - Canonical mask (#404): posix_spawn builder and chunked upload between steps, as in the record.
 - n-gram Adam: the record's merge + Adam kernel (`merge_adam_rows_`) over every row, each its own entry.
 

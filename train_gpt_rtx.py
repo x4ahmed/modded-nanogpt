@@ -68,7 +68,7 @@ from track_1_short.perf.kernels.moe_mlp import prime_grouped_stage_cache
 from track_1_short.perf.kernels.sampled_cross_entropy import SAMPLED_CE_KERNELS, SAMPLED_CE_LUT_KERNELS
 from track_1_short.perf.pinned_batches import PinnedBatchStaging
 from track_1_short.portable import config as rtx
-from track_1_short.portable.attention import build_training_window_masks, build_window_masks
+from track_1_short.portable.attention import build_training_window_masks, build_window_masks, check_truncated_backward
 from track_1_short.portable.data import MicrobatchLoader, microbatch_cu_seqlens_rows, validation_batches
 from track_1_short.portable.grads import GradAccumulator
 from track_1_short.portable.memory import MemoryReport, gib
@@ -220,6 +220,10 @@ def main():
     for p in ALL_CANDIDATE_COUNTS:
         assert check_ce_lut_matches_plain(SAMPLED_CE_LUT_KERNELS[p], SAMPLED_CE_KERNELS[p], p), \
             f"[kernels] the LUT cross-entropy kernel differs from the plain one at width {p}"
+    # The truncated attention backward rides on FlexAttention reading its narrowed window in the backward: check that the
+    # compiled kernels do (a wrong one would silently train the exact gradient).
+    problem = check_truncated_backward(device)
+    assert problem is None, f"[attention] {problem}"
     sampled_dw_stages = [i for i, s in enumerate(TRAINING_STAGES)
                          if s.batch_size // rtx.VIRTUAL_WORLD >= sampled_head.MIN_ROWS]
     print0(f"rtx-pr414: sampled lm_head dW (1 row in {sampled_head.GROUP}) on stages {sampled_dw_stages} (record rows per "
