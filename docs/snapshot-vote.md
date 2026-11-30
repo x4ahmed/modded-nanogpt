@@ -1,6 +1,6 @@
 # snapshot-vote: let late snapshots vote with the final model (Phase 3)
 
-**Status (2026-11-30):** seed-999 training and snapshot saving complete; GPU evaluation incomplete after a weight assertion. Best printed gain: 0.489 mnat (90% final + 10% final-preavg probability mixture); routing results and the final decision remain pending. Initial CPU coverage: tests/test_snapshot_vote.py 33, suite 66/66.
+**Status (2026-12-01): CLOSED, dropped by the pre-registered rule, pending the user's acknowledgement.** Seed 999's full evaluation (261 variants, status=pass) found a best gain of 0.489 mnat (90% final + 10% final-preavg probability mixture), picked in-sample and under the 0.5 mnat drop line, so seed 1000 is not run. Every routing (f) variant was worse (+14.9 to +43.2 mnat). CPU coverage: tests/test_snapshot_vote.py 33, suite 66/66.
 Branch `experiment/snapshot-vote` from `baseline` 5be1ba0, plus the pair runner (bd254c4) and the gate's
 allocator fix (dc97aff), as experiment/ws-probe carries them.
 
@@ -103,7 +103,7 @@ grep -E "final_reproduces|variant=alone|SNAPVOTE (best|summary|status)|SNAPKEY|S
 - (f) `route` competes under the same rule as b-e.
 - Note: seed 999's pick is in-sample (the grid is chosen on the same tokens); only seed 1000 is a clean test.
 
-## Partial GPU result (2026-11-30, seed 999)
+## Partial GPU result (2026-11-30, seed 999; superseded by the full result below)
 
 Source: user-pasted, filtered `logs/eval-snapshots-seed-999.console.txt` and
 `logs/snapshot-vote-seed-999.console.txt`; not a full raw-log audit. Run
@@ -136,5 +136,57 @@ all 11 vote-path checks passed (largest difference 0.0030 mnat), and all nine re
   0.7 setting. The remaining all-model switch/soft votes and all context-routing results were not
   reported; there is no `SNAPVOTE best`, `summary`, or final `status=pass`. The whole-idea decision
   remains pending, including the routing variant.
-- Next: correct the evaluator and rerun evaluation using the existing snapshots. Retraining seed 999
-  is unnecessary; finish selection before applying the agreed seed-1000 confirmation rule.
+- Done: the evaluator was fixed (1555b39) and rerun from the same snapshots; see the full result below.
+
+## Full seed-999 result (2026-12-01, seed 999, code 735d459, eval 1555b39)
+
+Question: does any vote or routing of the late snapshots beat the final weights by >= 1.0 mnat?
+Run: the Training command above (seed 999, Sarmata 5090), run `41067c14-d23b-4fe5-b0f3-eab63419b1fc`, then the
+Evaluation command above rerun at 1555b39 (after 5ebac39: reproduce tolerance 1e-5) into
+`logs/eval-snapshots-seed-999-v2.console.txt` (the crashed first pass is the v1 log).
+
+- Training: `final_val_loss` 3.295754; 910 s. Single run, no fresh baseline pair, so time is recorded, not judged.
+  Snapshot writes stalled training 60.6 s in total (wait_ms 29.9 s at step 960, 27.6 s at final-preavg).
+- Evaluation: 261 variants, `SNAPVOTE status=pass`, 1,910 s. Final reproduced as 3.2957516 (diff 2.6e-6 < 1e-5).
+
+### Result (2026-12-01, seed 999, 735d459 + 1555b39)
+
+Each model alone, validation loss change vs final (mnat; the held-out train slice agrees within ~1 mnat for every one):
+
+| Model | Change vs final (mnat) |
+| --- | --- |
+| step-900 | +191.8 |
+| step-925 | +186.3 |
+| step-950 | +162.9 |
+| step-960 | +166.9 |
+| step-1000 | +105.9 |
+| step-1050 | +81.7 |
+| step-1100 | +60.7 |
+| step-1150 | +24.5 |
+| step-1180 | +18.4 |
+| final-preavg | +19.3 |
+
+Best variant per family (mnat, negative = better; picked in-sample from 261 variants):
+
+| Family | Best variant | Change vs final (mnat) |
+| --- | --- | --- |
+| prob | final + final-preavg, w=0.1 | -0.489 |
+| loglin | final + final-preavg, w=0.1 | -0.307 |
+| switch:maxp | final + step-1180 | +9.67 |
+| soft | maxp beta=1, final + step-1180 | +2.73 |
+| route (f) | mean keys, tau=10, thr_q=0.5, eps_q=0.25, fallback 63% | +14.9 |
+
+- Verdict by the rule: best gain 0.489 mnat < 0.5 drop line, so DROPPED, pending the user's acknowledgement; seed 1000
+  is not run. n=1, no SD; the 0.489 is an in-sample best of 261, so the clean gain is likely smaller. Training noise
+  between same-seed runs is ~1 mnat; only a second seed would measure how much of 0.489 survives it.
+- Routing (f): all 54 variants worse, +14.9 to +43.2. Loss improves steadily as fallback to final rises (0% fallback
+  +42, 63% +15). Routing did spread: with no fallback, step-960 got 23% and step-1180 22% of positions under mean keys;
+  k-means keys spread evenly at 4-16%. The fingerprints differ, but they route to weaker models.
+- Other pairs: step-1150 w=0.1 -0.31, step-1180 w=0.1 -0.45; every pair with steps 900-1100 is worse at every weight;
+  all-model mixes +6.1 to +26.3. The best prob weight is the grid's smallest (0.1).
+- SNAPRANK, snapshot - final: rank 64 keeps 17-28% of the energy (qk 60%); rank 128 keeps 31-49% (qk 89%).
+- Likely reason: mid-run weights are far worse (LR still high, before the cooldown). The record's tail averaging already
+  takes the small ensembling gain late weights offer: final vs final-preavg is that averaging, and mixing them adds
+  only 0.49. Confidence and fingerprint choices send tokens to weaker models. The low printed train loss near step 950
+  came from the sampled-softmax candidate count (14,336 until step 963, 24,576, then full softmax from 1106), not from
+  better weights.
