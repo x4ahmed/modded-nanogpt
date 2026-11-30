@@ -14,7 +14,9 @@ each: n = 2 all layers -2.576 mnat / +29.08%; n = 4 layers 0-6 only -3.363 mnat 
 cheap piece that holds most of the gain: cost and gain both scale with streams x streamed sublayers, so every
 config costs 9-11% port time per mnat (break-even 0.43%). Continuing, and how, is the user's decision. Not
 yet seen: proof lines and gate memory of the ablation pairs, and whether `tests/check_hc_equivalence.py` was
-run. See "Seed-999 pair", "Seed 1000", "Learned gates", "n = 2" and "Layers 0-6" below.
+run. See "Seed-999 pair", "Seed 1000", "Learned gates", "n = 2" and "Layers 0-6" below. Next (user
+2026-11-30, make P2 fast): stage 0, a bandwidth-floor microbenchmark with a registered PARK / BUILD_STAGE_A
+rule, see "Stage 0" at the end.
 
 First smoke (85b07c1, 2026-11-29) failed the headroom check: peak allocated 22.01 GiB (under the 29.5
 stop), reserved 26.23, outside 4.80, headroom 0.32 GiB. Cause: the gate initialized CUDA before the trainer
@@ -355,3 +357,40 @@ Second seeds, by the rule (inside tmux on the 5090 allocation; the user decides 
 ```bash
 python -u tools/run_pair.py --seeds 1000 --label hc-streams-4-l6 --candidate-env RTX_HC_STREAMS=4 --candidate-env RTX_HC_STREAMS_LAST_LAYER=6 2>&1 | tee logs/pair-hc-streams-4-l6-seed-1000.console.txt
 ```
+
+## Stage 0: bandwidth floor (2026-11-30)
+
+The user chose to make P2 fast (2026-11-30). Stage 0 asks, before any build, whether any implementation can
+pay: a GPU microbenchmark, no training, ~5 min (mostly compiles): `tools/bench_hc_floor.py`. Per sublayer,
+forward + backward (autograd.grad w.r.t. every input), eager and compiled (dynamic=False, fullgraph), each
+timed as one CUDA-graph replay with L2 flushed before it, median of 200; shapes 16,384 tokens x 768, bf16,
+B = 1:
+- record: the record's stream ops, norm(x) and scale(r, x) + y (perf/residual_fusion.py, fp8 path);
+- p2: the branch's ops, coefficients, norm(read(X)), write(X) (perf/hyper_streams.py), n = 4;
+- touch: X * 0.9 on 1 and 4 streams (read + write forward, read + write backward). touch4 - touch1 is the
+  floor of moving 3 extra bf16 streams, which no implementation avoids.
+Projection: extra us x 17 sublayers x 20,060 microbatches against 41.9 ms per microbatch (840.5 s). A lower
+bound: P2's other n-wide ops (injections, cache readouts, layer-6 skip, MUDD recombination) are not counted.
+
+RULE (user approved 2026-11-30, before running): on the compiled touch floor,
+- > 2.6% port time (-6.15 mnat x 0.43%/mnat, break-even): fast P2 cannot pay on the port: PARK, do not
+  build stage A;
+- <= 2.6%: build stage A, `RTX_HC_STREAMS_IMPL` = 1 lean exact | 2 fused Triton. Stage A's rule: Go to
+  stage B if loss <= -4.6 mnat and time% <= 0.43 x |mnat|.
+Researcher's expectation: 7-9% (PARK).
+
+Inside the 5090 allocation (same as the pairs; tmux, no training running on the GPU):
+
+```bash
+source ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt && git fetch origin && git switch experiment/hc-streams && git pull --ff-only && python -u tools/bench_hc_floor.py 2>&1 | tee logs/hc-floor.console.txt
+grep "^HC_FLOOR" logs/hc-floor.console.txt
+```
+
+Output: a header (`gpu=`, L2, shapes); one `case` line per op and mode (median / min us, `timing=cuda_graph`,
+or `stream` after a printed `warning=graph_capture_failed`); per mode `record_ops_us p2_ops_us p2_extra_us
+p2_ops_pct touch_extra_us touch_floor_pct touch_extra_gbps` (the last a sanity check against the GPU's
+bandwidth); then the compiled summary `HC_FLOOR touch_floor_pct=.. p2_ops_pct=.. ..` and
+`HC_FLOOR verdict=PARK|BUILD_STAGE_A`. p2_ops_pct shows how much of P2's measured +54% these ops explain.
+CPU: `tests/test_bench_hc_floor.py` (8 tests: projection, verdict at 2.6, record and p2 ops vs fp64
+references, gradient wiring, `--cpu-tiny`). The eager path also ran once on a laptop RTX 3050 (graph
+capture works; numbers meaningless there); the compiled path was not run before the 5090.
