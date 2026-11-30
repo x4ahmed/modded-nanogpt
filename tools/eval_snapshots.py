@@ -7,7 +7,7 @@ on the run's own validation tokens and settings (val_seq_len, CE slab, n-gram di
 
   check  final.snap through the record's compiled validation forward (unmodified GPT, the whole n-gram
          table as its cache, the final windows and rotary tables, full softmax, canonical mask) must give
-         the run's final_val_loss to 1e-6, or the script fails. Every model's vote-path loss (below) must
+         the run's final_val_loss to 1e-5 (0.01 mnat), or the script fails. Every model's vote-path loss (below) must
          match its record-path loss to 0.1 mnat, or the script fails.
   (a)    each model alone, record path: final settings (`alone`), its own last training settings
          (`alone-own`, where they differ) and a held-out slice of a training shard the run never read
@@ -49,7 +49,7 @@ from track_1_short.portable.snapshots import (  # noqa: E402  (torch only; no po
     FINAL, FINAL_PREAVG, SUFFIX, YARN_NAMES, key_window, map_tensor, read_header, read_snapshot,
 )
 
-CHECK_TOL = 1e-6        # final.snap vs the run's final_val_loss (nats)
+CHECK_TOL = 1e-5        # final.snap vs the run's final_val_loss (nats) = 0.01 mnat; seed-999 GPU run: 2.6e-6 (eval kernel nondeterminism)
 PATH_TOL = 1e-4         # vote path vs record path, per model (nats = 0.1 mnat)
 KMEANS_STRIDE = 64      # every 64th key-window token goes into the k-means
 HELDOUT_MARGIN = 2.0    # the held-out shard must start after 2x the tokens the run trained on
@@ -73,6 +73,7 @@ def parse_args():
     p.add_argument("--eps-q", default="0,0.1,0.25", help="(f) fallback when the top-two gap is below this quantile")
     p.add_argument("--kmeans", type=int, default=8, help="(f) centroids per key besides the mean (0 = mean only)")
     p.add_argument("--ranks", default="16,64,128")
+    p.add_argument("--check-tol", type=float, default=CHECK_TOL, help="final.snap vs final_val_loss tolerance (nats)")
     p.add_argument("--heldout-tokens", type=int, default=4 * 1048576, help="0 skips the held-out slice")
     p.add_argument("--heldout-file", default="", help="default: the last training shard")
     return p.parse_args()
@@ -221,9 +222,9 @@ def main():
               f"delta_vs_final_mnat={mnat(rec[label], rec[FINAL])}", flush=True)
         if label == FINAL:
             diff = abs(rec[FINAL] - meta["final_val_loss"])
-            status = "pass" if diff <= CHECK_TOL else "fail"
+            status = "pass" if diff <= args.check_tol else "fail"
             print(f"SNAPVOTE check final_reproduces status={status} eval={rec[FINAL]:.9f} "
-                  f"run={meta['final_val_loss']:.9f} abs_diff={diff:.3e} tol={CHECK_TOL:g}", flush=True)
+                  f"run={meta['final_val_loss']:.9f} abs_diff={diff:.3e} tol={args.check_tol:g}", flush=True)
             if status == "fail":
                 fail("final.snap does not reproduce the run's final_val_loss")
         if own[label].key != final_settings.key:

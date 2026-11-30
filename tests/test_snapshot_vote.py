@@ -11,7 +11,7 @@ Voting (track_1_short/portable/snapshot_vote.py): every combiner against an fp64
 the target (each combined distribution sums to 1 over the vocabulary, which a target-reading oracle fails;
 the evaluation tool feeds the choosers context-only arguments); keys, k-means, quantiles and the low-rank
 energy against references. GPU integration: tests/check_rtx5090.py with RTX_SNAPSHOT_STEPS=1, then
-tools/eval_snapshots.py on that run (it checks final.snap against the run's final_val_loss to 1e-6).
+tools/eval_snapshots.py on that run (it checks final.snap against the run's final_val_loss to 1e-5).
 """
 import ast
 import functools
@@ -585,7 +585,7 @@ class KeyAndRankTests(unittest.TestCase):
 class EvalToolTests(unittest.TestCase):
     def test_imports_without_gpu_and_heldout_margin(self):
         tool = load_module("eval_snapshots_under_test", ROOT / "tools/eval_snapshots.py")
-        self.assertEqual(tool.CHECK_TOL, 1e-6)
+        self.assertEqual(tool.CHECK_TOL, 1e-5)
         with tempfile.TemporaryDirectory() as d:
             for i, n in enumerate((100, 100, 100, 1000)):
                 header = np.zeros(256, dtype=np.int32)

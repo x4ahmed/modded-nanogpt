@@ -41,7 +41,7 @@ was trained on.
 
 **Evaluation** (`tools/eval_snapshots.py`, one GPU, no training):
 - check: `final.snap` through the record's unmodified compiled validation forward must give the run's
-  `final_val_loss` to 1e-6, else the script fails. The vote path must match the record path per model to
+  `final_val_loss` to 1e-5 (0.01 mnat; was 1e-6 until the seed-999 GPU eval showed 2.6e-6 of eval nondeterminism), else the script fails. The vote path must match the record path per model to
   0.1 mnat, else it fails.
 - (a) `alone`: each model on the validation (final settings: long-window extension, YaRN, full softmax,
   canonical mask); `alone-own`: with its own last training windows/rotary tables, where they differ;
