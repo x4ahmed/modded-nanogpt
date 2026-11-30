@@ -13,6 +13,8 @@ unfused, plain torch ops on the 4-D state (model/gpt.py calls these behind `if s
   readout       R(X) = mean_j X_j, fp32 accumulation. The mean (not HC's sum) keeps the n = 1 net at init:
                 identical streams with H_post = 1 read out as the single stream, and every read goes
                 through norm(), so the scale of sum_j H_pre_j does not matter.
+  last layer    RTX_HC_STREAMS_LAST_LAYER = L: the streams live in layers 0..L only; right after layer L
+                X collapses to R(X) and the later layers run the record's single-stream code.
 
 Init (initial_bias): phi = 0, alpha = 0.01, b_post = 0 (H_post = 1), b_pre = logit(0.7) on stream
 (s mod n) of sublayer s and logit(0.1) on the others, so the reads differ and the streams' gradients
@@ -70,6 +72,13 @@ def read(x: Tensor, pre: Tensor) -> Tensor:
 def write(x: Tensor, r: Tensor, post: Tensor, y: Tensor) -> Tensor:
     """X <- r X + H_post y: r a 0-D lambda or a per-token (B, T, 1) coefficient, y (B, T, D)."""
     return r * x + lanes(post, x.dtype) * y
+
+
+def effective_last_layer(last_layer: int) -> int:
+    """RTX_HC_STREAMS_LAST_LAYER: layer 7 has no compute sublayer (it only rescales and injects, which
+    commute with the mean readout), so streams through layer 7 are streams through layer 6, collapsed after
+    it (as RTX_HC_DELTA_LAST_LAYER on experiment/hc-delta)."""
+    return 6 if last_layer == 7 else last_layer
 
 
 def readout(x: Tensor) -> Tensor:

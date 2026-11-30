@@ -16,6 +16,9 @@ under PORTABLE and default to values sized for one 32 GB RTX 5090:
   RTX_HC_STREAMS         experiment/hc-streams: 0 (default) = the record's one residual stream; n in 2..8 =
                          n residual streams without mixing, read and written per sublayer through
                          learned H_pre / H_post (perf/hyper_streams.py, model/gpt.py).
+  RTX_HC_STREAMS_LAST_LAYER  with RTX_HC_STREAMS only: the streams run in layers 0..L (default 10 = all
+                         layers), are collapsed by the mean readout right after layer L, and layers L+1..10
+                         run the record's single-stream path. 0-10; 7 = 6 (layer 7 has no compute sublayer).
 """
 import os
 
@@ -32,6 +35,7 @@ EVAL_CE_SLAB_ROWS = int(os.environ.get("RTX_EVAL_CE_SLAB_ROWS", "4096"))
 WARMUP_MICROBATCHES = int(os.environ.get("RTX_WARMUP_MICROBATCHES", "2"))
 MAX_STEPS = int(os.environ["RTX_MAX_STEPS"]) if os.environ.get("RTX_MAX_STEPS") else None
 HC_STREAMS = int(os.environ.get("RTX_HC_STREAMS") or "0")
+HC_STREAMS_LAST_LAYER = int(os.environ.get("RTX_HC_STREAMS_LAST_LAYER") or "10")
 
 assert MICROBATCH_TOKENS % 2048 == 0, "microbatches are whole 2048-token units"
 assert NGRAM_DIVISOR >= 1 and NGRAM_DIVISOR & (NGRAM_DIVISOR - 1) == 0 and NGRAM_DIVISOR <= 2048
@@ -39,3 +43,5 @@ assert VAL_SEQ_LEN % 128 == 0, "validation forwards are whole attention blocks"
 assert EVAL_CE_SLAB_ROWS > 0 and WARMUP_MICROBATCHES >= 1
 assert MAX_STEPS is None or MAX_STEPS >= 1
 assert HC_STREAMS == 0 or 2 <= HC_STREAMS <= 8, "RTX_HC_STREAMS: 0 (off) or 2-8 streams"
+assert HC_STREAMS or not os.environ.get("RTX_HC_STREAMS_LAST_LAYER"), "RTX_HC_STREAMS_LAST_LAYER needs RTX_HC_STREAMS"
+assert 0 <= HC_STREAMS_LAST_LAYER <= 10, "RTX_HC_STREAMS_LAST_LAYER: 0-10 (7 = 6: layer 7 has no compute sublayer)"

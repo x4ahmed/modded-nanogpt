@@ -4,6 +4,7 @@ perf/hyper_streams.py against fp64 references and gradcheck; a toy net with mode
 that must reproduce the single-stream net at init; the knob; the model's hc_* parameters (GPT built on the
 CPU with the GPU kernel modules stubbed, never run); the optimizer table; a fullgraph trace. GPU integration:
 tests/check_rtx5090.py with RTX_HC_STREAMS=4, and the one-off tests/check_hc_equivalence.py.
+RTX_HC_STREAMS_LAST_LAYER (streams in layers 0..L, collapsed after L): LastLayer* classes at the end.
 """
 import ast
 import contextlib
@@ -64,12 +65,13 @@ def stubbed_track_modules(**env):
             sys.meta_path.remove(finder)
 
 
-def import_config(value=None):
-    """portable/config.py imported with RTX_HC_STREAMS=value (None: unset)."""
-    env = {} if value is None else {"RTX_HC_STREAMS": value}
+def import_config(value=None, last_layer=None):
+    """portable/config.py imported with RTX_HC_STREAMS=value, RTX_HC_STREAMS_LAST_LAYER=last_layer (None: unset)."""
+    env = {k: v for k, v in (("RTX_HC_STREAMS", value), ("RTX_HC_STREAMS_LAST_LAYER", last_layer)) if v is not None}
     with patch.dict(sys.modules), patch.dict(os.environ, env):
-        if value is None:
-            os.environ.pop("RTX_HC_STREAMS", None)
+        for key in ("RTX_HC_STREAMS", "RTX_HC_STREAMS_LAST_LAYER"):
+            if key not in env:
+                os.environ.pop(key, None)
         sys.modules.pop("track_1_short.portable.config", None)
         return importlib.import_module("track_1_short.portable.config")
 
@@ -79,10 +81,11 @@ class _Fp8CacheStub(nn.Module):
         super().__init__()
 
 
-def build_gpt(streams):
-    """The real GPT, built on the CPU at RTX_HC_STREAMS=streams (kernel helpers stubbed), cast as main() does.
-    Returns (gpt module, model)."""
-    with stubbed_track_modules(RTX_HC_STREAMS=str(streams)):
+def build_gpt(streams, last_layer=None):
+    """The real GPT, built on the CPU at RTX_HC_STREAMS=streams (and RTX_HC_STREAMS_LAST_LAYER=last_layer
+    unless None; kernel helpers stubbed), cast as main() does. Returns (gpt module, model)."""
+    env = {} if last_layer is None else {"RTX_HC_STREAMS_LAST_LAYER": str(last_layer)}
+    with stubbed_track_modules(RTX_HC_STREAMS=str(streams), **env):
         gpt = importlib.import_module("track_1_short.model.gpt")
         with patch.object(gpt, "PackedQKVFP8Cache", _Fp8CacheStub), \
                 patch.object(gpt, "lm_head_inverse_scale", lambda w_s, device: torch.ones(1)), \
@@ -435,8 +438,8 @@ class ModelWiringTests(unittest.TestCase):
         self.assertFalse(m.hc_phi.any().item())
         self.assertTrue(torch.equal(m.hc_alpha.data, torch.full((17, 2), 0.01)))
         self.assertTrue(torch.equal(m.hc_bias.data, hs.initial_bias(17, 4)))
-        self.assertEqual(m.hc_proof_line(), "RTX_HC_STREAMS=4 hc_sublayers=17 hc_reads=15 hc_params=417962 "
-                                            "init=replicate readout=mean h_res=identity")
+        self.assertEqual(m.hc_proof_line(), "RTX_HC_STREAMS=4 hc_last_layer=10 hc_sublayers=17 hc_reads=15 "
+                                            "hc_params=417962 init=replicate readout=mean h_res=identity")
         sys.path.insert(0, str(ROOT / "tests"))
         try:
             check = importlib.import_module("check_rtx5090")
@@ -459,8 +462,14 @@ class ModelWiringTests(unittest.TestCase):
             for child in ast.iter_child_nodes(node):
                 parents[child] = node
 
+        # hc_live (RTX_HC_STREAMS_LAST_LAYER) is `bool(self.hc_n) and i <= self.hc_last_layer`: off when hc_n is.
+        hc_live_defs = [n for n in ast.walk(forward) if isinstance(n, ast.Assign)
+                        and any(isinstance(t, ast.Name) and t.id == "hc_live" for t in n.targets)]
+        self.assertEqual([ast.unparse(n.value) for n in hc_live_defs], ["bool(self.hc_n) and i <= self.hc_last_layer"])
+
         def tests_knob(test):
-            return any(isinstance(n, ast.Attribute) and n.attr == "hc_n" for n in ast.walk(test))
+            return any((isinstance(n, ast.Attribute) and n.attr == "hc_n") or (isinstance(n, ast.Name) and n.id == "hc_live")
+                       for n in ast.walk(test))
 
         def guarded(node):
             child, parent = node, parents.get(node)
@@ -474,7 +483,7 @@ class ModelWiringTests(unittest.TestCase):
 
         uses = [n for n in ast.walk(forward)
                 if (isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "hyper_streams")
-                or (isinstance(n, ast.Name) and n.id.startswith("hc_") and n.id != "hc_params")]
+                or (isinstance(n, ast.Name) and n.id.startswith("hc_") and n.id not in ("hc_params", "hc_live"))]
         self.assertGreater(len(uses), 20)
         self.assertEqual([ast.unparse(n) for n in uses if not guarded(n)], [])
 
@@ -504,9 +513,10 @@ class RealForwardTests(unittest.TestCase):
         cls.inputs = torch.randint(0, 50257, (cls.T,), generator=g)
         cls.slots = torch.randint(0, cls.off.ngram_cache.size(0), (2 * cls.T,), generator=g)
 
-    def forward(self, model, train, fp64_head_norm=False):
+    def forward(self, model, train, fp64_head_norm=False, patches=None):
         """fp64_head_norm: rms_norm_with_head (layers 1, 2, 8) computed in fp64 like F.rms_norm, instead of
-        its fp32 upcast (exact for bf16 input), which rounds norm(c u) and norm(u) differently at ~1e-7."""
+        its fp32 upcast (exact for bf16 input), which rounds norm(c u) and norm(u) differently at ~1e-7.
+        patches: extra gpt module globals for this call (e.g. a recording `scale`)."""
         # Each build_gpt is a fresh import: patch the model's own class and module globals.
         T, cls, module = self.T, type(model), type(model).forward.__globals__
         attn_cls = type(model.attn["0"])
@@ -532,6 +542,7 @@ class RealForwardTests(unittest.TestCase):
             value_embed_lookup=lambda table, ids, k, grad: table.view(k, -1, table.size(-1))[:, ids].unbind(0),
             quantize_dual_layout_fused=lambda x, s, fmt: (x, x),
             rms_norm_with_head=head_norm,
+            **(patches or {}),
         )
         cfg = module["ForwardScheduleConfig"](mtp_weights=None, prefix_weight=None, ws_short=1, ws_long=1,
                                               train_max_seq_len=T)
@@ -628,6 +639,229 @@ class OptimizerWiringTests(unittest.TestCase):
                 self.assertEqual(set(m.scatter_order), labels)
                 self.assertEqual(set(m.work_order), labels)
                 self.assertTrue(labels <= set(m.param_table))
+
+
+
+# ---------------------------------------------------------------------------------------------------
+# RTX_HC_STREAMS_LAST_LAYER = L: streams in layers 0..L, collapsed to R(X) right after layer L.
+
+ACTIVE_SUBLAYERS = {L: [s for s in SPEC_SUBLAYERS if int(s[:-1]) <= L] for L in range(11)}
+R7A = 1.5  # a bf16-exact resid lambda given only to layer 7's attention row: marks layer 7's scale() call
+
+
+class LastLayerKnobTests(unittest.TestCase):
+    def test_default_is_all_layers(self):
+        self.assertEqual(import_config("4").HC_STREAMS_LAST_LAYER, 10)
+        self.assertEqual(import_config("4", "").HC_STREAMS_LAST_LAYER, 10)
+        self.assertEqual(import_config().HC_STREAMS_LAST_LAYER, 10)  # off: unused
+
+    def test_range_and_needs_streams(self):
+        for value in range(11):
+            self.assertEqual(import_config("2", str(value)).HC_STREAMS_LAST_LAYER, value)
+        for value in ("11", "-1"):
+            with self.subTest(value=value), self.assertRaises(AssertionError):
+                import_config("4", value)
+        for streams in (None, "0"):
+            with self.subTest(streams=streams), self.assertRaises(AssertionError):
+                import_config(streams, "6")
+
+    def test_seven_counts_as_six(self):
+        self.assertEqual([hs.effective_last_layer(L) for L in range(11)], [0, 1, 2, 3, 4, 5, 6, 6, 8, 9, 10])
+
+
+class LastLayerGateTests(GateTests):
+    def configure(self, **env):
+        with patch.dict(os.environ):
+            if "RTX_HC_STREAMS_LAST_LAYER" not in env:
+                os.environ.pop("RTX_HC_STREAMS_LAST_LAYER", None)
+            return super().configure(**env)
+
+    def test_last_layer_survives_the_wipe(self):
+        streams, env = self.configure(RTX_HC_STREAMS="4", RTX_HC_STREAMS_LAST_LAYER="6")
+        self.assertEqual((streams, env["RTX_HC_STREAMS_LAST_LAYER"]), (4, "6"))
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(self.check().hc_last_layer(), 6)
+        _, env = self.configure(RTX_HC_STREAMS="4")
+        self.assertNotIn("RTX_HC_STREAMS_LAST_LAYER", env)
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(self.check().hc_last_layer(), 10)
+
+    @staticmethod
+    def check():
+        sys.path.insert(0, str(ROOT / "tests"))
+        try:
+            return importlib.import_module("check_rtx5090")
+        finally:
+            sys.path.remove(str(ROOT / "tests"))
+
+    def test_gate_proof_line_matches_the_model(self):
+        check = self.check()
+        for L in (0, 3, 4, 6, 7, 8, 9, 10):
+            with self.subTest(L=L), patch.dict(os.environ, RTX_HC_STREAMS_LAST_LAYER=str(L)):
+                _, model = build_gpt(2, L)
+                self.assertEqual(check.hc_proof_line(2, check.hc_last_layer()), model.hc_proof_line())
+                self.assertEqual(check.hc_num_sublayers(check.hc_last_layer()), model.hc_bias.size(0))
+
+
+class LastLayerModelTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.gpt, cls.all = build_gpt(4)
+        _, cls.explicit = build_gpt(4, 10)
+        _, cls.six = build_gpt(4, 6)
+        _, cls.seven = build_gpt(4, 7)
+
+    def test_explicit_ten_is_the_default(self):
+        shapes = lambda m: [(n, tuple(p.shape), p.dtype) for n, p in m.named_parameters()]
+        self.assertEqual(shapes(self.explicit), shapes(self.all))
+        self.assertEqual(self.explicit.hc_proof_line(), self.all.hc_proof_line())
+        self.assertEqual(self.explicit.hc_sublayers, self.gpt.HC_SUBLAYERS)
+
+    def test_six_keeps_layers_zero_to_six(self):
+        m = self.six
+        self.assertEqual(m.hc_last_layer, 6)
+        self.assertEqual([f"{i}{'am'[k]}" for i, k in m.hc_sublayers], ACTIVE_SUBLAYERS[6])
+        self.assertEqual(len(ACTIVE_SUBLAYERS[6]), 12)
+        self.assertEqual([(n, tuple(p.shape)) for n, p in m.named_parameters() if n.startswith("hc_")],
+                         [("hc_phi", (12, 4, 768, 8)), ("hc_alpha", (12, 2)), ("hc_bias", (12, 8))])
+        # The rows are the default model's first 12 (same init, same rotation).
+        self.assertTrue(torch.equal(m.hc_bias.data, self.all.hc_bias.data[:12]))
+        self.assertEqual(m.hc_proof_line(), "RTX_HC_STREAMS=4 hc_last_layer=6 hc_sublayers=12 hc_reads=12 "
+                                            "hc_params=295032 init=replicate readout=mean h_res=identity")
+        lines = m.hc_report_lines()
+        self.assertEqual([re.search(r"sublayer=(\S+)", line).group(1) for line in lines], ACTIVE_SUBLAYERS[6])
+        self.assertFalse(any("(pre unused)" in line for line in lines))
+
+    def test_seven_is_six(self):
+        self.assertEqual(self.seven.hc_last_layer, 6)
+        self.assertEqual(self.seven.hc_proof_line(), self.six.hc_proof_line())
+
+    def test_eight_and_nine(self):
+        for L, line in ((8, "hc_last_layer=8 hc_sublayers=14 hc_reads=13"), (9, "hc_last_layer=9 hc_sublayers=15 hc_reads=14")):
+            with self.subTest(L=L):
+                _, m = build_gpt(2, L)
+                self.assertIn(line, m.hc_proof_line())
+                self.assertEqual(len(m.hc_report_lines()), len(ACTIVE_SUBLAYERS[L]))
+                self.assertTrue(m.hc_report_lines()[12].endswith("(pre unused)"))  # 8a
+
+
+class LastLayerForwardTests(RealForwardTests):
+    """GPT.forward in fp64 (RealForwardTests' stand-ins) with RTX_HC_STREAMS_LAST_LAYER=6 against the knob-off
+    model and the default (all layers)."""
+
+    @classmethod
+    def setUpClass(cls):
+        _, cls.off = build_gpt(0)
+        _, cls.on = build_gpt(4)
+        _, cls.six = build_gpt(4, 6)
+        g = torch.Generator().manual_seed(7)
+        for model in (cls.off, cls.on, cls.six):
+            for p in model.parameters():
+                p.data = p.data.double()
+            model.ngram_sign_pool = model.ngram_sign_pool.double()
+        g = torch.Generator().manual_seed(7)
+        cls.off.ngram_cache = torch.randn(cls.off.ngram_cache.shape, generator=g, dtype=F64)
+        with torch.no_grad():
+            cls.off.mlp_bank[:, 1].normal_(0, 0.02, generator=g)
+            for name in ("mudd_w2", "mudd_w2g", "mudd_gate_w2", "smear_gate.weight", "ve_gate_bank"):
+                cls.off.get_parameter(name).normal_(0, 0.05, generator=g)
+            cls.off.resid_lambdas[7, 0] = R7A
+        shared = cls.off.state_dict()
+        for model in (cls.on, cls.six):
+            model.load_state_dict(shared | {k: v for k, v in model.state_dict().items() if k.startswith("hc_")})
+            model.ngram_cache = cls.off.ngram_cache
+        cls.inputs = torch.randint(0, 50257, (cls.T,), generator=g)
+        cls.slots = torch.randint(0, cls.off.ngram_cache.size(0), (2 * cls.T,), generator=g)
+
+    # RealForwardTests' own tests run here too, on this class's models (off vs the default on): still green.
+
+    def traced(self, model, train, swap_layer7_x=None):
+        """forward() with a log of hyper_streams calls and layer 7's scale() (its x recorded, or replaced)."""
+        module = type(model).forward.__globals__
+        events, seen = [], {}
+        real_scale = module["scale"]
+
+        def scale(r, x):
+            if float(r) == R7A:
+                events.append("layer7")
+                seen["x7"] = x
+                if swap_layer7_x is not None:
+                    x = swap_layer7_x
+            return real_scale(r, x)
+
+        hs_module = module["hyper_streams"]
+        wrap = lambda name, fn: (lambda *a, **k: (events.append(name), fn(*a, **k))[1])
+        patches = [patch.object(hs_module, name, wrap(name, getattr(hs_module, name)))
+                   for name in ("coefficients", "read", "write", "readout")]
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            out = self.forward(model, train, fp64_head_norm=True, patches={"scale": scale})
+        return out, events, seen.get("x7")
+
+    def test_six_collapses_after_layer_six(self):
+        for train in (True, False):
+            with self.subTest(train=train):
+                _, events, x7 = self.traced(self.six, train)
+                at7 = events.index("layer7")
+                self.assertEqual(events.count("layer7"), 1)
+                before, after = events[:at7], events[at7 + 1:]
+                self.assertEqual(after, [])                                    # no stream op after layer 6
+                self.assertEqual(before.count("coefficients"), 12)             # 0a..6m, each once
+                self.assertEqual(before.count("read"), 12)
+                self.assertEqual(before.count("write"), 12)
+                self.assertEqual(before.count("readout"), 3)                   # cache[3], post gate, collapse
+                self.assertEqual(before[-1], "readout")                        # the collapse is the last
+                self.assertEqual(x7.dim(), 3)                                  # layer 7 sees one stream
+                _, events_all, _ = self.traced(self.on, train)
+                self.assertNotIn("layer7", events_all)                         # the default: layer 7 on streams
+                self.assertEqual(events_all.count("coefficients"), 17)
+                self.assertEqual(events_all[-1], "readout")                    # the collapse after layer 10
+
+    def test_after_the_collapse_is_the_record_path(self):
+        """Streams identical through 5m (init), live at 6m (random phi, H_post != 1): from the collapsed x on,
+        the L=6 model equals the knob-off model run from that same x at layer 7. Everything else the later
+        layers read (cache[0], cache[3], the post gate) is the off model's (to rounding) by the init
+        equivalence."""
+        six, s6m = self.six, ACTIVE_SUBLAYERS[6].index("6m")
+        saved = six.hc_phi.data.clone(), six.hc_bias.data.clone()
+        g = torch.Generator().manual_seed(21)
+        try:
+            with torch.no_grad():
+                six.hc_phi[s6m].normal_(0, 0.5, generator=g)
+                six.hc_bias[s6m, 4:].normal_(0, 1.0, generator=g)
+            for train in (True, False):
+                with self.subTest(train=train):
+                    out, _, z = self.traced(six, train)
+                    ref_plain, _, x7_off = self.traced(self.off, train)
+                    self.assertGreater((z - x7_off).abs().max().item(), 1e-4)  # the streams changed x
+                    self.assertGreater((out - ref_plain).abs().max().item(), 1e-4)
+                    ref, _, _ = self.traced(self.off, train, swap_layer7_x=z)
+                    torch.testing.assert_close(out, ref, rtol=0, atol=1e-12)
+        finally:
+            six.hc_phi.data, six.hc_bias.data = saved
+
+    def test_six_reproduces_the_record_at_init(self):
+        for train in (True, False):
+            with self.subTest(train=train):
+                ref = self.forward(self.off, train, fp64_head_norm=True)
+                torch.testing.assert_close(self.forward(self.six, train, fp64_head_norm=True), ref, rtol=0, atol=1e-12)
+
+    def test_six_one_backward_from_init(self):
+        six, n = self.six, 4
+        six.zero_grad(set_to_none=True)
+        try:
+            self.forward(six, True).sum().backward()
+            post = six.hc_bias.grad[:, n:]
+            self.assertEqual(tuple(post.shape), (12, n))
+            self.assertTrue(bool(six.hc_phi.grad.any()))
+            spread = post.amax(-1) - post.amin(-1)
+            for s in range(11):  # 0a..6a: a later read tells the streams apart
+                self.assertGreater(spread[s].item(), 1e-9 * post.abs().amax().item(), ACTIVE_SUBLAYERS[6][s])
+            # 6m is the last write before the mean collapse: all streams alike (inherent, as 10m at L = 10).
+            torch.testing.assert_close(post[11], post[11, :1].expand(n), rtol=1e-9, atol=1e-15)
+        finally:
+            six.zero_grad(set_to_none=True)
 
 
 if __name__ == "__main__":

@@ -478,30 +478,35 @@ class GPT(nn.Module):
         self.mudd_gate_b2 = nn.Parameter(bs_init)
 
     def init_hc(self, model_dim: int):
-        """RTX_HC_STREAMS = n streams (perf/hyper_streams.py), one row per HC_SUBLAYERS entry: phi
+        """RTX_HC_STREAMS = n streams (perf/hyper_streams.py), one row per active HC_SUBLAYERS entry (layers
+        0..RTX_HC_STREAMS_LAST_LAYER, a prefix, so HC_INDEX still indexes the rows; 17 at the default 10): phi
         [17, n, D, 2n] (bf16 after cast_matrix_weights_bf16, zero), alpha [17, 2] = (pre, post), bias
         [17, 2n] = (pre, post) fp32. Registered after the GPT's own parameters, so the record's parameters
         keep their relative order (and the replicated Adam flat buffers their relative layout)."""
-        n, num_sublayers = self.hc_n, len(HC_SUBLAYERS)
+        self.hc_last_layer = hyper_streams.effective_last_layer(portable_config.HC_STREAMS_LAST_LAYER)
+        assert self.hc_last_layer not in NO_MLP_LAYERS  # the collapse sits after the layer's MLP
+        self.hc_sublayers = tuple(s for s in HC_SUBLAYERS if s[0] <= self.hc_last_layer)
+        n, num_sublayers = self.hc_n, len(self.hc_sublayers)
         self.hc_phi = nn.Parameter(torch.zeros(num_sublayers, n, model_dim, 2 * n))
         self.hc_alpha = nn.Parameter(torch.full((num_sublayers, 2), hyper_streams.HC_ALPHA_INIT))
         self.hc_bias = nn.Parameter(hyper_streams.initial_bias(num_sublayers, n))
 
     def hc_proof_line(self) -> str:
         num_params = sum(p.numel() for p in (self.hc_phi, self.hc_alpha, self.hc_bias))
-        return (f"RTX_HC_STREAMS={self.hc_n} hc_sublayers={len(HC_SUBLAYERS)} "
-                f"hc_reads={len(HC_SUBLAYERS) - len(HC_WRITE_ONLY)} hc_params={num_params} "
+        num_reads = sum(s not in HC_WRITE_ONLY for s in self.hc_sublayers)
+        return (f"RTX_HC_STREAMS={self.hc_n} hc_last_layer={self.hc_last_layer} "
+                f"hc_sublayers={len(self.hc_sublayers)} hc_reads={num_reads} hc_params={num_params} "
                 f"init=replicate readout=mean h_res=identity")
 
     def hc_report_lines(self) -> list[str]:
-        """Per sublayer: sigmoid(b_pre), 2 sigmoid(b_post) per stream, and alpha (pre, post)."""
+        """Per active sublayer: sigmoid(b_pre), 2 sigmoid(b_post) per stream, and alpha (pre, post)."""
         n = self.hc_n
         bias, alpha = self.hc_bias.detach().float().cpu(), self.hc_alpha.detach().float().cpu()
         fmt = lambda t: " ".join(f"{v:.4f}" for v in t.tolist())
         return [f"HC_STREAMS sublayer={i}{'am'[kind]} pre={fmt(torch.sigmoid(bias[s, :n]))} "
                 f"post={fmt(2 * torch.sigmoid(bias[s, n:]))} alpha={fmt(alpha[s])}"
                 + (" (pre unused)" if (i, kind) in HC_WRITE_ONLY else "")
-                for s, (i, kind) in enumerate(HC_SUBLAYERS)]
+                for s, (i, kind) in enumerate(self.hc_sublayers)]
 
     def forward_mudd_gate(self, x, id, num_coef):
         x = F.gelu(F.linear(x, self.mudd_gate_w1[id]))
@@ -690,6 +695,7 @@ class GPT(nn.Module):
         if self.hc_n:
             # RTX_HC_STREAMS: from here x is the stream state X (n, B, T, D), n copies of cache[0]. Sites
             # that use the residual as a value read R(X) (hyper_streams.readout); the others broadcast.
+            # After layer hc_last_layer, x is R(X) and the later layers run the record's code (hc_live off).
             x = x.unsqueeze(0).repeat(self.hc_n, 1, 1, 1)
         # (norm(cache[7]), its fp8 copy): every attention layer after layer 7 reads this same input,
         # so it is normed, and in fp8 quantized, once and shared. The post-loop mix reads it too.
@@ -698,9 +704,10 @@ class GPT(nn.Module):
             c_fc = mlp_fcs[i]
             c_proj = mlp_projs[i]
             mu = None
+            hc_live = bool(self.hc_n) and i <= self.hc_last_layer  # x is the stream state X in this layer
 
             if i == POST_GATE_LAYER:
-                post_gate = self.forward_mudd_gate(hyper_streams.readout(x) if self.hc_n else x,
+                post_gate = self.forward_mudd_gate(hyper_streams.readout(x) if hc_live else x,
                                                    id=1, num_coef=self._mudd_gate_post_num_coef)
                 post_skip_gate = self.unpack_post_mudd_gate(post_gate, attn_gates, x0_gates, bigram_gates)
 
@@ -711,7 +718,7 @@ class GPT(nn.Module):
                 x = x + skip_gate_out * cache[3]
             elif i in NO_ATTN_LAYERS:
                 # No attention sublayer: keep the residual scaling and the x0 / bigram injections.
-                x_scaled = resid_lambdas_attn[i] * x if self.hc_n else scale(resid_lambdas_attn[i], x)
+                x_scaled = resid_lambdas_attn[i] * x if hc_live else scale(resid_lambdas_attn[i], x)
                 x = self._inject(i, x_scaled, x0, x0_bigram, x0_gates, bigram_gates)
             else:
                 ve_gate_head = None  # norm(attn input)[..., :VALUE_EMBED_GATE_CHANNELS], on VALUE_EMBED_GATE_LAYERS
@@ -719,7 +726,7 @@ class GPT(nn.Module):
                     attn_in_normed, attn_x_f8 = late_attn_in
                 else:
                     attn_in = cache.get(7, x)
-                    if self.hc_n and 7 not in cache:
+                    if hc_live and 7 not in cache:
                         hc_pre, hc_post = hyper_streams.coefficients(x, *hc_params[HC_INDEX[i, 0]])
                         attn_in = hyper_streams.read(x, hc_pre)
                     if i in VALUE_EMBED_GATE_LAYERS:
@@ -738,7 +745,7 @@ class GPT(nn.Module):
                 B, T = attn_in_normed.size(0), attn_in_normed.size(1)
 
                 if i == self.num_layers - 1:
-                    cache[9] = hyper_streams.readout(x) if self.hc_n else x
+                    cache[9] = hyper_streams.readout(x) if hc_live else x
                     mu = self.forward_mudd(cache[9], id=0, num_coef=LAST_LAYER_MUDD_COEFS)
                     v_mudd = mu[0] * cache[0] + mu[1] * cache[7] + mu[2] * cache[9]
                     v_mudd = v_mudd.view(B, T, self.num_heads, self.head_dim)
@@ -780,17 +787,17 @@ class GPT(nn.Module):
                 qk_w, v_w, o_w = attn_weights[i]
                 attn_out = self.attn[str(i)](attn_in_normed, attn_args, qk_w, v_w, o_w, qkv_fp8)
 
-                if self.hc_n and (i, 0) in HC_WRITE_ONLY:
+                if hc_live and (i, 0) in HC_WRITE_ONLY:
                     # 8a, 10a: H_post from the state right before the write (10a: after the recombination).
                     _, hc_post = hyper_streams.coefficients(x, *hc_params[HC_INDEX[i, 0]])
                 if mu is not None:
-                    if self.hc_n:
+                    if hc_live:
                         x = hyper_streams.write(x, mu[8], hc_post, mu[9] * attn_out) + mu[10] * cache[0]
                     else:
                         x = mu[8] * x + mu[9] * attn_out + mu[10] * cache[0]
                     x[..., :self.ngram_dim] = x[..., :self.ngram_dim] + mu[11] * x0_bigram
                 else:
-                    if self.hc_n:
+                    if hc_live:
                         x = hyper_streams.write(x, resid_lambdas_attn[i], hc_post, attn_out)
                     else:
                         x = scale(resid_lambdas_attn[i], x) + attn_out  # attn_out carries post_lambdas_attn[i]
@@ -798,11 +805,11 @@ class GPT(nn.Module):
 
             # process mlp
             if i in NO_MLP_LAYERS:
-                x = resid_lambdas_mlp[i] * x if self.hc_n else scale(resid_lambdas_mlp[i], x)
+                x = resid_lambdas_mlp[i] * x if hc_live else scale(resid_lambdas_mlp[i], x)
                 if i in CACHE_LAYERS:
-                    cache[i] = hyper_streams.readout(x) if self.hc_n else x
+                    cache[i] = hyper_streams.readout(x) if hc_live else x
                 continue
-            if self.hc_n:
+            if hc_live:
                 hc_pre, hc_post = hyper_streams.coefficients(x, *hc_params[HC_INDEX[i, 1]])
                 mlp_in = norm(hyper_streams.read(x, hc_pre))
             else:
@@ -817,7 +824,7 @@ class GPT(nn.Module):
             else:
                 fp8_args = None
             mlp_out = self._mlp(mlp_in, c_fc, c_proj, fp8_args)
-            if self.hc_n:
+            if hc_live:
                 # y = the record's added term (8m: plus the parallel MLP's), written once: X <- r X + H_post y.
                 if mu is not None:
                     y = mu[13] * mlp_out
@@ -835,7 +842,7 @@ class GPT(nn.Module):
                 x = scale(resid_lambdas_mlp[i], x) + mlp_out
             else:
                 x = scale_add(resid_lambdas_mlp[i], x, post_lambdas_mlp[i], mlp_out)
-            if i == PARALLEL_MLP_LAYER and not self.hc_n:
+            if i == PARALLEL_MLP_LAYER and not hc_live:
                 # Same input and the same post-lambda as the layer's own MLP.
                 k = PARALLEL_MLP_SLOT
                 parallel_args = self._mlp_fp8_args(k, mlp_up_f8[k], x_f8, fold_p) if use_fp8 else None
@@ -843,14 +850,14 @@ class GPT(nn.Module):
                 x = x + (parallel_out if fold_p is not None else scale(post_lambdas_mlp[i], parallel_out))
 
             if i in CACHE_LAYERS:
-                cache[i] = hyper_streams.readout(x) if self.hc_n else x
+                cache[i] = hyper_streams.readout(x) if hc_live else x
+            if hc_live and i == self.hc_last_layer:
+                x = hyper_streams.readout(x)  # collapse: one stream from here (at 10: the post-loop mix's input)
 
         # Post-loop MUDD: mix 10 earlier activations back into the residual, each with a per-token
         # coefficient plus a per-channel-group delta. The last two are the final layer's MLP input and
         # its attention input, norm(cache[7]).
         assert late_attn_in is not None, "norm(cache[7]) is not bound at loop exit"
-        if self.hc_n:
-            x = hyper_streams.readout(x)
         sources = [
             cache[0], cache[7], cache[9], ve[1][None].to(dtype=x.dtype), cache[3],
             ve[2][None].to(dtype=x.dtype), ve[10][None].to(dtype=x.dtype), ve[8][None].to(dtype=x.dtype),

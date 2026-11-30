@@ -11,7 +11,8 @@ Status (2026-11-30): two seeds done; the user confirmed P2. Loss -6.150 +/- 0.26
 still inconclusive (inside (-7, -3]), but the gain reproduced within 0.4 mnat, so it is real; as built it
 is far too slow. Next (user, 2026-11-30): ablate by subtracting pieces from P2 while keeping the per-token
 weights. First n = 2, all layers (`RTX_HC_STREAMS=2`, label `hc-streams-2`, no build); then early layers
-0-6 only (needs a layer-range knob). No rule is registered yet for either. Learned gates: partial
+0-6 only (knob built 2026-11-30: `RTX_HC_STREAMS_LAST_LAYER=6`, see "Layer range"). No rule is registered
+yet for either. Learned gates: partial
 specialisation, not a collapse. Not yet seen: the post-fix gate memory, and whether
 `tests/check_hc_equivalence.py` was run. See "Seed-999 pair", "Seed 1000" and "Learned gates" below.
 
@@ -60,9 +61,10 @@ One same-allocation pair, seed 999, loss only (`tools/run_pair.py`, label `hc-st
   replicated: hc_bias as post_lambdas (0.9/0.95, lr_mul 1, wd 0), hc_phi as mudd_w2 (0.9/0.99, lr_mul
   0.25, default wd), hc_alpha as _mudd_gate_scale (0.9/0.99, lr_mul 0.1, wd 0); next to post_lambdas in
   scatter_order and work_order.
-- Proof line at startup: `RTX_HC_STREAMS=4 hc_sublayers=17 hc_reads=15 hc_params=417962 init=replicate
-  readout=mean h_res=identity`. After the final validation (off the clock): one `HC_STREAMS sublayer=..
-  pre=.. post=.. alpha=..` line per sublayer (sigmoid(b_pre), 2 sigmoid(b_post), alpha).
+- Proof line at startup: `RTX_HC_STREAMS=4 hc_last_layer=10 hc_sublayers=17 hc_reads=15 hc_params=417962
+  init=replicate readout=mean h_res=identity` (`hc_last_layer=` added with the layer-range knob; runs before
+  it printed the same line without it). After the final validation (off the clock): one `HC_STREAMS
+  sublayer=.. pre=.. post=.. alpha=..` line per active sublayer (sigmoid(b_pre), 2 sigmoid(b_post), alpha).
 
 Accepted judgment calls (researcher, accepted by the user as the default): mean readout instead of HC's
 sum (the n = 1 equivalence at init); rotating 0.7 / 0.1 H_pre biases to break the stream symmetry.
@@ -77,7 +79,7 @@ Facts the tests pinned down (not decisions):
 
 ## Tests
 
-CPU (`tests/test_hc_streams.py`, 29 tests): knob parsing; knob off builds no hc_* parameters and the
+CPU (`tests/test_hc_streams.py`, 29 tests; 50 with the layer-range classes, suite 83/83): knob parsing; knob off builds no hc_* parameters and the
 record's optimizer table; coefficients vs flatten -> RMSNorm -> matmul (fp64, 1e-12); read / write /
 readout vs hand loops, gradcheck; a toy net with gpt.py's wiring reproduces the n = 1 net to 1e-12 for
 any positive H_pre (and H_post = 1/n does not); symmetry break after one backward; aot_eager fullgraph
@@ -99,6 +101,44 @@ python -u tools/run_pair.py --seeds 999 --label hc-streams-4 --candidate-env RTX
 ```
 
 Stop after step 1 if `peak memory allocated` is above 29.5 GiB (30,208 MiB) and report it.
+
+## Layer range: RTX_HC_STREAMS_LAST_LAYER (built 2026-11-30)
+
+Ablation step 2 (user, 2026-11-30): keep the per-token read / write weights, but only in the early layers.
+`RTX_HC_STREAMS_LAST_LAYER=L` (default 10 = all layers, bit-identical to the code before the knob; 0-10;
+needs `RTX_HC_STREAMS`; 7 = 6 as `RTX_HC_DELTA_LAST_LAYER`, since layer 7 only rescales and injects, which
+commute with the mean). Target config: n = 4, L = 6.
+- Layers 0..L run the n-stream code unchanged (coefficients, read, write per sublayer; cache[3] and the
+  layer-4 post gate read R(X); the layer-6 skip broadcasts cache[3]). Right after layer L (after its MLP
+  write and cache snapshot) X collapses to R(X) = the mean, the existing readout.
+- Layers L+1..10 run the record's single-stream code: `scale` / `scale_add` residual fusions, fp8 fold_p,
+  the parallel MLP's own add, the layer-7 rescale, cache[7] / cache[9], layer-10 MUDD and the post-loop
+  mix on x itself. In forward() every stream branch tests `hc_live = bool(self.hc_n) and i <= hc_last_layer`.
+- Only the active sublayers get parameters: L = 6 has 12 (0a..6m, the first 12 rows of the default, same
+  init), all reading; n = 4: 295,032 params. 8a / 10a stay write-only when L reaches them (L 8: 14 / 13
+  reads; 9: 15 / 14; 10: 17 / 15).
+- The last live write (6m at L = 6) still writes per stream; after the mean it acts as a per-token gain
+  mean(H_post) on 6m's output, and its b_post gradients are equal across streams (as 10m's at L = 10).
+- Proof line: `RTX_HC_STREAMS=4 hc_last_layer=6 hc_sublayers=12 hc_reads=12 hc_params=295032 init=replicate
+  readout=mean h_res=identity`; the gate (`tests/check_rtx5090.py`) keeps the knob through its RTX_* wipe,
+  expects this line and prints `CHECK HC_STREAMS grad hc_bias=(12,8) ...`. Report lines: 12 (0a..6m).
+
+Tests (CPU, `tests/test_hc_streams.py`): the default and an explicit 10 are bit-identical (also checked
+one-off against 06da396: fp64 GPT.forward outputs and every gradient, train and eval, knob off and on with
+random hc parameters, 82 tensors, 0 bitwise differences); L = 6 runs coefficients / read / write 12 times and
+readout 3 times (cache[3], post gate, collapse), then no stream op, and layer 7 sees one (B, T, D) stream;
+with only 6m live, the L = 6 output equals the knob-off model run from the same collapsed x at layer 7
+(1e-12, train and eval); at init L = 6 reproduces the record forward; 7 = 6; knob range and the gate.
+
+Planned run (no rule registered yet; the user's n = 2 pair goes first on the same GPU):
+
+```bash
+source ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt && git fetch origin && git switch experiment/hc-streams && git pull --ff-only
+# Smoke. Pass: the proof line above, CHECK HC_STREAMS grad hc_bias=(12,8), RTX5090_CHECK status=pass.
+RTX_HC_STREAMS=4 RTX_HC_STREAMS_LAST_LAYER=6 python -u tests/check_rtx5090.py --seed 999 2>&1 | tee logs/smoke-hc-streams-4-l6.console.txt
+# Pair (runs the gate again first).
+python -u tools/run_pair.py --seeds 999 --label hc-streams-4-l6 --candidate-env RTX_HC_STREAMS=4 --candidate-env RTX_HC_STREAMS_LAST_LAYER=6 2>&1 | tee logs/pair-hc-streams-4-l6-seed-999.console.txt
+```
 
 ## Seed-999 pair (2026-11-29)
 

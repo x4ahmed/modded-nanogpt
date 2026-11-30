@@ -16,15 +16,30 @@ import sys
 import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
-# RTX_HC_STREAMS (experiment/hc-streams): the model's 17 stream sublayers, 15 of which read the streams.
-HC_SUBLAYERS, HC_READS = 17, 15
+# RTX_HC_STREAMS (experiment/hc-streams): the model's stream sublayers per layer (attention on 0 1 2 3 5 8 10,
+# no MLP on 7) and the write-only ones (8a, 10a). RTX_HC_STREAMS_LAST_LAYER = L keeps layers 0..L (7 = 6);
+# at the default 10: 17 sublayers, 15 of which read the streams.
+HC_LAYER_SUBLAYERS = (2, 2, 2, 2, 1, 2, 1, 0, 2, 1, 2)
+HC_WRITE_ONLY_LAYERS = (8, 10)
 
 
-def hc_proof_line(n):
+def hc_last_layer():
+    """RTX_HC_STREAMS_LAST_LAYER as the model applies it (default 10; 7 = 6)."""
+    last = int(os.environ.get("RTX_HC_STREAMS_LAST_LAYER") or "10")
+    return 6 if last == 7 else last
+
+
+def hc_num_sublayers(last_layer=10):
+    return sum(HC_LAYER_SUBLAYERS[:last_layer + 1])
+
+
+def hc_proof_line(n, last_layer=10):
     """The startup line train_gpt_rtx.py prints with RTX_HC_STREAMS=n, its parameter count derived here."""
-    params = HC_SUBLAYERS * (n * 768 * 2 * n + 2 + 2 * n)  # hc_phi [17, n, 768, 2n], hc_alpha [17, 2], hc_bias [17, 2n]
-    return (f"RTX_HC_STREAMS={n} hc_sublayers={HC_SUBLAYERS} hc_reads={HC_READS} hc_params={params} "
-            "init=replicate readout=mean h_res=identity")
+    sublayers = hc_num_sublayers(last_layer)
+    reads = sublayers - sum(i <= last_layer for i in HC_WRITE_ONLY_LAYERS)
+    params = sublayers * (n * 768 * 2 * n + 2 + 2 * n)  # hc_phi [S, n, 768, 2n], hc_alpha [S, 2], hc_bias [S, 2n]
+    return (f"RTX_HC_STREAMS={n} hc_last_layer={last_layer} hc_sublayers={sublayers} hc_reads={reads} "
+            f"hc_params={params} init=replicate readout=mean h_res=identity")
 
 
 class Tee:
@@ -44,8 +59,10 @@ class Tee:
 
 def configure(args):
     # Stale debug flags must not turn this into a different execution path. This branch's knob stays:
-    # RTX_HC_STREAMS=n checks the n-stream model (tools/run_pair.py passes it to this gate).
+    # RTX_HC_STREAMS=n checks the n-stream model (tools/run_pair.py passes it to this gate), with its
+    # RTX_HC_STREAMS_LAST_LAYER.
     hc_streams = os.environ.get("RTX_HC_STREAMS")
+    hc_last = os.environ.get("RTX_HC_STREAMS_LAST_LAYER")
     for key in list(os.environ):
         if key.startswith("RTX_"):
             del os.environ[key]
@@ -56,6 +73,8 @@ def configure(args):
                       RTX_WARMUP_MICROBATCHES="2", RTX_MIN_HEADROOM_GIB="1.5")
     if hc_streams:
         os.environ["RTX_HC_STREAMS"] = hc_streams
+    if hc_last:
+        os.environ["RTX_HC_STREAMS_LAST_LAYER"] = hc_last
     # The trainer's allocator setting (top of train_gpt_rtx.py) only takes effect if it is in the
     # environment before CUDA initializes; this gate initializes CUDA (get_device_name) before it imports
     # the trainer, so it sets it here (callers import torch only after configure). Without it the gate
@@ -66,6 +85,7 @@ def configure(args):
 
 def run_check(args):
     hc_streams = configure(args)
+    hc_last = hc_last_layer()
     import torch
 
     if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
@@ -111,7 +131,7 @@ def run_check(args):
             print0(message, console=console)
             if message == "Resetting model":
                 state["reset"] = True
-            if hc_streams and message == hc_proof_line(hc_streams):
+            if hc_streams and message == hc_proof_line(hc_streams, hc_last):
                 state["hc_proof"] = True
             if message.startswith(("step:", "final_val_loss=")):
                 match = re.search(r"(?:val_loss:|final_val_loss=)(\S+)", message)
@@ -144,7 +164,8 @@ def run_check(args):
             # gradients differ across streams (the rotating H_pre biases break the symmetry).
             n = hc_streams
             bias_grad, phi_grad = model.hc_bias.grad, model.hc_phi.grad
-            if bias_grad is None or phi_grad is None or tuple(bias_grad.shape) != (HC_SUBLAYERS, 2 * n):
+            sublayers = hc_num_sublayers(hc_last)
+            if bias_grad is None or phi_grad is None or tuple(bias_grad.shape) != (sublayers, 2 * n):
                 raise RuntimeError("hc_bias / hc_phi gradient missing or misshaped")
             post = bias_grad.float()[:, n:]
             if not bool(((post.amax(-1) - post.amin(-1)) > 0).any()):
@@ -152,7 +173,7 @@ def run_check(args):
             if not bool(phi_grad.any()):
                 raise RuntimeError("hc_phi gradient is all zero")
             state["hc_grad"] = True
-            print(f"CHECK HC_STREAMS grad hc_bias=({HC_SUBLAYERS},{2 * n}) distinct_post=yes phi_nonzero=yes")
+            print(f"CHECK HC_STREAMS grad hc_bias=({sublayers},{2 * n}) distinct_post=yes phi_nonzero=yes")
 
     trainer.GradAccumulator.release = checked_release
     original_accumulate = trainer.LocalNgramTable.accumulate_grad
@@ -216,7 +237,7 @@ def run_check(args):
     if state["updates"] != 2 or state["final_loss"] is None or not state["memory"]:
         raise RuntimeError(f"Incomplete verification: {state}")
     if hc_streams and not (state["hc_proof"] and state["hc_grad"]):
-        raise RuntimeError(f"RTX_HC_STREAMS={hc_streams} not verified: {state}")
+        raise RuntimeError(f"RTX_HC_STREAMS={hc_streams} last_layer={hc_last} not verified: {state}")
     print(f"RTX5090_CHECK status=pass updates=2 final_val_loss={state['final_loss']:.6f}")
 
 
