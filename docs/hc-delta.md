@@ -3,8 +3,10 @@
 **Status (2026-11-30):** round 1 (n = 2, layers 0-6) seed-999 pair done: -1.085 mnat / +4.615% time (code
 da9c457), Kill by its rule. Round 2 (user, 2026-11-30: "let's try the streams, fixed weights, fast version,
 then we will start ablating from there to check which component is responsible for which observation"): n
-streams through all 17 sublayers, behind RTX_HC_DELTA_STREAMS / RTX_HC_DELTA_LAST_LAYER (section below). Built
-and CPU-tested; the first pair (n = 4, all layers) has not run.
+streams through all 17 sublayers, behind RTX_HC_DELTA_STREAMS / RTX_HC_DELTA_LAST_LAYER (section below). First
+pair done 2026-11-30 (n = 4, all layers, static, code c400c37): -1.166 mnat / +12.325% time, so by the rule
+per-token weights carry most of P2's gain (n = 1). Static n = 4 all layers is about equal to static n = 2
+layers 0-6. Whether to continue, and with which per-token design, is the user's call.
 
 Branch `experiment/hc-delta` from `baseline` 5be1ba0, plus the pair runner (5201819) and the gate's
 allocator fix (the gate half of 0e3f8d5). Knob off = the record's code path.
@@ -80,6 +82,38 @@ Seed 999, `RTX_HC_DELTA=1 RTX_HC_DELTA_STREAMS=4 RTX_HC_DELTA_LAST_LAYER=10` (st
 - Per-token weights carry most of it if loss delta >= -2.5 mnat.
 - Between: ambiguous; another seed or the user decides.
 This anchors the ablations: next n = 4 layers 0-6 only (LAST_LAYER=6), then n = 2 vs n = 4.
+
+```bash
+python -u tools/run_pair.py --seeds 999 --label hc-delta-n4-all --candidate-env RTX_HC_DELTA=1 --candidate-env RTX_HC_DELTA_STREAMS=4 --candidate-env RTX_HC_DELTA_LAST_LAYER=10
+```
+
+### Result: row 4, n = 4 streams, fixed weights, all layers (2026-11-30, seed 999, code c400c37)
+Sarmata RTX 5090, one allocation, label `hc-delta-n4-all`; W&B `baseline-for-hc-delta-n4-all-1gpu-seed-999`,
+`hc-delta-n4-all-1gpu-seed-999`; pair JSON: the newest `logs/pairs/<UTC>/seed-999.json` (folder not pasted).
+
+| Run | Baseline loss / s | Candidate loss / s | Loss delta | Time delta |
+| --- | --- | --- | --- | --- |
+| hc-delta n = 4, all layers, static | 3.294643 / 839.116 | 3.293477 / 942.536 | -0.001166 | +103.4 s (+12.325%) |
+
+- By the rule: per-token weights carry most of P2's gain (-1.166 mnat is above -2.5). n = 1; with the
+  port's paired SD of 0.45-1.36 mnat the result is 1.0-3.0 SD above -2.5, 2.5-7.4 SD above -4.5, and
+  0.9-2.6 SD from zero (noise-level).
+- Against P2 (n = 4, per-token, all layers, unfused; -6.336 mnat / +54.29%): static weights kept 18% of the
+  gain for 23% of the time. The gap is 5.17 mnat; a cross-pair comparison has an SD of about 0.6-1.9 mnat,
+  so the gap is 2.7-8.6 SD (one seed each): likely real, not certain.
+- Against round 1 (n = 2, layers 0-6, static; -1.085 mnat / +4.615%): equal within noise (-0.08 mnat
+  apart), with two knobs moved at once (n and the layer range). With static weights, more streams and the
+  late layers added about nothing here. This differs from the HC paper at 1B (2409.19606, as cited by the
+  researcher: static n = 2 about -12, n = 4 about -20 mnat).
+- Time +12.325%, just below the +13-19% estimate: about 0.137% per site and D_k (90 = 30 sites x 3),
+  against round 1's 0.21% (Inductor shares part of the traffic). Price 10.6% time per mnat; break-even is
+  0.43% per mnat, so -1.166 mnat pays for only +0.50%.
+- Baseline arm 3.294643 / 839.116 s is typical (0.2 SD from the five-seed mean; round 1 838.8 s, P2 837.5 s).
+- Not yet seen: the proof line, the gate's `CHECK HC_DELTA` line, the `HC_DELTA sublayer=` weight lines,
+  peak memory (estimate: round 1's 19.99 GiB plus ~1.2 GB).
+- Next (researcher's ranking, the user decides): per-token reads from existing snapshots (cache[0],
+  cache[3]) at a few middle-layer inputs, est. -1 to -3 mnat at ~1-2%; per-token MLP write gates on n = 1,
+  0 to -1 mnat at 0.2-0.8%; n = 2 per-token in the early layers, ~6%.
 
 ### Tests (round 2)
 tests/test_hc_delta.py (47): knobs; sites for every last layer; basis and init (q = 0.7 / 0.1 rotation);
