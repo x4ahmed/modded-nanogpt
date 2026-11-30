@@ -13,6 +13,8 @@ under PORTABLE and default to values sized for one 32 GB RTX 5090:
   RTX_WARMUP_MICROBATCHES  microbatches per warmup step (default 2: compiles every graph and exercises
                          the accumulation path; the warmup is untimed and its state is discarded).
   RTX_MAX_STEPS          stop after this many optimizer steps (smoke tests); the run then validates.
+  RTX_STRATIFIED_SOFTMAX 1 = PR #403's stratified sampled softmax on the widest sampled steps (portable/
+                         stratified_softmax.py); 0 (default) = PR #414's own candidate sets on every step.
 """
 import os
 
@@ -28,6 +30,9 @@ VAL_SEQ_LEN = int(os.environ.get("RTX_VAL_SEQ_LEN", "262144"))
 EVAL_CE_SLAB_ROWS = int(os.environ.get("RTX_EVAL_CE_SLAB_ROWS", "4096"))
 WARMUP_MICROBATCHES = int(os.environ.get("RTX_WARMUP_MICROBATCHES", "2"))
 MAX_STEPS = int(os.environ["RTX_MAX_STEPS"]) if os.environ.get("RTX_MAX_STEPS") else None
+STRATIFIED_SOFTMAX = os.environ.get("RTX_STRATIFIED_SOFTMAX", "0")
+assert STRATIFIED_SOFTMAX in ("0", "1"), f"RTX_STRATIFIED_SOFTMAX must be 0 or 1, got {STRATIFIED_SOFTMAX!r}"
+STRATIFIED_SOFTMAX = STRATIFIED_SOFTMAX == "1"
 
 assert MICROBATCH_TOKENS % 2048 == 0, "microbatches are whole 2048-token units"
 assert NGRAM_DIVISOR >= 1 and NGRAM_DIVISOR & (NGRAM_DIVISOR - 1) == 0 and NGRAM_DIVISOR <= 2048

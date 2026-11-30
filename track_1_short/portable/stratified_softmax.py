@@ -1,0 +1,233 @@
+"""PR #403's stratified sampled softmax on the PR #414 port (RTX_STRATIFIED_SOFTMAX=1; default off).
+
+What (PR #403, track_1_short/stratified_softmax.py on experiment/vocab-prune-h100): on the steps where the record's
+candidate set is 24576 wide, the training CE normalizes over 8192 columns instead. A rank's microbatch is split into
+16384-row chunks, each with its own candidate set:
+  - the exact part, 6144 ids at weight 1: every class that is a target in the chunk, filled up with the classes this
+    rank has seen most often as targets so far in the run;
+  - the tail, 2048 ids drawn uniformly without replacement from ALL the remaining classes, each at weight
+    w = (remaining classes) / 2048.
+The loss normalizes over Z_hat = sum_exact exp(z) + w * sum_tail exp(z), an unbiased estimate of the full normalizer;
+the CE kernel gets one log weight per column (0 exact, log w tail).
+
+Mapped onto PR #414 (1049 steps): the widest stage is P = 24576 on steps 845-969 (stage 2's last third, 125 steps,
+49152 rows per rank = 3 chunks), so those steps run the stratified sets. Two #414 pieces meet it:
+  - CPLM: the <copy> gate (config.COPY_TOKEN_ID) is forced into every chunk's EXACT part (weight 1), as #414's own
+    CandidateBuilder forces it into its sets; the kernel is #414's plain CPLM CE kernel with #403's column-weight
+    patch (portable/stratified_ce.py).
+  - Sampled lm_head dW (#371/#382): #414 samples the dW's positive part on these steps (49152 rows per rank >=
+    sampled_head.MIN_ROWS). It stays on: the decision is the step's (sampled_head.STEP_ROWS), not the 16384-row chunk's.
+    The two estimators compose (columns of the normalizer, rows of the dW gradient); both are unbiased.
+
+On one GPU: the record's rank r is the port's microbatches [r * K/8, (r + 1) * K/8) of a K-microbatch step (K = 24 on
+these steps, so 3 microbatches per rank = its 3 chunks). Each of the 8 virtual ranks keeps its own builder -- its own
+target counts and its own tail RNG stream, seeded with its rank -- and builds its 3 chunks in ONE call from its 3
+microbatches' targets, then counts them (after the build, as in #403). Every sampled step is counted, stratified or not.
+A microbatch is exactly one chunk, so the loss itself needs no chunking. Builds run lazily at a rank's first
+microbatch, on the host, while the GPU still runs the previous microbatch.
+
+Host-side and numpy-only; the GPU half is portable/stratified_ce.py.
+"""
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+from torch import Tensor
+
+from track_1_short.config import COPY_TOKEN_ID
+from track_1_short.portable.config import VIRTUAL_WORLD
+from track_1_short.sampled_softmax import SampledLoss
+
+# The record candidate count these sets replace (sampled_softmax.CANDIDATES_BY_STAGE: stage 2's last third).
+REPLACED_COUNT = 24576
+EXACT_IDS = 6144
+TAIL_IDS = 2048
+WIDTH = EXACT_IDS + TAIL_IDS  # 8192: a legal CE kernel width (a multiple of 256 * 8)
+CHUNK_ROWS = 16384
+# A chunk with more distinct targets than EXACT_IDS grows its exact part and shrinks its tail (still
+# unbiased); the tail never goes below this.
+MIN_TAIL_IDS = 256
+# The tail draws have their own generator, seeded per rank: no global RNG stream is touched.
+TAIL_SEED = 20011
+
+
+def stratified_counts(record_counts: list[int]) -> list[int]:
+    """The run's candidate count per step: WIDTH where the record's is REPLACED_COUNT."""
+    assert WIDTH not in record_counts, f"{WIDTH} is already a record candidate count"
+    return [WIDTH if count == REPLACED_COUNT else count for count in record_counts]
+
+
+def weighted_kernel_source(source: str) -> str:
+    """The CE kernel source (perf/kernels/cross_entropy.py) with a per-column log weight added inside
+    every exp(): the forward sum, the dense gradient and the sparse target correction. With col_logw
+    all zero it computes what the unweighted kernel computes. (PR #403, unchanged.)"""
+    swaps = [
+        ("    const float* __restrict__ prefix_weight_ptr,\n",
+         "    const float* __restrict__ prefix_weight_ptr,\n    const float* __restrict__ col_logw,\n"),
+        ("thread_sum += __expf(tmp - A);", "thread_sum += __expf(tmp - A + col_logw[idx + k]);"),
+        ("          float sigmoid_u = __half2float(sigmoid_us[j + t]);\n"
+         "          float z = A * sigmoid_u;\n"
+         "          float p = __expf(z - lse);\n",
+         "          float sigmoid_u = __half2float(sigmoid_us[j + t]);\n"
+         "          float z = A * sigmoid_u;\n"
+         "          float p = __expf(z - lse + col_logw[idx + j + t]);\n"),
+        ("    float sigmoid_u = __half2float(smem[target]);\n"
+         "    float z = A * sigmoid_u;\n"
+         "    float p = __expf(z - lse);\n",
+         "    float sigmoid_u = __half2float(smem[target]);\n"
+         "    float z = A * sigmoid_u;\n"
+         "    float p = __expf(z - lse + col_logw[target]);\n"),
+    ]
+    for old, new in swaps:
+        assert source.count(old) == 1, f"CE kernel source changed: {old!r}"
+        source = source.replace(old, new)
+    return source
+
+
+class StratifiedBuilder:
+    """Host build of one rank's stratified sets (PR #403's, plus <copy> in the exact part). Scratch is reused, so one
+    build runs at a time."""
+
+    def __init__(self, vocab_size: int, max_rows: int, rank: int):
+        assert max_rows % CHUNK_ROWS == 0 and COPY_TOKEN_ID < vocab_size
+        self.vocab_size = V = vocab_size
+        self.rank = rank
+        max_chunks = max_rows // CHUNK_ROWS
+        self.counts = np.zeros(V, dtype=np.int64)       # this rank's targets so far: the ranking's data
+        self.mark = np.zeros(V + 1, dtype=bool)         # the chunk's exact part
+        self.is_tail = np.zeros(V, dtype=bool)
+        # class -> position in the chunk's set; entry V stays -1, the "no prefix target" sentinel.
+        self.pos = np.empty(V + 1, dtype=np.int64)
+        self.pos[V] = -1
+        self.arange = np.arange(WIDTH, dtype=np.int64)
+        self.candidates = np.empty(max_chunks * WIDTH, dtype=np.int64)
+        self.col_logw = np.empty(max_chunks * WIDTH, dtype=np.float32)
+        self.target_pos, self.prefix_pos = np.empty((2, max_rows), dtype=np.int64)
+        self.reset()
+
+    def reset(self):
+        self.counts.fill(0)
+        self.rng = np.random.Generator(np.random.PCG64([TAIL_SEED, self.rank]))
+        self.grown_chunks = 0  # chunks whose distinct targets (and <copy>) exceeded EXACT_IDS
+
+    def observe(self, targets: np.ndarray):
+        """Count a step's targets. Called for every sampled step, after its set is built."""
+        self.counts += np.bincount(targets, minlength=self.vocab_size)
+
+    def build(self, targets: np.ndarray, prefix_table: np.ndarray | None):
+        """(candidates, target_pos, prefix_pos, col_logw) for one rank's rows; views into scratch.
+
+        candidates and col_logw hold the chunks' sets back to back, WIDTH entries each, ids ascending
+        within a set. target_pos / prefix_pos are positions in the row's own chunk's set; a prefix
+        target outside the exact part is dropped (-1), as the record drops one outside its set.
+        prefix_pos is None when there is no prefix table yet (warmup).
+        """
+        V, mark, is_tail, pos = self.vocab_size, self.mark, self.is_tail, self.pos
+        T = targets.shape[0]
+        assert T % CHUNK_ROWS == 0, f"{T} rows is not a whole number of {CHUNK_ROWS}-row chunks"
+        chunks = T // CHUNK_ROWS
+        # Classes by how often this rank has seen them as targets, most frequent first (before this step).
+        order = np.argsort(-self.counts, kind="stable")
+        for k in range(chunks):
+            rows = slice(k * CHUNK_ROWS, (k + 1) * CHUNK_ROWS)
+            cols = slice(k * WIDTH, (k + 1) * WIDTH)
+            chunk_targets = targets[rows]
+            mark.fill(False)
+            mark[chunk_targets] = True
+            mark[COPY_TOKEN_ID] = True  # the CPLM <copy> gate is always an exact candidate (PR #414)
+            num_targets = int(np.count_nonzero(mark[:V]))
+            num_exact = max(EXACT_IDS, num_targets)
+            num_tail = WIDTH - num_exact
+            assert num_tail >= MIN_TAIL_IDS, f"{num_targets} distinct targets leave a tail of {num_tail}"
+            self.grown_chunks += num_targets > EXACT_IDS
+            if num_exact != num_targets:
+                mark[order[~mark[order]][:num_exact - num_targets]] = True
+            rest = np.flatnonzero(~mark[:V])
+            tail = self.rng.choice(rest, size=num_tail, replace=False)
+            is_tail.fill(False)
+            is_tail[tail] = True
+            candidates = np.flatnonzero(mark[:V] | is_tail)  # ascending
+            self.candidates[cols] = candidates
+            self.col_logw[cols] = np.where(is_tail[candidates], np.float32(np.log(rest.size / num_tail)),
+                                           np.float32(0.0))
+            pos[:V].fill(-1)
+            pos[candidates] = self.arange
+            np.take(pos, chunk_targets, out=self.target_pos[rows])
+            if prefix_table is not None:
+                pos[tail] = -1  # prefix targets stay exact: a tail column is no prefix target
+                np.take(pos, np.take(prefix_table, chunk_targets), out=self.prefix_pos[rows])
+        prefix_pos = None if prefix_table is None else self.prefix_pos[:T]
+        return self.candidates[:chunks * WIDTH], self.target_pos[:T], prefix_pos, self.col_logw[:chunks * WIDTH]
+
+
+@dataclass(slots=True)
+class WeightedSampledLoss(SampledLoss):
+    """A SampledLoss whose columns carry log weights: cplm_loss runs the column-weighted CPLM CE on it
+    (portable/stratified_ce.py)."""
+    col_logw: Tensor = None  # (WIDTH,) fp32, 0 for exact columns, log w for the tail
+
+
+class PortableStratified:
+    """The 8 virtual ranks' builders and the step's sets, handed out one microbatch (= one chunk) at a time."""
+
+    def __init__(self, record_counts: list[int], step_rows: list[int], vocab_size: int, microbatch_rows: int):
+        """record_counts: the record's candidate count per step; step_rows: the record's rows per rank per step."""
+        assert microbatch_rows == CHUNK_ROWS, f"a microbatch must be one {CHUNK_ROWS}-row chunk, not {microbatch_rows}"
+        self.counts = stratified_counts(record_counts)
+        self.steps = frozenset(s for s in range(len(step_rows)) if self.counts[s] != record_counts[s])
+        rank_rows = {step_rows[s] for s in self.steps}
+        assert len(rank_rows) == 1 and all(r % CHUNK_ROWS == 0 for r in rank_rows), \
+            f"stratified steps need one rank batch size, a multiple of {CHUNK_ROWS} rows: {rank_rows}"
+        self.rank_rows = rank_rows.pop()
+        self.builders = [StratifiedBuilder(vocab_size, self.rank_rows, rank) for rank in range(VIRTUAL_WORLD)]
+        self.step = None
+        self.served = 0  # microbatches that took a stratified set since the last reset
+
+    def describe(self) -> str:
+        return (f"steps {min(self.steps)}-{max(self.steps)} ({len(self.steps)}) run P={WIDTH} "
+                f"({EXACT_IDS} exact incl. <copy> + {TAIL_IDS} weighted tail) per {CHUNK_ROWS}-row chunk, "
+                f"{self.rank_rows // CHUNK_ROWS} chunks per virtual rank, {VIRTUAL_WORLD} virtual ranks")
+
+    def summary(self) -> str:
+        return (f"served={self.served} stratified microbatch sets; chunks with a grown exact part "
+                f"{sum(b.grown_chunks for b in self.builders)}")
+
+    def reset(self):
+        for builder in self.builders:
+            builder.reset()
+        self.step = None
+        self.served = 0
+
+    def start_step(self, step: int, targets: list[np.ndarray], prefix_table: np.ndarray | None, sampled: bool):
+        """Before a step's first microbatch: its microbatches' targets, in order. A sampled step that is not
+        stratified only counts each virtual rank's targets (the record counts every sampled step)."""
+        num = len(targets)
+        self.step, self.targets, self.prefix_table = step, targets, prefix_table
+        self.next_microbatch = 0
+        self.rank_sets = None
+        if not sampled:
+            return  # full softmax (the batch-20 taper too): no sets, nothing counted
+        assert num % VIRTUAL_WORLD == 0 or num < VIRTUAL_WORLD, f"{num} microbatches do not split over the ranks"
+        self.per_rank = max(1, num // VIRTUAL_WORLD)  # 1 in the warmup's short steps: a rank per microbatch
+        if step not in self.steps:
+            for rank in range(num // self.per_rank):
+                self.builders[rank].observe(self._rank_targets(rank))
+
+    def _rank_targets(self, rank: int) -> np.ndarray:
+        return np.concatenate(self.targets[rank * self.per_rank:(rank + 1) * self.per_rank])
+
+    def next_set(self, step: int, targets: np.ndarray):
+        """The next microbatch's (candidates, target_pos, prefix_pos, col_logw), one chunk of its rank's sets."""
+        assert step == self.step and step in self.steps
+        m = self.next_microbatch
+        self.next_microbatch += 1
+        assert np.array_equal(targets, self.targets[m]), "microbatches prepared out of order"
+        rank, chunk = divmod(m, self.per_rank)
+        if chunk == 0:
+            rank_targets = self._rank_targets(rank)
+            self.rank_sets = self.builders[rank].build(rank_targets, self.prefix_table)
+            self.builders[rank].observe(rank_targets)  # after the build: a step's ranking is the targets before it
+        candidates, target_pos, prefix_pos, col_logw = self.rank_sets
+        self.served += 1
+        cols, rows = slice(chunk * WIDTH, (chunk + 1) * WIDTH), slice(chunk * CHUNK_ROWS, (chunk + 1) * CHUNK_ROWS)
+        return candidates[cols], target_pos[rows], None if prefix_pos is None else prefix_pos[rows], col_logw[cols]

@@ -10,12 +10,17 @@ read them -- the record's race contract, kept by construction.
 The negatives come from one stride sweep that advances with every build (the record staggers one
 sweep per rank instead): consecutive microbatches get disjoint negative windows, and across a run every
 class is visited uniformly, which is what the staggering is for.
+
+RTX_STRATIFIED_SOFTMAX=1: the widest steps take PR #403's stratified sets instead (portable/stratified_softmax.py),
+one 8192-wide weighted set per microbatch; start_step() hands it the step's targets first.
 """
 import numpy as np
 import torch
 from torch import Tensor
 
 from track_1_short.perf.kernels.transpose import transpose_copy
+from track_1_short.portable.config import STRATIFIED_SOFTMAX, VIRTUAL_WORLD
+from track_1_short.portable.stratified_softmax import WIDTH, PortableStratified, WeightedSampledLoss
 from track_1_short.sampled_softmax import CandidateBuilder, SampledLoss, _stage_index, candidate_count_at
 from track_1_short.schedule import TrainingSchedule
 
@@ -25,6 +30,11 @@ class PortableSampledSoftmax:
                  device: torch.device):
         self.schedule = schedule
         self.counts = [candidate_count_at(schedule, s) for s in range(schedule.total_steps + 1)]
+        self.stratified = None
+        if STRATIFIED_SOFTMAX:
+            step_rows = [schedule.lookup(s)[0].batch_size // VIRTUAL_WORLD for s in range(schedule.total_steps)]
+            self.stratified = PortableStratified(self.counts, step_rows, vocab_size, max_rows)
+            self.counts = self.stratified.counts
         p_values = sorted(set(self.counts) - {0})
         assert p_values
         max_p = max(p_values)
@@ -42,13 +52,28 @@ class PortableSampledSoftmax:
                            target_pos=target_pos, prefix_pos=prefix_pos, vocab_pos=vocab_pos)
             for p in p_values
         }
+        if self.stratified is not None:
+            # WIDTH appears only on the stratified steps: its sets carry column log weights.
+            self.loss_inputs[WIDTH] = WeightedSampledLoss(
+                rows=torch.zeros(WIDTH, model_dim, dtype=e4m3, device=device),
+                rows_t=torch.zeros(model_dim, WIDTH, dtype=e4m3, device=device),
+                target_pos=target_pos, prefix_pos=prefix_pos, vocab_pos=vocab_pos,
+                col_logw=torch.zeros(WIDTH, dtype=torch.float32, device=device))
         self.reset()
 
     def reset(self):
         self.builder.reset(rank=0, world_size=1)
+        if self.stratified is not None:
+            self.stratified.reset()
 
     def set_prefix_table(self, prefix_table: np.ndarray):
         self.prefix_table = prefix_table
+
+    def start_step(self, step: int, batches):
+        """RTX_STRATIFIED_SOFTMAX: before a step's first prepare(), the step's microbatch targets in order."""
+        if self.stratified is not None:
+            self.stratified.start_step(step, [b.targets_cpu.numpy() for b in batches], self.prefix_table,
+                                       sampled=bool(self.counts[step]))
 
     def count_change_steps(self) -> list[int]:
         return [s for s in range(1, len(self.counts)) if self.counts[s] != self.counts[s - 1]]
@@ -65,7 +90,11 @@ class PortableSampledSoftmax:
         if not P:
             return None
         inputs = self.loss_inputs[P]
-        candidates, target_pos, prefix_pos = self.builder.build(P, targets_cpu.numpy(), self.prefix_table)
+        if self.stratified is not None and step in self.stratified.steps:
+            candidates, target_pos, prefix_pos, col_logw = self.stratified.next_set(step, targets_cpu.numpy())
+            inputs.col_logw.copy_(torch.from_numpy(col_logw))
+        else:
+            candidates, target_pos, prefix_pos = self.builder.build(P, targets_cpu.numpy(), self.prefix_table)
         # Pageable H2D copies return once the host source is read, so the builder may reuse its scratch.
         self.candidates[:P].copy_(torch.from_numpy(candidates))
         inputs.target_pos[:target_pos.shape[0]].copy_(torch.from_numpy(target_pos))

@@ -48,6 +48,8 @@ from track_1_short.perf.kernels.cross_entropy import (
     _ce_lut_minb,
 )
 from track_1_short.perf.kernels.sampled_cross_entropy import sampled_densify
+from track_1_short.portable.stratified_ce import StratifiedCPLMCrossEntropy
+from track_1_short.portable.stratified_softmax import WeightedSampledLoss
 
 COPY_BLOCK = 2048      # training copy band: one to two blocks (queries of block b see key blocks b-1 and b)
 
@@ -628,6 +630,12 @@ def cplm_loss(m, x, input_seq, target_seq, seqlens, mtp_weights, prefix_weight, 
             # refilled by SampledSoftmax.gather
             n = target_seq.size(0)
             copy_col = sampled_loss.vocab_pos[COPY_TOKEN_ID:COPY_TOKEN_ID + 1]
+            if isinstance(sampled_loss, WeightedSampledLoss):
+                # RTX_STRATIFIED_SOFTMAX=1 (PR #403): exact ids + a weighted tail, column log weights in the CE kernel.
+                return StratifiedCPLMCrossEntropy.apply(
+                    xf, mtp_weights, sampled_loss.target_pos[:n], sampled_loss.prefix_pos[:n], prefix_weight,
+                    m.lm_head.weight, sampled_loss.rows, sampled_loss.rows_t, sampled_loss.vocab_pos,
+                    sampled_loss.col_logw, m.lm_head.x_s, m.lm_head.w_s, m.lm_head.grad_s, p_copy, a_sink, copy_col)
             return SampledCPLMCrossEntropy.apply(
                 xf, mtp_weights, sampled_loss.target_pos[:n], sampled_loss.prefix_pos[:n], prefix_weight,
                 m.lm_head.weight, sampled_loss.rows, sampled_loss.rows_t, sampled_loss.vocab_pos,

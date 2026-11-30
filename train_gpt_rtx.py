@@ -72,6 +72,7 @@ from track_1_short.portable.attention import build_training_window_masks, build_
 from track_1_short.portable.data import MicrobatchLoader, microbatch_cu_seqlens_rows, validation_batches
 from track_1_short.portable.grads import GradAccumulator
 from track_1_short.portable.memory import MemoryReport, gib
+from track_1_short.portable import stratified_ce
 from track_1_short.portable.sampled import PortableSampledSoftmax
 from track_1_short.portable.tables import LocalNgramTable, LocalTables, LocalValueEmbeds
 from track_1_short.sampled_softmax import ALL_CANDIDATE_COUNTS
@@ -118,6 +119,7 @@ class Trainer:
         # (perf/kernels/sampled_head.py STEP_ROWS); the compiled graphs specialize on it.
         sampled_head.STEP_ROWS = tm.schedule.lookup(step)[0].batch_size // rtx.VIRTUAL_WORLD
         loss_sum = torch.zeros((), dtype=torch.float32, device=self.device)
+        self.sampled.start_step(step, batches)  # RTX_STRATIFIED_SOFTMAX: the step's targets, before any set
         for batch in batches:
             tokens = batch.inputs.numel()
             masks, short_window = build_training_window_masks(batch.cum_seqlens, tokens, windows.ws_short,
@@ -204,6 +206,11 @@ def main():
            f"({moe_mlp.MOE_G3_FALLBACK_REASON}), CPLM LUT cross-entropy {cplm.CPLM_LUT}; "
            f"EXACT_LEVERS={','.join(sorted(EXACT_LEVERS)) or 'none'}", console=True)
     sampled = PortableSampledSoftmax(schedule, model.vocab_size, model.lm_head.in_features, mb_tokens, device)
+    if sampled.stratified is not None:
+        stratified_ce.init()  # the column-weighted CPLM CE kernel (nvrtc, untimed)
+        problem = stratified_ce.check_weighted_kernel()
+        assert problem is None, f"[stratified] {problem}"
+    print0(f"STRATIFIED_SOFTMAX {'on: ' + sampled.stratified.describe() if sampled.stratified else 'off'}", console=True)
     sampled_head.init(device, 0)
     cplm.cplm_init(ALL_CANDIDATE_COUNTS)  # nvrtc, untimed
     assert set(cplm.CPLM_CE_KERNELS) == set(cplm.CPLM_LUT_KERNELS) == {CE_KERNEL_VOCAB_SIZE, *ALL_CANDIDATE_COUNTS}
@@ -273,6 +280,8 @@ def main():
             memory.mark("after_first_warmup_step")
     torch.cuda.synchronize()
     print0(f"Warmup done in {time.perf_counter() - warmup_start:.0f}s", console=True)
+    if sampled.stratified is not None:
+        print0(f"STRATIFIED_SOFTMAX warmup {sampled.stratified.summary()}", console=True)
     memory.mark("after_warmup")
     del warmup_loader
 
@@ -398,6 +407,8 @@ def main():
     print0(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
            f"reserved: {torch.cuda.max_memory_reserved() // 1024 // 1024} MiB", console=True)
     memory.verdict()
+    if sampled.stratified is not None:
+        print0(f"STRATIFIED_SOFTMAX run {sampled.stratified.summary()}", console=True)
     print0(f"final_val_loss={val_loss.item():.6f} training_time_ms={training_time_ms:.0f} "
            f"peak_memory_allocated={gib(torch.cuda.max_memory_allocated())}", console=True)
     flush_log()
