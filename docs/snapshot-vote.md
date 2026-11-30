@@ -1,6 +1,6 @@
 # snapshot-vote: let late snapshots vote with the final model (Phase 3)
 
-**Status (2026-12-01): CLOSED, dropped by the pre-registered rule, pending the user's acknowledgement.** Seed 999's full evaluation (261 variants, status=pass) found a best gain of 0.489 mnat (90% final + 10% final-preavg probability mixture), picked in-sample and under the 0.5 mnat drop line, so seed 1000 is not run. Every routing (f) variant was worse (+14.9 to +43.2 mnat). CPU coverage: tests/test_snapshot_vote.py 33, suite 66/66.
+**Status (2026-12-01): CLOSED, dropped by the pre-registered rule and confirmed by the user (2026-12-01: "Yes, drop it").** Seed 999's full evaluation (261 variants, status=pass) found a best gain of 0.489 mnat (90% final + 10% final-preavg probability mixture), picked in-sample and under the 0.5 mnat drop line, so seed 1000 is not run. Every routing (f) variant was worse (+14.9 to +43.2 mnat). CPU coverage: tests/test_snapshot_vote.py 33, suite 66/66.
 Branch `experiment/snapshot-vote` from `baseline` 5be1ba0, plus the pair runner (bd254c4) and the gate's
 allocator fix (dc97aff), as experiment/ws-probe carries them.
 
@@ -176,7 +176,7 @@ Best variant per family (mnat, negative = better; picked in-sample from 261 vari
 | soft | maxp beta=1, final + step-1180 | +2.73 |
 | route (f) | mean keys, tau=10, thr_q=0.5, eps_q=0.25, fallback 63% | +14.9 |
 
-- Verdict by the rule: best gain 0.489 mnat < 0.5 drop line, so DROPPED, pending the user's acknowledgement; seed 1000
+- Verdict by the rule: best gain 0.489 mnat < 0.5 drop line, so DROPPED, confirmed by the user 2026-12-01; seed 1000
   is not run. n=1, no SD; the 0.489 is an in-sample best of 261, so the clean gain is likely smaller. Training noise
   between same-seed runs is ~1 mnat; only a second seed would measure how much of 0.489 survives it.
 - Routing (f): all 54 variants worse, +14.9 to +43.2. Loss improves steadily as fallback to final rises (0% fallback
