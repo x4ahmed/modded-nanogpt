@@ -11,8 +11,8 @@ Status (2026-11-30): two seeds done; the user confirmed P2. Loss -6.150 +/- 0.26
 still inconclusive (inside (-7, -3]), but the gain reproduced within 0.4 mnat, so it is real; as built it
 is far too slow. Next (user, 2026-11-30): ablate by subtracting pieces from P2 while keeping the per-token
 weights. First n = 2, all layers (`RTX_HC_STREAMS=2`, label `hc-streams-2`, no build); then early layers
-0-6 only (knob built 2026-11-30: `RTX_HC_STREAMS_LAST_LAYER=6`, see "Layer range"). No rule is registered
-yet for either. Learned gates: partial
+0-6 only (knob built 2026-11-30: `RTX_HC_STREAMS_LAST_LAYER=6`, see "Layer range"). Rule (user 2026-11-30, before either result,
+seed 999 each, loss vs P2 mean -6.15): KEEPS the gain if <= -4.5 mnat; LOSES it if >= -2; between = second seed. Learned gates: partial
 specialisation, not a collapse. Not yet seen: the post-fix gate memory, and whether
 `tests/check_hc_equivalence.py` was run. See "Seed-999 pair", "Seed 1000" and "Learned gates" below.
 
@@ -130,7 +130,7 @@ readout 3 times (cache[3], post gate, collapse), then no stream op, and layer 7 
 with only 6m live, the L = 6 output equals the knob-off model run from the same collapsed x at layer 7
 (1e-12, train and eval); at init L = 6 reproduces the record forward; 7 = 6; knob range and the gate.
 
-Planned run (no rule registered yet; the user's n = 2 pair goes first on the same GPU):
+Planned run (the user's n = 2 pair goes first on the same GPU). Rule (user 2026-11-30, before either result, same for hc-streams-2): seed 999; KEEPS the gain if loss delta <= -4.5 mnat; LOSES it if >= -2 mnat; between = second seed; time recorded, not judged.
 
 ```bash
 source ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt && git fetch origin && git switch experiment/hc-streams && git pull --ff-only
