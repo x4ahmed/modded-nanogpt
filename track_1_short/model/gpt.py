@@ -26,6 +26,7 @@ from track_1_short.perf.kernels.sampled_cross_entropy import SampledSoftcappedCr
 from track_1_short.perf.kernels.value_embed import value_embed_lookup
 from track_1_short.perf.residual_fusion import rms_norm_with_head, scale, scale_add
 from track_1_short.portable import config as portable_config
+from track_1_short.portable import mudd_mid
 from track_1_short.sampled_softmax import SampledLoss
 
 # Layer topology (11 layers). Depth cut from record #360 (ANVIL2): layer 7 is removed whole -- its
@@ -193,6 +194,10 @@ class GPT(nn.Module):
         self.init_misc(model_dim, num_layers)
         self.init_mudd(num_layers, model_dim)
         self.init_mudd_gate(model_dim)
+        # RTX_MUDD_MID: 0 = the record (the post gate's 13 lanes, no reads of earlier snapshots).
+        self.mudd_mid = bool(portable_config.MUDD_MID)
+        if self.mudd_mid:
+            self.init_mudd_mid()
 
         # Auto-label parameters
         for name, param in self.named_parameters():
@@ -464,6 +469,56 @@ class GPT(nn.Module):
         bs_init[1, post_skip_lane].fill_(skip_gate_bias)
         self.mudd_gate_b2 = nn.Parameter(bs_init)
 
+    def init_mudd_mid(self):
+        """RTX_MUDD_MID = 1: the post gate grows by one lane per (site, source) of RTX_MUDD_MID_SITES, into the
+        rows 13.. of mudd_gate_w2[1] / mudd_gate_b2[1] that the shared [2, 23] layout allocates and the record
+        never reads (zero, so c = 0 at init). No new parameter; the existing lanes keep their indices."""
+        self.mudd_mid_sites = mudd_mid.parse_sites(portable_config.MUDD_MID_SITES)
+        self.mudd_mid_lanes = mudd_mid.num_lanes(self.mudd_mid_sites)
+        first = self._mudd_gate_post_num_coef
+        assert first + self.mudd_mid_lanes <= self.mudd_gate_w2.size(1)
+        assert not self.mudd_gate_w2[1, first:].any() and not self.mudd_gate_b2[1, first:].any()
+        # site -> (its first lane, its sources). Every site reads the residual stream x itself (5a: no
+        # norm(cache[7]), no value-embedding gate head), after the post gate and before the MUDD layer.
+        self.mudd_mid_at = {}
+        lane = first
+        for (layer, kind), sources in self.mudd_mid_sites:
+            assert POST_GATE_LAYER <= layer < self.num_layers - 1
+            if kind == 0:
+                assert layer in ATTN_LAYERS and layer < max(CACHE_LAYERS) and layer not in VALUE_EMBED_GATE_LAYERS
+            else:
+                assert layer not in NO_MLP_LAYERS
+            assert all(s == 0 or (s in CACHE_LAYERS and s < layer) for s in sources)
+            self.mudd_mid_at[layer, kind] = (lane, sources)
+            lane += len(sources)
+        # Diagnostics only (mudd_mid_report_lines, eager): a list collecting each lane's statistics.
+        self._mudd_mid_probe = None
+
+    def mudd_mid_proof_line(self) -> str:
+        return mudd_mid.proof_line(self.mudd_mid_sites, self._mudd_gate_post_num_coef)
+
+    def _mudd_mid_read(self, site, x, post_gate, cache):
+        """x + sum c * cache[s] over the site's sources, c = its post-gate lanes; the stream x is untouched."""
+        lane, sources = self.mudd_mid_at[site]
+        terms = [(post_gate[..., lane + k:lane + k + 1], cache[s]) for k, s in enumerate(sources)]
+        if self._mudd_mid_probe is not None:
+            self._mudd_mid_probe.extend((site, s, mudd_mid.lane_stats(c, src, x)) for s, (c, src) in zip(sources, terms))
+        return mudd_mid.read(x, terms)
+
+    @torch.no_grad()
+    def mudd_mid_report_lines(self, run_forward) -> list[str]:
+        """One MUDD_MID line per lane, in lane order, from the statistics `run_forward()` (an eager forward of this
+        model) collects."""
+        self._mudd_mid_probe = probe = []
+        try:
+            run_forward()
+        finally:
+            self._mudd_mid_probe = None
+        lane = lambda site, s: self.mudd_mid_at[site][0] + self.mudd_mid_at[site][1].index(s)
+        assert sorted(lane(site, s) for site, s, _ in probe) == list(range(
+            self._mudd_gate_post_num_coef, self._mudd_gate_post_num_coef + self.mudd_mid_lanes)), "a lane not read once"
+        return [mudd_mid.report_line(site, s, stats) for site, s, stats in sorted(probe, key=lambda e: lane(*e[:2]))]
+
     def forward_mudd_gate(self, x, id, num_coef):
         x = F.gelu(F.linear(x, self.mudd_gate_w1[id]))
         return (F.linear(x, self.mudd_gate_w2[id, :num_coef]) + self.mudd_gate_b2[id, :num_coef]) * self._mudd_gate_scale.type_as(x)
@@ -653,7 +708,11 @@ class GPT(nn.Module):
             c_proj = mlp_projs[i]
             mu = None
 
-            if i == POST_GATE_LAYER:
+            if i == POST_GATE_LAYER and self.mudd_mid:
+                # RTX_MUDD_MID: the read lanes ride after the skip lane (unpack_post_mudd_gate reads lanes 0..12).
+                post_gate = self.forward_mudd_gate(x, id=1, num_coef=self._mudd_gate_post_num_coef + self.mudd_mid_lanes)
+                post_skip_gate = self.unpack_post_mudd_gate(post_gate, attn_gates, x0_gates, bigram_gates)
+            elif i == POST_GATE_LAYER:
                 post_gate = self.forward_mudd_gate(x, id=1, num_coef=self._mudd_gate_post_num_coef)
                 post_skip_gate = self.unpack_post_mudd_gate(post_gate, attn_gates, x0_gates, bigram_gates)
 
@@ -671,6 +730,8 @@ class GPT(nn.Module):
                     attn_in_normed, attn_x_f8 = late_attn_in
                 else:
                     attn_in = cache.get(7, x)
+                    if self.mudd_mid and (i, 0) in self.mudd_mid_at:
+                        attn_in = self._mudd_mid_read((i, 0), attn_in, post_gate, cache)
                     if i in VALUE_EMBED_GATE_LAYERS:
                         attn_in_normed, ve_gate_head = rms_norm_with_head(attn_in, VALUE_EMBED_GATE_CHANNELS)
                     else:
@@ -742,7 +803,11 @@ class GPT(nn.Module):
                 if i in CACHE_LAYERS:
                     cache[i] = x
                 continue
-            mlp_in = norm(x)
+            if self.mudd_mid and (i, 1) in self.mudd_mid_at:
+                # 8m: the mixed input (and its fp8 copy) also feeds the parallel MLP.
+                mlp_in = norm(self._mudd_mid_read((i, 1), x, post_gate, cache))
+            else:
+                mlp_in = norm(x)
             # fp8 only: the post-lambda is folded into the down-projection scale, so the MLP output
             # already carries it. Not on the MUDD layer, whose post-lambda mu[13] is per-token.
             fold_p = post_lambdas_mlp[i] if use_fp8 and mu is None else None

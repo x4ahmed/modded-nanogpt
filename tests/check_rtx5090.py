@@ -16,6 +16,8 @@ import sys
 import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
+# RTX_MUDD_MID (experiment/mudd-mid): the record's post MUDD gate width; the read lanes are the rows after it.
+MUDD_MID_FIRST_ROW = 13
 
 
 class Tee:
@@ -34,7 +36,9 @@ class Tee:
 
 
 def configure(args):
-    # Stale debug flags must not turn this into a different execution path.
+    # Stale debug flags must not turn this into a different execution path. This branch's knobs stay:
+    # RTX_MUDD_MID=1 (and RTX_MUDD_MID_SITES) checks that model (tools/run_pair.py passes them here).
+    mudd_mid = {k: v for k, v in os.environ.items() if k in ("RTX_MUDD_MID", "RTX_MUDD_MID_SITES")}
     for key in list(os.environ):
         if key.startswith("RTX_"):
             del os.environ[key]
@@ -43,15 +47,17 @@ def configure(args):
                       RTX_MICROBATCH_TOKENS="16384", RTX_NGRAM_DIVISOR="32",
                       RTX_VAL_SEQ_LEN=str(args.val_seq_len), RTX_EVAL_CE_SLAB_ROWS="4096",
                       RTX_WARMUP_MICROBATCHES="2", RTX_MIN_HEADROOM_GIB="1.5")
+    os.environ.update(mudd_mid)
     # The trainer's allocator setting (top of train_gpt_rtx.py) only takes effect if it is in the
     # environment before CUDA initializes; this gate initializes CUDA (get_device_name) before it imports
     # the trainer, so it sets it here (callers import torch only after configure). Without it the gate
     # measures ~4 GiB of block-splitting slack that the training run (run_rtx.sh) does not have.
     os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+    return os.environ.get("RTX_MUDD_MID") == "1"
 
 
 def run_check(args):
-    configure(args)
+    mudd = configure(args)
     import torch
 
     if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
@@ -76,7 +82,14 @@ def run_check(args):
     finally:
         sys.argv[0] = entry_path
 
-    state = {"reset": False, "updates": 0, "final_loss": None, "memory": False}
+    state = {"reset": False, "updates": 0, "final_loss": None, "memory": False,
+             "mid_proof": False, "mid_grad": False, "mid_lines": 0}
+    mid_model = []  # the uncompiled model, once the first step starts
+    if mudd:
+        from track_1_short.portable import config as rtx_config, mudd_mid
+        mid_sites = mudd_mid.parse_sites(rtx_config.MUDD_MID_SITES)
+        mid_lanes = mudd_mid.num_lanes(mid_sites)
+        mid_proof = mudd_mid.proof_line(mid_sites, MUDD_MID_FIRST_ROW)
 
     def finite(label, tensor):
         if tensor is None or not tensor.is_floating_point() or tensor.numel() == 0:
@@ -96,6 +109,13 @@ def run_check(args):
             print0(message, console=console)
             if message == "Resetting model":
                 state["reset"] = True
+            if mudd and message == mid_proof:
+                state["mid_proof"] = True
+            if mudd and message.startswith("MUDD_MID site="):
+                values = [float(v) for v in re.findall(r"(?:c_mean|c_sd|c_absmax|mix_ratio)=(\S+)", message)]
+                if len(values) != 4 or not all(math.isfinite(v) for v in values):
+                    raise RuntimeError(f"Bad MUDD_MID line: {message}")
+                state["mid_lines"] += 1
             if message.startswith(("step:", "final_val_loss=")):
                 match = re.search(r"(?:val_loss:|final_val_loss=)(\S+)", message)
                 if match:
@@ -121,6 +141,17 @@ def run_check(args):
         original_release(accumulator, do_adam)
         for i, param in enumerate(accumulator.params):
             finite(f"accumulated gradient {i}", param.grad)
+        if mudd and do_adam and state["reset"] and mid_model:
+            # The read lanes are rows 13.. of the post gate (index 1); every row and bias gets a gradient.
+            rows = slice(MUDD_MID_FIRST_ROW, MUDD_MID_FIRST_ROW + mid_lanes)
+            w2_grad, b2_grad = mid_model[0].mudd_gate_w2.grad, mid_model[0].mudd_gate_b2.grad
+            if w2_grad is None or b2_grad is None:
+                raise RuntimeError("mudd_gate_w2 / mudd_gate_b2 gradient missing")
+            w2_rows, b2_rows = int((w2_grad[1, rows] != 0).any(-1).sum()), int((b2_grad[1, rows] != 0).sum())
+            print(f"CHECK MUDD_MID grad w2_rows_nonzero={w2_rows}/{mid_lanes} b2_rows_nonzero={b2_rows}/{mid_lanes}")
+            if w2_rows != mid_lanes or b2_rows != mid_lanes:
+                raise RuntimeError("a MUDD_MID read lane got no gradient")
+            state["mid_grad"] = True
 
     trainer.GradAccumulator.release = checked_release
     original_accumulate = trainer.LocalNgramTable.accumulate_grad
@@ -135,6 +166,7 @@ def run_check(args):
     original_step = trainer.Trainer.train_step
 
     def checked_step(instance, step, batches, tables):
+        mid_model[:] = [instance.uncompiled]
         compiled_model = instance.model
         microbatch = 0
 
@@ -182,6 +214,8 @@ def run_check(args):
     trainer.main()
     if state["updates"] != 2 or state["final_loss"] is None or not state["memory"]:
         raise RuntimeError(f"Incomplete verification: {state}")
+    if mudd and not (state["mid_proof"] and state["mid_grad"] and state["mid_lines"] == mid_lanes):
+        raise RuntimeError(f"RTX_MUDD_MID=1 not verified: {state}")
     print(f"RTX5090_CHECK status=pass updates=2 final_val_loss={state['final_loss']:.6f}")
 
 

@@ -56,6 +56,7 @@ from track_1_short.portable.attention import build_window_masks
 from track_1_short.portable.data import MicrobatchLoader, microbatch_cu_seqlens_rows, validation_batches
 from track_1_short.portable.grads import GradAccumulator
 from track_1_short.portable.memory import MemoryReport, gib
+from track_1_short.portable import mudd_mid
 from track_1_short.portable.sampled import PortableSampledSoftmax
 from track_1_short.portable.tables import LocalNgramTable, LocalTables, LocalValueEmbeds
 from track_1_short.schedule import TrainingSchedule
@@ -162,6 +163,8 @@ def main():
         ngram_dim=NGRAM_DIM, world_size=1, device=device,
     ).cuda()
     model.cast_matrix_weights_bf16()
+    if model.mudd_mid:
+        print0(model.mudd_mid_proof_line(), console=True)
     ngram = LocalNgramTable(max_events=schedule.total_steps, device=device)
     # The forward reads the table at the row ids themselves (portable/tables.py): it IS the row cache.
     model.ngram_cache = ngram.table
@@ -321,6 +324,18 @@ def main():
     memory.verdict()
     print0(f"final_val_loss={val_loss.item():.6f} training_time_ms={training_time_ms:.0f} "
            f"peak_memory_allocated={gib(torch.cuda.max_memory_allocated())}", console=True)
+    if uncompiled.mudd_mid:
+        # Off the clock, after the result: one validation batch through the uncompiled model, no grad, eager
+        # (FlexAttention compiled on its own), each read lane's coefficient and its size against x.
+        uncompiled.eval()
+        cfg = training_manager.get_forward_args()
+        batch = next(validation_batches(args.val_files, args.val_tokens, val_seq, staging))
+        masks = build_window_masks(batch.cum_seqlens, val_seq, cfg.ws_short, cfg.ws_long)
+        with mudd_mid.fused_flex_attention():
+            lines = uncompiled.mudd_mid_report_lines(lambda: uncompiled(
+                batch.inputs, batch.targets, batch.cum_seqlens, batch.ngram_ids, cfg, window_masks=masks))
+        for line in lines:
+            print0(line, console=True)
     flush_log()
     dist.destroy_process_group()
 
