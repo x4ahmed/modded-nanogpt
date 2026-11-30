@@ -6,13 +6,14 @@ tells us the real ceiling". Spec: the researcher's (AGENTS.md handoff, 2026-11-2
 (arXiv 2512.24880, eq. 7-8, Table 1), Hyper-Connections (arXiv 2409.19606). cmHC's no-mixing variant is
 assumed to be mHC with H_res = I and dynamic H_pre / H_post (only its abstract was readable).
 
-Status (2026-11-29): seed-999 pair done, INCONCLUSIVE by the pre-registered rule. Loss -6.336 mnat
-(3.295381 -> 3.289045), inside the (-7, -3] band; time +54.29% (+454.7 s), far above the +10-25% guess.
-The gain is well outside seed noise but only 0.66 mnat short of Go, so one seed cannot place it on
-either side of -7. Continuing or closing is the user's decision. Learned gates: partial specialisation,
-not a collapse (unequal writes in layers 0-6, near-uniform late; static reads still on the init's
-rotation). Not yet seen: the post-fix gate memory, and whether `tests/check_hc_equivalence.py` was run.
-See "Seed-999 pair" and "Learned gates" below.
+Status (2026-11-30): two seeds done; the user confirmed P2. Loss -6.150 +/- 0.263 mnat SD over seeds
+999 and 1000 (-6.336, -5.964; SE 0.19), time +54.11 +/- 0.26% SD. By the pre-registered rule this is
+still inconclusive (inside (-7, -3]), but the gain reproduced within 0.4 mnat, so it is real; as built it
+is far too slow. Next (user, 2026-11-30): ablate by subtracting pieces from P2 while keeping the per-token
+weights. First n = 2, all layers (`RTX_HC_STREAMS=2`, label `hc-streams-2`, no build); then early layers
+0-6 only (needs a layer-range knob). No rule is registered yet for either. Learned gates: partial
+specialisation, not a collapse. Not yet seen: the post-fix gate memory, and whether
+`tests/check_hc_equivalence.py` was run. See "Seed-999 pair", "Seed 1000" and "Learned gates" below.
 
 First smoke (85b07c1, 2026-11-29) failed the headroom check: peak allocated 22.01 GiB (under the 29.5
 stop), reserved 26.23, outside 4.80, headroom 0.32 GiB. Cause: the gate initialized CUDA before the trainer
@@ -130,6 +131,38 @@ W&B: `baseline-for-hc-streams-4-1gpu-seed-999`, `hc-streams-4-1gpu-seed-999`.
   would need about 16 mnat on the port, or 11-22 mnat on 8xH100, at this pricing. The measured +54.3% is
   about 8x that fused overhead and about 20x the break-even.
 - Not checked yet: the post-fix gate's peak memory, and whether `tests/check_hc_equivalence.py` was run.
+
+## Seed 1000 (2026-11-30)
+
+Question: does the -6.3 mnat of seed 999 reproduce on a second seed? Same setup (85b07c1 + 0e3f8d5,
+`RTX_HC_STREAMS=4`, per-token read and write weights, all layers, h_res = identity, unfused).
+
+```bash
+python -u tools/run_pair.py --seeds 1000 --label hc-streams-4 --candidate-env RTX_HC_STREAMS=4 2>&1 | tee logs/pair-hc-streams-4-s1000.console.txt
+```
+
+### Result (2026-11-30, seeds 999-1000, 85b07c1 + gate fix 0e3f8d5, Sarmata RTX 5090, same allocation per pair)
+
+| Seed | Baseline loss / s | Candidate loss / s | Loss delta | Time delta |
+| --- | --- | --- | --- | --- |
+| 999 | 3.295381 / 837.477 | 3.289045 / 1292.178 | -0.006336 | +454.7 s (+54.29%) |
+| 1000 | 3.295132 / 843.205 | 3.289168 / 1297.909 | -0.005964 | +454.7 s (+53.93%) |
+| Mean +/- SD | | | -0.006150 +/- 0.000263 | +54.11 +/- 0.26% |
+
+Seed 1000: `logs/pairs/20261130T143647Z/seed-1000.json` (cluster). W&B:
+`baseline-for-hc-streams-4-1gpu-seed-1000`, `hc-streams-4-1gpu-seed-1000`.
+
+- Reproduced: seed 1000 is 0.37 mnat from seed 999. SE of the mean 0.19 mnat (n = 2, so the SD itself is
+  rough); the mean is 33 SE from zero and about 4.5 SE short of -7. By the rule still inconclusive; the user
+  confirmed P2 (2026-11-30).
+- Time is just as stable: +454.7 s in both pairs. The baselines differ by 5.7 s (837.5 vs 843.2), inside
+  the ~15 s session drift; pair-internal comparison removes it.
+- Compared with: static n = 4 all layers (hc-delta row 4, seed 999) -1.166 mnat for +12.3%; the
+  per-token weights carry most of P2's gain. Price at -6.15 mnat: +2.6% port time, or 0.74-1.54 s on
+  8xH100 (120-250 ms/mnat); the measured +54% is about 20x the break-even.
+- Next (user, 2026-11-30): ablate from P2, keeping the per-token weights. First n = 2 all layers
+  (`--candidate-env RTX_HC_STREAMS=2`, label `hc-streams-2`, seed 999, no build); then layers 0-6 only
+  (needs a layer-range knob).
 
 ### Learned gates (seed 999, end of training)
 
