@@ -1,6 +1,6 @@
 # snapshot-vote: let late snapshots vote with the final model (Phase 3)
 
-**Status (2026-11-30):** built, CPU-tested (tests/test_snapshot_vote.py 33, suite 66/66), not yet run on the GPU.
+**Status (2026-11-30):** seed-999 training and snapshot saving complete; GPU evaluation incomplete after a weight assertion. Best printed gain: 0.489 mnat (90% final + 10% final-preavg probability mixture); routing results and the final decision remain pending. Initial CPU coverage: tests/test_snapshot_vote.py 33, suite 66/66.
 Branch `experiment/snapshot-vote` from `baseline` 5be1ba0, plus the pair runner (bd254c4) and the gate's
 allocator fix (dc97aff), as experiment/ws-probe carries them.
 
@@ -102,3 +102,39 @@ grep -E "final_reproduces|variant=alone|SNAPVOTE (best|summary|status)|SNAPKEY|S
 - Drop it if the gain is under 0.5 mnat; anything between, the user decides.
 - (f) `route` competes under the same rule as b-e.
 - Note: seed 999's pick is in-sample (the grid is chosen on the same tokens); only seed 1000 is a clean test.
+
+## Partial GPU result (2026-11-30, seed 999)
+
+Source: user-pasted, filtered `logs/eval-snapshots-seed-999.console.txt` and
+`logs/snapshot-vote-seed-999.console.txt`; not a full raw-log audit. Run
+`41067c14-d23b-4fe5-b0f3-eab63419b1fc`; the GPU run commit was not printed (local evaluator HEAD at
+review: `5ebac39`). Training completed with final loss 3.295754194 and recorded time 910.195 s.
+All 11 snapshots were saved: 51,735,166,976 bytes. No fresh baseline timing pair is supplied, so no
+speed comparison is established. Saving reported 3.6541 s copying, 60.6127 s waiting, and 499.3 s
+writer time; asynchronous writer time is not additive training overhead.
+
+| Evaluation | Validation loss | Delta vs same-run final (mnat) |
+| --- | --- | --- |
+| Final, record validation path | 3.295752 | 0.000 |
+| Final-preavg alone | 3.315009 | +19.258 |
+| Step-1180 alone | 3.314145 | +18.394 |
+| 90% final + 10% final-preavg, probability mixture | 3.295265 | -0.489 |
+| 90% final + 10% step-1180, probability mixture | 3.295304 | -0.450 |
+| 90% final + 10% step-1150, probability mixture | 3.295448 | -0.306 |
+
+Standalone deltas use the record path; mixture deltas use the same run's final vote path
+(printed 3.295755). Deltas above are copied from the higher-precision evaluation, not recomputed
+from rounded losses. Final reproduction passed (absolute difference 2.623e-6, tolerance 1e-5),
+all 11 vote-path checks passed (largest difference 0.0030 mnat), and all nine replay CRCs matched.
+
+- Steps 900-960 alone were worse by 162.946-191.759 mnat on full-vocabulary validation. Their lower
+  printed training losses do not establish better checkpoints; sampled candidate counts differ.
+- The printed all-model mixtures were worse by 6.073-26.326 mnat. The best completed mixture's
+  0.489 mnat gain is below 0.5 and below the 1.0 mnat go threshold; it is a seed-999 grid selection,
+  not an independently confirmed gain. No multi-seed SD or SE is available.
+- Evaluation stopped with `AssertionError: tensor([0.7000, 0.0300, ...])` at the all-model final-weight
+  0.7 setting. The remaining all-model switch/soft votes and all context-routing results were not
+  reported; there is no `SNAPVOTE best`, `summary`, or final `status=pass`. The whole-idea decision
+  remains pending, including the routing variant.
+- Next: correct the evaluator and rerun evaluation using the existing snapshots. Retraining seed 999
+  is unnecessary; finish selection before applying the agreed seed-1000 confirmation rule.
