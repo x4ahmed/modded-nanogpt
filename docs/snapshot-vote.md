@@ -94,7 +94,7 @@ grep -E "final_reproduces|variant=alone|SNAPVOTE (best|summary|status)|SNAPKEY|S
 ```
 `--models final,step-900,...` limits the set; `--settings own` runs the votes with each model's own windows.
 
-## Rule (PROPOSED, pending the user's approval; loss only, no time)
+## Rule (APPROVED by the user 2026-11-30, before any GPU run; loss only, no time)
 - Seed 999 picks the variant (one of b-f) and its settings: the best `SNAPVOTE` line by val loss.
 - Seed 1000 confirms them fixed: a new training run with the same snapshot steps, then the same variant at
   the same grid point (`delta_vs_final_mnat` of that one line).
