@@ -34,8 +34,10 @@ def at_targets(logp: Tensor, targets: Tensor) -> Tensor:
 
 def prob_vote(lp: Tensor, weights) -> Tensor:
     """log sum_k w_k p_k; lp [K, N], weights K non-negative numbers summing to 1."""
-    w = torch.as_tensor(weights, dtype=lp.dtype, device=lp.device)
+    # Checked in float64: in float32, 0.7 + 10 * 0.03 misses 1 by more than 1e-9 (seed-999 eval crash).
+    w = torch.as_tensor(weights, dtype=torch.float64)
     assert w.shape == lp.shape[:1] and bool((w >= 0).all()) and abs(float(w.sum()) - 1) < 1e-9, w
+    w = (w / w.sum()).to(dtype=lp.dtype, device=lp.device)
     return torch.logsumexp(lp + w.log()[:, None], dim=0)
 
 

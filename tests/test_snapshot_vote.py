@@ -438,6 +438,13 @@ class MathTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             sv.prob_vote(lp, [0.5, 0.5, 0.5, -0.5])
 
+    def test_prob_vote_float32_all_weights(self):
+        # Regression (seed-999 GPU eval): final 0.7 + 10 snapshots at 0.03 each crashed on a float32 sum check.
+        lp = torch.randn(11, 64, dtype=torch.float32) - 5
+        w = [0.7] + [(1 - 0.7) / 10] * 10
+        ref = np.log(sum(wk * np.exp(lp[k].double().numpy()) for k, wk in enumerate(w)))
+        np.testing.assert_allclose(sv.prob_vote(lp, w).double().numpy(), ref, rtol=1e-5)
+
     def test_loglinear(self):
         logp, t = random_logp()
         w = [0.4, 0.2, 0.2, 0.2]
