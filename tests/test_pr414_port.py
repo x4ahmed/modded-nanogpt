@@ -137,6 +137,16 @@ class TruncatedBackwardTests(unittest.TestCase):
         self.assertEqual(int(window.tokens), 256)
         self.assertEqual(window.tokens._version, 0)  # autograd saved it: its version must not move
 
+    def test_start_up_check_passes_on_the_eager_kernel(self):
+        """The trainer's GPU check (compiled there) on CPU, eagerly: it accepts the truncated gradient ..."""
+        self.assertIsNone(pattn.check_truncated_backward(torch.device("cpu"), compile=False, tokens=512))
+
+    def test_start_up_check_rejects_an_exact_backward(self):
+        """... and fails loudly if the backward ignored the narrowed window."""
+        with patch.object(pattn.ShortWindow, "enter_backward", lambda self: None):
+            problem = pattn.check_truncated_backward(torch.device("cpu"), compile=False, tokens=512)
+        self.assertIn("differs from the truncated reference", problem)
+
     def test_stage_windows_are_the_records(self):
         bwd = [short_bwd_window_tokens(s) for s in TRAINING_STAGES]
         fwd = [s.window_sizes[0] * 128 for s in TRAINING_STAGES]

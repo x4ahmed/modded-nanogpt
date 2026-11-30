@@ -150,6 +150,53 @@ def build_training_window_masks(seqlens: Tensor, num_tokens: int, ws_short: int,
     return (normal_short, normal_long, paired_short), window
 
 
+def truncated_reference(q: Tensor, k: Tensor, v: Tensor, doc: Tensor, window: int, window_bwd: int, scale: float,
+                        grad_out: Tensor):
+    """(out, dq, dk, dv) of one head-batched [.., T, D] attention with FA3's document-causal window `window`, and the
+    truncated backward of PR #371 / record #404: P rebuilt from the forward's LSE, kept only where q - kv <= window_bwd,
+    no renormalization; D from the forward's output. window_bwd = window gives the exact gradient."""
+    T = q.shape[-2]
+    i = torch.arange(T, device=q.device)[:, None]
+    j = torch.arange(T, device=q.device)[None, :]
+    same = doc[:, None] == doc[None, :]
+    s = (q @ k.transpose(-1, -2)) * scale
+    s = s.masked_fill(~((i >= j) & (i - j <= window) & same), float("-inf"))
+    lse = torch.logsumexp(s, dim=-1, keepdim=True)
+    out = torch.exp(s - lse) @ v
+    p = torch.exp(s - lse) * ((i >= j) & (i - j <= window_bwd) & same)
+    dv = p.transpose(-1, -2) @ grad_out
+    ds = p * (grad_out @ v.transpose(-1, -2) - (grad_out * out).sum(-1, keepdim=True))
+    return out, ds @ k * scale, ds.transpose(-1, -2) @ q * scale, dv
+
+
+def check_truncated_backward(device: torch.device, compile: bool = True, tokens: int = 1024, heads: int = 2,
+                             dim: int = 64, window: int = 384, window_bwd: int = 256) -> str | None:
+    """Start-up check (untimed): FlexAttention, compiled as the model compiles it, must take the gradient of the
+    narrowed window (the truncated estimator) and not the forward's (exact). None if so, else what failed. fp32."""
+    from torch.nn.attention.flex_attention import flex_attention
+    g = torch.Generator(device=device).manual_seed(0)
+    q, k, v, grad_out = (torch.randn(1, heads, tokens, dim, device=device, generator=g) for _ in range(4))
+    seqlens = torch.tensor([0, 300, 700] + [tokens] * 5, dtype=torch.int32, device=device)
+    (short, _, _), window_scalar = build_training_window_masks(seqlens, tokens, window, 2 * window, window_bwd)
+    attend = torch.compile(flex_attention, dynamic=False, fullgraph=True) if compile else flex_attention
+    q, k, v = (t.clone().requires_grad_(True) for t in (q, k, v))
+    out = attend(q, k, v, block_mask=short, scale=dim ** -0.5, kernel_options=KERNEL_OPTIONS if compile else None)
+    window_scalar.enter_backward()
+    out.backward(grad_out)
+    doc = document_ids_from_seqlens(seqlens, tokens)
+    with torch.no_grad():
+        trunc = truncated_reference(q, k, v, doc, window, window_bwd, dim ** -0.5, grad_out)
+        exact = truncated_reference(q, k, v, doc, window, window, dim ** -0.5, grad_out)
+    rel = lambda a, b: float((a - b).norm() / b.norm())
+    errors = [rel(got, want) for got, want in zip((out, q.grad, k.grad, v.grad), trunc)]
+    # Truncated and exact dq differ by ~10% here; fp32 kernels (TF32 or not) agree with the reference far closer.
+    if max(errors) > 1e-2:
+        return f"FlexAttention differs from the truncated reference (out, dq, dk, dv rel {[f'{e:.2e}' for e in errors]})"
+    if rel(q.grad, exact[1]) < 0.5 * rel(trunc[1], exact[1]):
+        return "FlexAttention's backward did not narrow its window (its dq is the exact one)"
+    return None
+
+
 # Inductor's default FlexAttention tiles at head dim 128 ask for 180,248 B of shared memory per block;
 # SM120 (RTX 5090) has 101,376 B. These tiles fit (measured on an RTX 5090 in rtx-local-v1); the math is
 # unchanged. Every value divides the masks' BLOCK_SIZE of 128, as the template requires. The backward
