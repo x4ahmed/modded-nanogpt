@@ -1,6 +1,8 @@
 # ws-probe: window ceiling probe (Phase 3, gate for the chunk-summary stream)
 
-**Status (2026-11-30):** built, CPU-tested, not yet run on the GPU. Stage P (`ws-probe-cap`, seed 999) is next.
+**Status (2026-11-30): CLOSED by the pre-registered Stage P rule.** Every layer at 2,560 tokens of reach
+(`ws-probe-cap`, seed 999) came out +1.623 mnat worse (+7.757% time, recorded only). A gain under 3 mnat or a
+worse loss closes the chunk-summary idea, so Stages S and B do not run. Result: "Stage P result" below.
 
 Branch `experiment/ws-probe` from `baseline` 5be1ba0, plus the pair runner (bd254c4) and the gate's allocator
 fix (dc97aff), the same two commits experiment/hc-delta carries. One idea; knob off = the record's masks.
@@ -78,3 +80,22 @@ Loss is judged; time is recorded, not judged. mnat = paired loss delta x 1000 (n
   summary on layer 8; otherwise back to review.
 - **Stage B** (the lean build, seed 999): Go if the loss improves by >= 2 mnat and time% <= 0.43 x |mnat|;
   Kill if it improves by < 1 mnat; in between, the user decides.
+
+## Stage P result (2026-11-30, seed 999, 67e0598)
+Sarmata 5090, label `ws-probe-cap`, `--candidate-env RTX_WS_PROBE=cap`, pair log
+`logs/pairs/20261130T185026Z/seed-999.json`; W&B `baseline-for-ws-probe-cap-1gpu-seed-999`,
+`ws-probe-cap-1gpu-seed-999`. Smoke passed (user).
+
+| Run | Baseline loss / s | Candidate loss / s | Loss delta | Time delta |
+| --- | --- | --- | --- | --- |
+| cap (all layers 2560, paired 5120) | 3.295146 / 843.819 | 3.296769 / 909.274 | +0.001623 (+1.62 mnat) | +65.5 s (+7.757%) |
+
+- **Rule:** worse loss, so the chunk-summary idea closes; Stages S and B do not run. Time is recorded, not judged.
+- **Noise:** one seed; same-seed reruns vary ~1 mnat and cross-pair SD is ~0.6-1.9 mnat, so +1.6 is about
+  1-2 SD from zero. "No gain" is the robust reading; "it hurts" is weak.
+- **Against the estimate:** the researcher expected -1 to -3 mnat; the result sits above that range.
+- **Likely reason:** layers 3 and 10 already reach 1,664 tokens in training and 2,560 at validation, only 2.2%
+  of tokens sit beyond 2,560, the earlier eval sweep found that wider windows at validation hurt, and upstream
+  tuned the windows (#71, #131). The record already takes what far context is worth at this scale; giving the
+  short layers long reach costs locality or bias.
+- Not checked: the pair logs' proof line and step-time profile were not pasted (the smoke had the proof line).
