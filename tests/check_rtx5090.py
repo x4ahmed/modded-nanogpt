@@ -16,17 +16,21 @@ import sys
 import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
-# RTX_HC_DELTA (experiment/hc-delta): read sites (= write sites) when D spans layers 0..L, indexed by L: the
-# compute sublayers of layers 0..L (0a 0m 1a 1m 2a 2m 3a 3m 4m 5a 5m 6m) minus one.
-HC_DELTA_SITES = (1, 3, 5, 7, 8, 10, 11)
+# RTX_HC_DELTA (experiment/hc-delta): (read sites, write sites) when D spans layers 0..L, indexed by L. Writes:
+# the compute sublayers of layers 0..L (0a 0m 1a 1m 2a 2m 3a 3m 4m 5a 5m 6m 8a 8m 9m 10a 10m) minus the last;
+# reads: minus the first and the write-only 8a / 10a. L = 7 is L = 6 (layer 7 has no compute sublayer).
+HC_DELTA_SITES = ((1, 1), (3, 3), (5, 5), (7, 7), (8, 8), (10, 10), (11, 11), (11, 11), (12, 13), (13, 14), (14, 16))
 
 
 def hc_delta_proof_line(env):
     """The startup line train_gpt_rtx.py prints with RTX_HC_DELTA=1 and env's other RTX_HC_DELTA_* knobs."""
+    n = int(env.get("RTX_HC_DELTA_STREAMS") or "2")
     last = int(env.get("RTX_HC_DELTA_LAST_LAYER") or "6")
+    last = 6 if last == 7 else last
     a, d = float(env.get("RTX_HC_DELTA_A_INIT") or "0.75"), float(env.get("RTX_HC_DELTA_D_INIT") or "0")
-    n = HC_DELTA_SITES[last]
-    return f"RTX_HC_DELTA=1 last_layer={last} reads={n} writes={n} params={2 * n} init=a+-{a:g},d{d:g} static"
+    reads, writes = HC_DELTA_SITES[last]
+    return (f"RTX_HC_DELTA=1 streams={n} last_layer={last} reads={reads} writes={writes} "
+            f"params={(reads + writes) * (n - 1)} init=a+-{a:g},d{d:g} static")
 
 
 class Tee:

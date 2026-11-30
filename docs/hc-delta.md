@@ -1,10 +1,100 @@
-# hc-delta: two residual streams in their lean form (Phase 3, P2 follow-up)
+# hc-delta: n static residual streams in their lean form (Phase 3, P2 follow-up)
 
-**Status (2026-11-30):** seed-999 pair done: -1.085 mnat / +4.615% time (code da9c457). Kill by the
-pre-registered rule (gain under 2 mnat), noise-level. Whether to keep tuning is the user's call.
+**Status (2026-11-30):** round 1 (n = 2, layers 0-6) seed-999 pair done: -1.085 mnat / +4.615% time (code
+da9c457), Kill by its rule. Round 2 (user, 2026-11-30: "let's try the streams, fixed weights, fast version,
+then we will start ablating from there to check which component is responsible for which observation"): n
+streams through all 17 sublayers, behind RTX_HC_DELTA_STREAMS / RTX_HC_DELTA_LAST_LAYER (section below). Built
+and CPU-tested; the first pair (n = 4, all layers) has not run.
 
 Branch `experiment/hc-delta` from `baseline` 5be1ba0, plus the pair runner (5201819) and the gate's
 allocator fix (the gate half of 0e3f8d5). Knob off = the record's code path.
+
+## Round 2: n static streams, all layers (ablation anchor)
+
+Question (researcher, 2026-11-30): how much of P2's -6.34 mnat (n = 4, per-token H_pre / H_post, all 17
+sublayers) survives with static weights at n = 4? HC paper (2409.19606, Table 2): width gave about 2/3 of
+the gain, per-token weights about 1/3. This run is the anchor; the ablations follow from it.
+
+### Math (portable/hc_delta.py)
+n static streams X_j without mixing (H_res = r I), written in a fixed basis B ([n, n-1], zero-sum orthogonal
+columns, B^T B = 2 I): X_j = C + sum_k B[j,k] D_k, where C = mean_j X_j is the record's x (its code and fused
+kernels unchanged) and D_1..D_{n-1} are bf16 [1, T, 768] deviation streams. n = 2: B = (1, -1)^T (round 1);
+n = 4: the Sylvester-Hadamard columns without the all-ones one (every entry +-1/sqrt 2, so every stream
+enters every D_k and no read gain starts at 0); n = 3: Helmert.
+- Read with static per-stream weights p: norm(sum_j p_j X_j) = norm(C + sum_k a_k D_k) with a = B^T q,
+  q = p / sum(p) (norm removes the scale). n - 1 gains per read site.
+- Write with static per-stream gains w: C <- r C + mean(w) y, D_k <- r D_k + mean(w) d_k y,
+  d = B^T (w / mean(w) - 1) / 2. mean(w) is not a parameter: at every write site it multiplies y, so
+  the record's post-lambda already learns it (10a: the mu[9] row of MUDD's linear head). So C's write is
+  exactly the record's (no extra pass, no extra coefficient), and n = 2 vs n = 4 differ only in n.
+  The CPU test maps random static (p, w) with mean(w) != 1 onto (a, d, post-lambda * mean(w)) exactly.
+- Readout = mean = C: every D_k is dropped after the last read.
+Wiring through layer 10 (checked against gpt.py and hc-streams' `if self.hc_n` code): scale-only rows 4a,
+7a, 7m, 9a scale every D_k (on the 0-D scale, no pass); the x0 / n-gram injections, the layer-6 skip and
+the MUDD source terms (mu3 cache0, mu4 cache7, mu10 cache0, mu11 n-gram) add to C only; caches, the post
+gate, cache[9], v_mudd and the MUDD coefficients read C; 8a and 10a read norm(cache[7]) (write only); 8m's
+y is MLP + parallel MLP (one shared sum, then one write per D_k); layer 10 multiplies every D_k by the
+per-token mu8 (1 + mu5) and adds d_k mu9 attn_out in one plain elementwise pass per D_k; 10m reads, never
+writes (D unused after it); its normed input is also a post-loop MUDD source, as in hc-streams.
+
+Sites (reads / writes): LAST_LAYER 0-6 as round 1 (11 / 11 at 6); 7 = 6; 8: 12 / 13; 9: 13 / 14; 10: 14 / 16
+(hc-streams reads 15 and writes 17; the lean form drops 0a's read, where D = 0, and 10m's write).
+
+### Knobs and init
+| knob | default | meaning |
+| --- | --- | --- |
+| RTX_HC_DELTA_STREAMS | 2 | n = 2, 3 or 4 (2 = round 1's shapes and ops) |
+| RTX_HC_DELTA_LAST_LAYER | 6 | 0-10; 7 = 6 (layer 7 has no compute sublayer) |
+| RTX_HC_DELTA_A_INIT | 0.75 | read init: favourite stream weight / other = (1 + a) / (1 - a) = 7, i.e. hc-streams' 0.7 / 0.1 at any n (n = 2: +-0.75 as round 1); n > 2 needs abs(a) < 1 |
+| RTX_HC_DELTA_D_INIT | 0 | every write gain d_k; 0 = the record's forward at init |
+Favourite stream of the read at sublayer index s (0a = 0): (s - 1) mod n, hc-streams' s mod n rotation with
+the streams relabelled (a symmetry). n = 4 init: |a_k| = 0.6 / sqrt 2 = 0.4243 on every read. Parameters:
+hc_delta_a [reads] / hc_delta_d [writes] for n = 2, [reads, n-1] / [writes, n-1] for n > 2 (fp32, Adam as
+post_lambdas). n = 4 all layers: 14 x 3 + 16 x 3 = 90. At init D = 0, so the read gains' gradient is exactly
+0 until the writes move (first backward: every d_k gets a gradient through the reads, a gets 0).
+Proof line: `RTX_HC_DELTA=1 streams=4 last_layer=10 reads=14 writes=16 params=90 init=a+-0.75,d0 static`
+(round 1's line gained `streams=2`). After the final result, n > 2 report lines add the implied weights:
+`HC_DELTA sublayer=0m a=+0.4243,+0.4243,+0.4243 d=... pre=0.7000,0.1000,0.1000,0.1000 post=1.0000,...`
+(pre = 1/n + B a / 2, sums to 1; post = 1 + B d, mean 1). Gate: `CHECK HC_DELTA grad d_nonzero=48/48 a_abs_max=0`.
+
+### Fix carried by round 2: fp32 scale after a rescale
+Round 1's `rescale` kept the bf16 lambda as D's scale, so the next write multiplied two bf16 0-D lambdas in
+bf16 (4m: bf16(r4m * r4a), off by up to 2^-9 against C's r4m * r4a). The deviation stream then decayed by a
+slightly different factor than the mean, i.e. not exactly H_res = r I. Found by the cross-check below (the
+9a row followed by 9m showed it at 1e-3). Fix: the scale is kept in fp32. n = 2 is therefore bit-identical
+to 3ea0454 except at LAST_LAYER >= 5 (the 4a row before 4m's write): on the CPU test cases fp64 outputs moved
+6e-6 relative and gradients up to 2e-4, far below bf16 training noise; round 1's -1.085 mnat stands.
+
+### Cost estimate (not measured)
+Round 1 measured +4.615% for 11 reads + 11 writes on one D: ~0.21% per site and D. Upper bound, every D_k
+costing as much as the first: n = 4 layers 0-6, 3 x 22 sites = +13.8%; n = 4 all layers, 3 x 30 = +18.9%
+(plus the 8m sum and layer 10's per-token write, small). Lower bound if Inductor shares the y and x reads
+across the D_k (about a third of the traffic): +9.5% and +13%. So about +10-14% (layers 0-6) and +13-19%
+(all layers), against P2's +54.3%. Memory: each D_k write keeps one 25.2 MB tensor per microbatch for the
+backward, ~1.2 GB more than round 1 at n = 4 all layers (round 1 peak 19.99 GiB; P2 22.0 GiB).
+
+### Pre-registered rule for the first pair (2026-11-30)
+Seed 999, `RTX_HC_DELTA=1 RTX_HC_DELTA_STREAMS=4 RTX_HC_DELTA_LAST_LAYER=10` (static, all layers), label
+`hc-delta-n4-all`. Loss judged, time recorded (not judged).
+- Width carries most of P2's gain if loss delta <= -4.5 mnat.
+- Per-token weights carry most of it if loss delta >= -2.5 mnat.
+- Between: ambiguous; another seed or the user decides.
+This anchors the ablations: next n = 4 layers 0-6 only (LAST_LAYER=6), then n = 2 vs n = 4.
+
+### Tests (round 2)
+tests/test_hc_delta.py (47): knobs; sites for every last layer; basis and init (q = 0.7 / 0.1 rotation);
+the lean form equals an explicit static n-stream net (unnormalized H_pre, H_post with mean != 1, mean
+readout, merge after the last layer) to 1e-12 for n = 2, 3, 4 at every last layer 0-10 on a toy with the
+model's wiring through the MUDD recombination, bf16 lambdas; gradients equal (plain ops: 1e-10; the fused
+scale_add sums scalar gradients in fp32: within 1e-6 of the gradient scale); gradcheck; GPT.forward in fp64
+at init equals knob off bit for bit (n = 2 defaults and n = 4 all layers, training and validation); site
+order; one backward; fullgraph aot_eager traces (toy and model, n = 4 all layers); n = 2 bit for bit against
+3ea0454 plus the rescale fix (tests/data/hc_delta_n2_golden.pt, made from that tree); gate keeps
+RTX_HC_DELTA_STREAMS through the RTX_* wipe; optimizer table.
+One-off cross-check (not in the suite, it needs both worktrees): hc-delta n = 4 all layers against
+hc-streams' own GPT.forward with phi = 0 (a static 4-stream net) at mapped gains, fp64: losses equal to
+3.6e-15 (training and validation); record-parameter gradients equal to 1e-14, except resid_lambdas within
+one bf16 ulp (the forward casts each lambda to bf16, and the lean form uses r twice, C and D).
 
 ## Why
 The n = 4 probe (`experiment/hc-streams`, docs/hc-streams.md) gave -6.34 mnat at +54.3% time on seed 999,
