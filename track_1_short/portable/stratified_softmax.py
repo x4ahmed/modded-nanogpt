@@ -31,7 +31,6 @@ Host-side and numpy-only; the GPU half is portable/stratified_ce.py.
 from dataclasses import dataclass
 
 import numpy as np
-import torch
 from torch import Tensor
 
 from track_1_short.config import COPY_TOKEN_ID
