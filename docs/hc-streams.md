@@ -13,8 +13,10 @@ is far too slow. Next (user, 2026-11-30): ablate by subtracting pieces from P2 w
 weights. First n = 2, all layers (`RTX_HC_STREAMS=2`, label `hc-streams-2`, no build); then early layers
 0-6 only (knob built 2026-11-30: `RTX_HC_STREAMS_LAST_LAYER=6`, see "Layer range"). Rule (user 2026-11-30, before either result,
 seed 999 each, loss vs P2 mean -6.15): KEEPS the gain if <= -4.5 mnat; LOSES it if >= -2; between = second seed. Learned gates: partial
-specialisation, not a collapse. Not yet seen: the post-fix gate memory, and whether
-`tests/check_hc_equivalence.py` was run. See "Seed-999 pair", "Seed 1000" and "Learned gates" below.
+specialisation, not a collapse. n = 2 seed 999 (2026-11-30): -2.576 mnat / +29.08%, between by the rule,
+so the rule calls for seed 1000 (same label); it kept 42% of P2's gain for 54% of its time. Not yet seen: the
+post-fix gate memory, and whether `tests/check_hc_equivalence.py` was run. See "Seed-999 pair", "Seed 1000",
+"Learned gates" and "n = 2" below.
 
 First smoke (85b07c1, 2026-11-29) failed the headroom check: peak allocated 22.01 GiB (under the 29.5
 stop), reserved 26.23, outside 4.80, headroom 0.32 GiB. Cause: the gate initialized CUDA before the trainer
@@ -252,3 +254,48 @@ Init: read 0.7 on stream (s mod 4) and 0.1 elsewhere (favourite / next = 7.0), w
 - Takeaway: the streams carry different content (unequal early writes), but the static read routing is the
   init's rotation. How much of the -6.3 mnat comes from per-token routing, and how much from simply having
   4 differently weighted copies, these lines cannot say.
+
+## n = 2 (2026-11-30)
+
+Question (ablation step 1): keep the per-token read / write weights on all layers, but use 2 streams
+instead of 4. Does P2's gain survive? Rule (user 2026-11-30, before the result; AGENTS.md 304e777, docs
+37b1d33): judged against P2's mean -6.15 mnat; KEEPS the gain if <= -4.5 mnat; LOSES it if >= -2 mnat;
+between = second seed; time recorded, not judged.
+
+```bash
+python -u tools/run_pair.py --seeds 999 --label hc-streams-2 --candidate-env RTX_HC_STREAMS=2
+```
+
+### Result (2026-11-30, seed 999, Sarmata RTX 5090, same allocation)
+
+Code: b19391f with `RTX_HC_STREAMS_LAST_LAYER` at its default 10, or the earlier code (bit-identical);
+the exact commit was not pasted (it is `candidate.commit` in the JSON).
+
+| Run | Baseline loss / s | Candidate loss / s | Loss delta | Time delta |
+| --- | --- | --- | --- | --- |
+| RTX_HC_STREAMS=2 | 3.293988 / 842.907 | 3.291412 / 1088.058 | -0.002576 | +245.2 s (+29.08%) |
+
+Pair: `logs/pairs/20261130T153249Z/seed-999.json` (cluster). W&B: `baseline-for-hc-streams-2-1gpu-seed-999`,
+`hc-streams-2-1gpu-seed-999`.
+
+- Rule: between (-4.5, -2) mnat, so a second seed (1000, same label). -2.576 is only 0.58 mnat past the
+  LOSES line and 1.92 mnat short of KEEPS; against a cross-pair SD of about 0.6-1.9 mnat, one seed cannot
+  place it on either side.
+- Against P2 (n = 4, mean of two seeds): kept 42% of the -6.15 mnat for 54% of the +54.11% time. The gap is
+  3.57 mnat, about 1.9-6 cross-pair SD (one seed against two). Halving the streams lost more than half of
+  the gain on this seed.
+- Time is about proportional to n: 122.6 s per stream here, 113.7 s at n = 4. Price: 11.3% port time per
+  mnat (P2 8.8%, static n = 4 hc-delta 10.6%, break-even 0.43%); -2.58 mnat pays for +1.1% port time.
+- Compared with static weights (hc-delta, seed 999): n = 4 all layers -1.166, n = 2 layers 0-6 -1.085.
+  Per-token n = 2 is 1.4 mnat better than static n = 4 on one seed each (inside about 1-2 cross-pair SD).
+- Anomaly: this baseline (3.293988) is 0.7-1.4 mnat below the other seed-999 baselines of Phase 3
+  (3.294643-3.295381); same-seed reruns vary ~1 mnat, so it is inside the usual spread, but the delta is
+  measured against a good baseline. Not yet seen: the proof line (expected `RTX_HC_STREAMS=2
+  hc_last_layer=10 hc_sublayers=17 hc_reads=15 hc_params=104550 ...`, params computed from the shapes),
+  the gate's peak memory.
+
+Second seed, by the rule (inside tmux on the 5090 allocation):
+
+```bash
+python -u tools/run_pair.py --seeds 1000 --label hc-streams-2 --candidate-env RTX_HC_STREAMS=2 2>&1 | tee logs/pair-hc-streams-2-seed-1000.console.txt
+```
