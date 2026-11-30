@@ -34,7 +34,9 @@ class Tee:
 
 
 def configure(args):
-    # Stale debug flags must not turn this into a different execution path.
+    # Stale debug flags must not turn this into a different execution path. This branch's knob stays:
+    # RTX_WS_PROBE (experiment/ws-probe) checks the probe's masks (tools/run_pair.py passes it here).
+    ws_probe = {k: v for k, v in os.environ.items() if k == "RTX_WS_PROBE"}
     for key in list(os.environ):
         if key.startswith("RTX_"):
             del os.environ[key]
@@ -43,15 +45,17 @@ def configure(args):
                       RTX_MICROBATCH_TOKENS="16384", RTX_NGRAM_DIVISOR="32",
                       RTX_VAL_SEQ_LEN=str(args.val_seq_len), RTX_EVAL_CE_SLAB_ROWS="4096",
                       RTX_WARMUP_MICROBATCHES="2", RTX_MIN_HEADROOM_GIB="1.5")
+    os.environ.update(ws_probe)
     # The trainer's allocator setting (top of train_gpt_rtx.py) only takes effect if it is in the
     # environment before CUDA initializes; this gate initializes CUDA (get_device_name) before it imports
     # the trainer, so it sets it here (callers import torch only after configure). Without it the gate
     # measures ~4 GiB of block-splitting slack that the training run (run_rtx.sh) does not have.
     os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+    return os.environ.get("RTX_WS_PROBE") or "off"
 
 
 def run_check(args):
-    configure(args)
+    ws_probe = configure(args)
     import torch
 
     if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
@@ -76,7 +80,9 @@ def run_check(args):
     finally:
         sys.argv[0] = entry_path
 
-    state = {"reset": False, "updates": 0, "final_loss": None, "memory": False}
+    state = {"reset": False, "updates": 0, "final_loss": None, "memory": False, "ws_proof": False}
+    from track_1_short.portable.attention import ws_probe_proof_line
+    ws_proof = ws_probe_proof_line(ws_probe) if ws_probe != "off" else None
 
     def finite(label, tensor):
         if tensor is None or not tensor.is_floating_point() or tensor.numel() == 0:
@@ -96,6 +102,8 @@ def run_check(args):
             print0(message, console=console)
             if message == "Resetting model":
                 state["reset"] = True
+            if ws_proof is not None and message == ws_proof:
+                state["ws_proof"] = True
             if message.startswith(("step:", "final_val_loss=")):
                 match = re.search(r"(?:val_loss:|final_val_loss=)(\S+)", message)
                 if match:
@@ -182,6 +190,8 @@ def run_check(args):
     trainer.main()
     if state["updates"] != 2 or state["final_loss"] is None or not state["memory"]:
         raise RuntimeError(f"Incomplete verification: {state}")
+    if ws_proof is not None and not state["ws_proof"]:
+        raise RuntimeError(f"RTX_WS_PROBE={ws_probe} not verified: no proof line {ws_proof!r}")
     print(f"RTX5090_CHECK status=pass updates=2 final_val_loss={state['final_loss']:.6f}")
 
 

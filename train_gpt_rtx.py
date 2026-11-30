@@ -52,7 +52,7 @@ from track_1_short.optim.anvil import anvil_bank_update
 from track_1_short.perf.kernels.mlp import mlp_block_n, prime_stage_cache
 from track_1_short.perf.pinned_batches import PinnedBatchStaging
 from track_1_short.portable import config as rtx
-from track_1_short.portable.attention import build_window_masks
+from track_1_short.portable.attention import build_window_masks, ws_probe_proof_line
 from track_1_short.portable.data import MicrobatchLoader, microbatch_cu_seqlens_rows, validation_batches
 from track_1_short.portable.grads import GradAccumulator
 from track_1_short.portable.memory import MemoryReport, gib
@@ -152,6 +152,8 @@ def main():
            f"record's), validation {val_seq}-token forwards, MLP tile 128x{mlp_block_n()}, eval CE slab "
            f"{rtx.EVAL_CE_SLAB_ROWS} rows, steps {total_steps}/{schedule.total_steps}"
            f"{' (PREFLIGHT)' if PREFLIGHT else ''}", console=True)
+    if rtx.WS_PROBE != "off":
+        print0(ws_probe_proof_line(rtx.WS_PROBE), console=True)
     flush_log()
 
     ########################################

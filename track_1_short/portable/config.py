@@ -13,6 +13,9 @@ under PORTABLE and default to values sized for one 32 GB RTX 5090:
   RTX_WARMUP_MICROBATCHES  microbatches per warmup step (default 2: compiles every graph and exercises
                          the accumulation path; the warmup is untimed and its state is discarded).
   RTX_MAX_STEPS          stop after this many optimizer steps (smoke tests); the run then validates.
+  RTX_WS_PROBE           experiment/ws-probe: off (default) = the record's attention masks; long = the short
+                         and paired masks reach the long window; cap = all three masks reach VIRTUAL_SEQ_CAP
+                         (2560 tokens). Masks only (portable/attention.py build_window_masks).
 """
 import os
 
@@ -28,9 +31,12 @@ VAL_SEQ_LEN = int(os.environ.get("RTX_VAL_SEQ_LEN", "262144"))
 EVAL_CE_SLAB_ROWS = int(os.environ.get("RTX_EVAL_CE_SLAB_ROWS", "4096"))
 WARMUP_MICROBATCHES = int(os.environ.get("RTX_WARMUP_MICROBATCHES", "2"))
 MAX_STEPS = int(os.environ["RTX_MAX_STEPS"]) if os.environ.get("RTX_MAX_STEPS") else None
+WS_PROBE_MODES = ("off", "long", "cap")
+WS_PROBE = os.environ.get("RTX_WS_PROBE") or "off"
 
 assert MICROBATCH_TOKENS % 2048 == 0, "microbatches are whole 2048-token units"
 assert NGRAM_DIVISOR >= 1 and NGRAM_DIVISOR & (NGRAM_DIVISOR - 1) == 0 and NGRAM_DIVISOR <= 2048
 assert VAL_SEQ_LEN % 128 == 0, "validation forwards are whole attention blocks"
 assert EVAL_CE_SLAB_ROWS > 0 and WARMUP_MICROBATCHES >= 1
 assert MAX_STEPS is None or MAX_STEPS >= 1
+assert WS_PROBE in WS_PROBE_MODES, f"RTX_WS_PROBE={WS_PROBE!r}: one of {', '.join(WS_PROBE_MODES)}"

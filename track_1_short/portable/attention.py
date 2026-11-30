@@ -12,6 +12,9 @@ memory, and the scatter replacement hit an inductor codegen bug (both seen in rt
 
 Unequal query/key and value head widths (the record's 64/128 mixed widths) are native to FlexAttention.
 
+RTX_WS_PROBE (experiment/ws-probe, portable/config.py) widens the masks' windows only (probe_windows); the
+rotary tables, attn_scale, bm_size and the window schedule still follow the record's ws_short / ws_long.
+
 Carried over from rtx-local-v1 (portable_attention.py), where it ran on an RTX 5090.
 """
 from __future__ import annotations
@@ -19,6 +22,9 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 from torch.nn.attention.flex_attention import BlockMask
+
+from track_1_short.config import BLOCK_SIZE as WINDOW_BLOCK, TRAINING_STAGES, VIRTUAL_SEQ_CAP, WS_POST_YARN_EXT
+from track_1_short.portable import config as portable_config
 
 BLOCK_SIZE = 128
 
@@ -86,14 +92,48 @@ def document_ids_from_seqlens(seqlens: Tensor, num_tokens: int) -> Tensor:
     return document_starts.cumsum(0)[:num_tokens].to(torch.int32)
 
 
+def probe_windows(probe: str, ws_short: int, ws_long: int) -> tuple[int, int, int]:
+    """RTX_WS_PROBE: the windows of (normal short, normal long, paired short). The first two are in tokens,
+    the paired one in the doubled positions the paired layers attend over (reach = window // 2 tokens).
+    off = the record: (ws_short, ws_long, ws_short). long: the short and paired masks reach ws_long tokens.
+    cap: all three reach VIRTUAL_SEQ_CAP tokens."""
+    if probe == "off":
+        return ws_short, ws_long, ws_short
+    if probe == "long":
+        return ws_long, ws_long, 2 * ws_long
+    if probe == "cap":
+        return VIRTUAL_SEQ_CAP, VIRTUAL_SEQ_CAP, 2 * VIRTUAL_SEQ_CAP
+    raise ValueError(f"RTX_WS_PROBE={probe!r}: one of {', '.join(portable_config.WS_PROBE_MODES)}")
+
+
+def ws_probe_proof_line(probe: str) -> str:
+    """The startup line of a probe run: each mask's reach in tokens (paired: window // 2) in every training
+    stage, in stage order (one value when all agree), and at the final validation, from probe_windows."""
+    def reach(ws_short, ws_long):
+        short, long, paired = probe_windows(probe, ws_short, ws_long)
+        return short, long, paired // 2
+
+    def text(values):
+        return str(values[0]) if len(set(values)) == 1 else ",".join(map(str, values))
+
+    stages = [reach(stage.window_sizes[0] * WINDOW_BLOCK, stage.window_sizes[1] * WINDOW_BLOCK)
+              for stage in TRAINING_STAGES]
+    val = reach(TRAINING_STAGES[-1].window_sizes[0] * WINDOW_BLOCK, WS_POST_YARN_EXT * WINDOW_BLOCK)
+    short, long, paired = (text([r[i] for r in stages]) for i in range(3))
+    return (f"RTX_WS_PROBE={probe} mask_reach short={short} long={long} paired={paired} stages=all "
+            f"val={text(val)} yarn=record")
+
+
 @torch.no_grad()
-def build_window_masks(seqlens: Tensor, num_tokens: int, ws_short: int, ws_long: int) -> tuple[BlockMask, ...]:
+def build_window_masks(seqlens: Tensor, num_tokens: int, ws_short: int, ws_long: int,
+                       probe: str | None = None) -> tuple[BlockMask, ...]:
     """(normal short, normal long, paired short): every mask one forward needs. Eager, outside compile.
-    Windows are in tokens."""
+    Windows are in tokens. probe: an RTX_WS_PROBE mode (None = the environment's; see probe_windows)."""
+    short, long, paired = probe_windows(portable_config.WS_PROBE if probe is None else probe, ws_short, ws_long)
     document_ids = document_ids_from_seqlens(seqlens, num_tokens)
-    normal_short = _build_document_block_mask(document_ids, ws_short)
-    normal_long = _build_document_block_mask(document_ids, ws_long)
-    paired_short = _build_document_block_mask(document_ids.repeat_interleave(2), ws_short)
+    normal_short = _build_document_block_mask(document_ids, short)
+    normal_long = _build_document_block_mask(document_ids, long)
+    paired_short = _build_document_block_mask(document_ids.repeat_interleave(2), paired)
     return normal_short, normal_long, paired_short
 
 
