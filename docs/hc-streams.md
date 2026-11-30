@@ -6,17 +6,15 @@ tells us the real ceiling". Spec: the researcher's (AGENTS.md handoff, 2026-11-2
 (arXiv 2512.24880, eq. 7-8, Table 1), Hyper-Connections (arXiv 2409.19606). cmHC's no-mixing variant is
 assumed to be mHC with H_res = I and dynamic H_pre / H_post (only its abstract was readable).
 
-Status (2026-11-30): two seeds done; the user confirmed P2. Loss -6.150 +/- 0.263 mnat SD over seeds
-999 and 1000 (-6.336, -5.964; SE 0.19), time +54.11 +/- 0.26% SD. By the pre-registered rule this is
-still inconclusive (inside (-7, -3]), but the gain reproduced within 0.4 mnat, so it is real; as built it
-is far too slow. Next (user, 2026-11-30): ablate by subtracting pieces from P2 while keeping the per-token
-weights. First n = 2, all layers (`RTX_HC_STREAMS=2`, label `hc-streams-2`, no build); then early layers
-0-6 only (knob built 2026-11-30: `RTX_HC_STREAMS_LAST_LAYER=6`, see "Layer range"). Rule (user 2026-11-30, before either result,
-seed 999 each, loss vs P2 mean -6.15): KEEPS the gain if <= -4.5 mnat; LOSES it if >= -2; between = second seed. Learned gates: partial
-specialisation, not a collapse. n = 2 seed 999 (2026-11-30): -2.576 mnat / +29.08%, between by the rule,
-so the rule calls for seed 1000 (same label); it kept 42% of P2's gain for 54% of its time. Not yet seen: the
-post-fix gate memory, and whether `tests/check_hc_equivalence.py` was run. See "Seed-999 pair", "Seed 1000",
-"Learned gates" and "n = 2" below.
+Status (2026-11-30): P2 (n = 4, per-token weights, all layers) is confirmed over seeds 999 and 1000:
+-6.150 +/- 0.263 mnat SD (SE 0.19), time +54.11 +/- 0.26% SD; the gain is real, as built it is far too slow.
+Ablation (user, 2026-11-30: subtract pieces from P2, keep the per-token weights), both seed 999 and both
+BETWEEN by the pre-registered rule (KEEPS <= -4.5, LOSES >= -2 mnat), so the rule calls for a second seed of
+each: n = 2 all layers -2.576 mnat / +29.08%; n = 4 layers 0-6 only -3.363 mnat / +37.74%. Neither found a
+cheap piece that holds most of the gain: cost and gain both scale with streams x streamed sublayers, so every
+config costs 9-11% port time per mnat (break-even 0.43%). Continuing, and how, is the user's decision. Not
+yet seen: proof lines and gate memory of the ablation pairs, and whether `tests/check_hc_equivalence.py` was
+run. See "Seed-999 pair", "Seed 1000", "Learned gates", "n = 2" and "Layers 0-6" below.
 
 First smoke (85b07c1, 2026-11-29) failed the headroom check: peak allocated 22.01 GiB (under the 29.5
 stop), reserved 26.23, outside 4.80, headroom 0.32 GiB. Cause: the gate initialized CUDA before the trainer
@@ -132,7 +130,7 @@ readout 3 times (cache[3], post gate, collapse), then no stream op, and layer 7 
 with only 6m live, the L = 6 output equals the knob-off model run from the same collapsed x at layer 7
 (1e-12, train and eval); at init L = 6 reproduces the record forward; 7 = 6; knob range and the gate.
 
-Planned run (the user's n = 2 pair goes first on the same GPU). Rule (user 2026-11-30, before either result, same for hc-streams-2): seed 999; KEEPS the gain if loss delta <= -4.5 mnat; LOSES it if >= -2 mnat; between = second seed; time recorded, not judged.
+Run (done 2026-11-30, result in "Layers 0-6" below). Rule (user 2026-11-30, before either result, same for hc-streams-2): seed 999; KEEPS the gain if loss delta <= -4.5 mnat; LOSES it if >= -2 mnat; between = second seed; time recorded, not judged.
 
 ```bash
 source ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt && git fetch origin && git switch experiment/hc-streams && git pull --ff-only
@@ -298,4 +296,62 @@ Second seed, by the rule (inside tmux on the 5090 allocation):
 
 ```bash
 python -u tools/run_pair.py --seeds 1000 --label hc-streams-2 --candidate-env RTX_HC_STREAMS=2 2>&1 | tee logs/pair-hc-streams-2-seed-1000.console.txt
+```
+
+## Layers 0-6 (2026-11-30)
+
+Question (ablation step 2): keep 4 streams and the per-token read / write weights, but only in layers 0-6
+(12 of 17 sublayers, 0a..6m), collapse to the mean after layer 6, then the record's single-stream path.
+Does P2's gain survive? Same rule as n = 2 (user 2026-11-30, before either result; AGENTS.md 304e777, docs
+37b1d33): judged against P2's mean -6.15 mnat; KEEPS if <= -4.5 mnat; LOSES if >= -2 mnat; between =
+second seed; time recorded, not judged. The smoke passed (reported by the user).
+
+```bash
+python -u tools/run_pair.py --seeds 999 --label hc-streams-4-l6 --candidate-env RTX_HC_STREAMS=4 --candidate-env RTX_HC_STREAMS_LAST_LAYER=6 2>&1 | tee logs/pair-hc-streams-4-l6-seed-999.console.txt
+```
+
+### Result (2026-11-30, seed 999, b19391f or later, Sarmata RTX 5090, same allocation)
+
+| Run | Baseline loss / s | Candidate loss / s | Loss delta | Time delta |
+| --- | --- | --- | --- | --- |
+| RTX_HC_STREAMS=4, LAST_LAYER=6 | 3.294809 / 843.034 | 3.291446 / 1161.177 | -0.003363 | +318.1 s (+37.74%) |
+
+Pair: `logs/pairs/20261130T163339Z/seed-999.json` (cluster; the exact commit is `candidate.commit` there,
+not pasted). W&B: `baseline-for-hc-streams-4-l6-1gpu-seed-999`, `hc-streams-4-l6-1gpu-seed-999`.
+
+- Rule: between (-4.5, -2) mnat, so a second seed (1000, same label). -3.363 is 1.14 mnat short of KEEPS
+  and 1.36 past LOSES; against a cross-pair SD of about 0.6-1.9 mnat, one seed cannot place it.
+- Against P2 (mean of two seeds): kept 55% of the -6.15 mnat for 70% of the +54.11% time, on 71% of the
+  sublayers (12 of 17). The 5 late sublayers (8a 8m 9m 10a 10m) carry the other 2.79 mnat, about 45%
+  (0.56 mnat per late sublayer against 0.28 per early one; one seed against two, so only a hint). The
+  learned gates had split writes up to 2.05x in layers 0-6 and only ~1.05x late, yet the late layers still
+  carry a large share: unequal static writes do not mark where the gain is.
+- Time per streamed sublayer is the same as in P2: 26.5 s here, 26.7 s in P2 (318.1 / 12, 454.7 / 17).
+  The collapse and the record's path for layers 7-10 cost nothing extra.
+- Baseline 3.294809 / 843.0 s sits inside the Phase 3 seed-999 baselines (3.293988-3.295381); no anomaly in
+  the pasted numbers. Not yet seen: the candidate's proof line (expected `RTX_HC_STREAMS=4 hc_last_layer=6
+  hc_sublayers=12 hc_reads=12 hc_params=295032 ...`) and the gate's peak memory.
+
+### Ablation so far (seed 999 unless noted; loss judged against P2's mean)
+
+| Config | Per-token | Streams | Layers | Loss delta (mnat) | Time | % time per mnat |
+| --- | --- | --- | --- | --- | --- | --- |
+| P2, hc-streams-4 (seeds 999, 1000) | yes | 4 | all (17) | -6.150 +/- 0.263 SD | +54.11% | 8.8 |
+| hc-streams-2 | yes | 2 | all (17) | -2.576 | +29.08% | 11.3 |
+| hc-streams-4-l6 | yes | 4 | 0-6 (12) | -3.363 | +37.74% | 11.2 |
+| static n = 4, hc-delta row 4 | no | 4 | all | -1.166 | +12.3% | 10.6 |
+
+- Cost per stream x streamed sublayer is flat: 6.69 s (P2), 7.21 s (n = 2), 6.63 s (l6), about 0.8% of the
+  baseline each. Gain per stream x sublayer is roughly flat too: 0.090, 0.076, 0.070 mnat. So every
+  per-token config prices at 9-11% port time per mnat, 20-26x the 0.43% break-even, and no ablation on
+  this code can reach it. Only a faster implementation changes the price.
+- The gain is spread over all layers (late layers are not free) and needs 4 streams (n = 2 kept 42%).
+  Per-token weights matter more than width: static n = 4 kept 19%.
+- Price to beat: P2's -6.15 mnat pays for +2.6% port time, or 0.74-1.54 s on 8xH100 (120-250 ms/mnat,
+  1.8-3.8% of 40.2 s). P2 runs +54% unfused with H_res = I; DeepSeek-V4's fused mHC costs 6.7%.
+
+Second seeds, by the rule (inside tmux on the 5090 allocation; the user decides whether to run them):
+
+```bash
+python -u tools/run_pair.py --seeds 1000 --label hc-streams-4-l6 --candidate-env RTX_HC_STREAMS=4 --candidate-env RTX_HC_STREAMS_LAST_LAYER=6 2>&1 | tee logs/pair-hc-streams-4-l6-seed-1000.console.txt
 ```
