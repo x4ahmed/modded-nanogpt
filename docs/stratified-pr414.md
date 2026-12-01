@@ -1,6 +1,6 @@
 # PR #403 (stratified sampled softmax) on the PR #414 port (branch pr-vocab-prune)
 
-**Status (2026-12-01):** five paired seeds (999-1003): loss +1.23 +/- 0.58 mnat SD (SE 0.26, worse on every seed), time -1.14 +/- 1.14% SD (median -0.61%; the mean is noise-driven, slow baselines on a shared node; in-window -5.95 s). The kernels deliver ~74 ms/step on the GPU; the host set build and its stalls eat about half. Option 1 (LUT on the exact part) gives nothing on the 5090 and is dropped. Fast order (a4d4b6a) cut the host build only to 0.72x and missed its 0.7x gate: ~-0.74 s more at best, short of the go line; its pairs were not run and the user stopped the build-time line (2026-12-01). Next (user): the 13,184-wide exact-part variant (researcher planning).
+**Status (2026-12-01):** five paired seeds (999-1003): loss +1.23 +/- 0.58 mnat SD (SE 0.26, worse on every seed), time -1.14 +/- 1.14% SD (median -0.61%; the mean is noise-driven, slow baselines on a shared node; in-window -5.95 s). The kernels deliver ~74 ms/step on the GPU; the host set build and its stalls eat about half. Option 1 (LUT on the exact part) gives nothing on the 5090 and is dropped. Fast order (a4d4b6a) cut the host build only to 0.72x and missed its 0.7x gate: ~-0.74 s more at best, short of the go line; its pairs were not run and the user stopped the build-time line (2026-12-01). X11136 (P=13184 = 11136 exact + 2048 tail, b5585bf), 3 of 5 seeds (999-1001): in-window -4.20 +/- 0.52 s SD (-0.59%), loss -0.05 +/- 0.67 mnat SD (SE 0.39), pre-registered GO; loss -1.28 mnat vs 8192 for 1.75 s less window saving. Seeds 1002-1003 running (user, 2026-12-01). See "X11136".
 
 Base: `pr-baseline` (PR #414 on one RTX 5090, docs/pr414-port.md). Knob: `RTX_STRATIFIED_SOFTMAX` = 0 (default,
 #414's own candidate sets, same computation as pr-baseline) | 1 (this idea). Code: `track_1_short/portable/
@@ -198,3 +198,50 @@ Sets identical: True. Per step (24 microbatches): F (B with fast-order host) 63.
 - Projection: in-window -5.95 s -> about -6.7 s at best: below the go line (-7.0 s), at the kill line (-6.6 s), short of
   the price bar (-7.34 s).
 - Decision (user, 2026-12-01): stop the build-time line; next test the 13,184-wide exact-part variant (researcher planning).
+
+## X11136: a wider exact part, P=13184 (2026-12-01)
+Question: the five pr414-stratified pairs cost +1.23 mnat; on #92 a 13,184-wide set (wider exact part) removed the loss
+cost. Does the same hold on #414, and how much window saving is left? Knob `RTX_STRATIFIED_EXACT_IDS=11136` (b5585bf;
+only with `RTX_STRATIFIED_SOFTMAX=1`): P=13184 = 11136 exact (incl `<copy>`) + 2048 weighted tail, w=19.12, steps
+845-969, fast order off. Pre-registered (researcher): window -3.0 to -3.6 s (-0.42 to -0.50%), loss +0.3 mnat central
+(-0.8 to +1.2). Bench gate: G GPU 2.6-3.2 ms/microbatch, A-G GPU >= 45 ms/step. 3-seed GO: loss <= +0.9 mnat AND
+in-window <= -2.5 s; KILL: loss > +0.9 OR in-window > -1.5 s. 8xH100 five-seed gate: loss <= +0.5 mnat, in-window
+<= -2.5 s, <= 1.2 mnat per 1% saved.
+```bash
+source ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt && git switch pr-vocab-prune && git pull --ff-only && python -u tools/run_pair.py --seeds 999 1000 1001 --label pr414-stratified-x11136 --candidate-env RTX_STRATIFIED_SOFTMAX=1 --candidate-env RTX_STRATIFIED_EXACT_IDS=11136
+```
+
+### Bench (2026-12-01, RTX 5090, b5585bf)
+| Config | GPU ms/microbatch | + host | per step |
+| --- | --- | --- | --- |
+| A P=24576 LUT (#414) | | | 127.6 |
+| G P=13184 weighted (11136 exact + 2048 tail) | 3.072 | 4.082 | 98.0 |
+
+A-G: GPU only 46.7 ms/step (5.83 s over 125 steps; gate >= 45: passed), with host (full sort) 29.6 ms/step (3.70 s),
+with fast order 34.1. Host build at 13184: full sort 0.945 ms, fast order 0.755 ms per microbatch.
+- Anomaly: G's CE kernel takes 0.639 ms vs B (8192) 0.254 and A (24576 LUT) 0.588, ~0.23 ms above linear. Likely the
+  partial last 2048-column load (13184 is not a multiple of 2048): ~5.5 ms/step, ~0.7 s/run. A multiple of 2048 (12288 =
+  EXACT 10240; allowed, not a record width) would avoid it: a follow-up only if the loss holds.
+
+### Result (2026-12-01, seeds 999-1001, baseline pr-baseline 4059ed7, candidate b5585bf)
+| Seed | In-window (825-974) | Total | Loss delta | Recompiles |
+| --- | --- | --- | --- | --- |
+| 999 | -4.716 s (-0.659%) | -6.406 s | +0.632 mnat | 0/0 |
+| 1000 | -3.687 s (-0.518%) | -1.582 s | -0.711 mnat | 0/0 |
+| 1001 | -4.185 s (-0.585%) | -4.039 s | -0.075 mnat | 0/0 |
+| Mean +/- SD | -4.196 +/- 0.515 s (SE 0.297; -0.587%) | -4.009 +/- 2.412 s (SE 1.39) | -0.051 +/- 0.672 mnat (SE 0.388) | |
+
+Proof lines OK on all three: `P=13184 (11136 exact + 2048 tail, w=19.12)`, `fast_order=off`, `served=3000`, grown 0.
+Absolute losses and times and the cluster folder were not pasted (user paste had deltas only).
+- Pre-registered 3-seed verdict: GO. The window saving (-4.20 s, t -14) beats the forecast (-3.0 to -3.6 s); the loss
+  (-0.05 mnat) is noise-level and under the +0.3 central forecast.
+- vs 8192 (five seeds: in-window -5.95 s, loss +1.23 +/- 0.26 SE): loss -1.28 mnat (SE ~0.47, t -2.7), window 1.75 s
+  smaller. 8192's narrower exact part bought ~0.25% for ~1.28 mnat (~5 mnat per 1%): the narrow exact part was the loss
+  source, as on #92 (13184 there: -1.19 mnat / -1.58% over 3 seeds).
+- Real vs bench: -4.20 s over 125 steps = 33.6 ms/step, between the bench's host-included (29.6) and GPU-only (46.7)
+  figures; less is lost in the real step than at 8192 (47.6 measured vs 59.0 / 74.2).
+- H100 gate met on 3 seeds (loss -0.05 <= +0.5; window -4.20 <= -2.5 s; price ~0). At 2 SE worse (+0.73 mnat) the
+  price is 1.24 mnat per 1%, just over 1.2. 8xH100 transfer (researcher): -0.17 to -0.28 s; by the 0.62 ratio ~-0.36%
+  (~-0.11 s on #414's 29.858 s). Rule-2 runs needed vs #414's ~1.3 mnat margin: ~7 at +0, ~11-16 at +0.3, ~18 at +0.5.
+- Total time is noisy (outside-window +2.1 s on seed 1000, -1.7 s on 999): judge on the window.
+- Next (pre-registration): seeds 1002 1003, running (user, 2026-12-01).
