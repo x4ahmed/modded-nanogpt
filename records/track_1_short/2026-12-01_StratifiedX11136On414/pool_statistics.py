@@ -22,7 +22,8 @@ FINAL_RE = re.compile(r"step:(?P<steps>\d+)/(?P=steps) val_loss:(?P<loss>[0-9.]+
 STRATIFIED_ON = re.compile(r"^STRATIFIED_SOFTMAX on: steps 845-969 \(125\) run P=(?P<width>\d+) ", re.M)
 STRATIFIED_ANY = re.compile(r"^STRATIFIED_SOFTMAX on:", re.M)
 SERVED = re.compile(r"^STRATIFIED_SOFTMAX run served=(?P<served>\d+) chunk sets on rank 0; chunks with a grown exact "
-                    r"part (?P<grown>\d+); .* main-thread wait for it (?P<wait_ms>[0-9.]+) ms$", re.M)
+                    r"part (?P<grown>\d+); .* main-thread wait for it (?P<wait_ms>[0-9.]+) ms"
+                    r"(?:; prep lookahead (?P<lookahead>\d+))?$", re.M)
 STACK = "Running PyTorch 2.10.0+cu128"
 
 

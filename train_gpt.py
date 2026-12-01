@@ -161,7 +161,8 @@ def train_step(training_manager, step_graphs, row_prefetch, sampled_softmax, bat
     sampled_softmax.mark_readers_done()
     row_prefetch.post_prep(step)
     if prefetch_next:
-        sampled_softmax.prefetch(step + 1, batches.peek(step + 1).targets_cpu)
+        # The next step, as in #414; near the stratified window up to PREP_LOOKAHEAD steps ahead.
+        sampled_softmax.prefetch_ahead(step, batches.peek)
     gathers = training_manager.step_optimizers(step, row_prefetch, DEFERRED_LABELS)
     # lm_head is Adam-updated, i.e. only on Adam steps, so its fp8 copies only change then.
     deferred_gathers.hand_over(gathers, refresh_lm=training_manager.is_adam_step(step))

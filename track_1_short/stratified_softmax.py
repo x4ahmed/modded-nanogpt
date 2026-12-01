@@ -54,6 +54,12 @@ CHUNK_ROWS = 16384
 MIN_TAIL_IDS = 256
 # The tail draws have their own generator, seeded per rank: no global RNG stream is touched.
 TAIL_SEED = 20011
+# How many steps ahead the prep thread builds while a stratified step is near (#414 builds one step ahead).
+# The build is ~3 ms of numpy but runs while the main thread launches the optimizer in Python, so it waits
+# on the GIL and took ~35 ms per step on the H100 node with one step of lead; two steps give it room.
+# Other steps keep #414's one-step lead. 1 restores it everywhere; at most 3 (CandidateStaging's 4 slots).
+PREP_LOOKAHEAD = int(os.environ.get("STRATIFIED_PREP_LOOKAHEAD", "2"))
+assert 1 <= PREP_LOOKAHEAD <= 3, f"STRATIFIED_PREP_LOOKAHEAD must be 1-3, got {PREP_LOOKAHEAD}"
 
 
 def width_of(exact_ids: int) -> int:
@@ -108,6 +114,19 @@ def weighted_kernel_source(source: str) -> str:
     return source
 
 
+def class_order(counts: np.ndarray, k: int) -> np.ndarray:
+    """A prefix of np.argsort(-counts, kind="stable") at least k long, computed without sorting every class:
+    the classes whose count reaches the k-th largest (all ties included), stably sorted. Stable sorting
+    keeps ascending class ids within equal counts, and flatnonzero lists them ascending, so this is
+    exactly the full order's first len(result) entries (~0.3 ms instead of ~1.7 ms on 50k classes)."""
+    V = counts.shape[0]
+    if k >= V:
+        return np.argsort(-counts, kind="stable")
+    kth = np.partition(counts, V - k)[V - k]
+    head = np.flatnonzero(counts >= kth)
+    return head[np.argsort(-counts[head], kind="stable")]
+
+
 class StratifiedBuilder:
     """Host build of one rank's stratified sets (PR #403's, plus <copy> in the exact part). Scratch is
     reused, so one build runs at a time."""
@@ -152,8 +171,9 @@ class StratifiedBuilder:
         T = targets.shape[0]
         assert T % CHUNK_ROWS == 0, f"{T} rows is not a whole number of {CHUNK_ROWS}-row chunks"
         chunks = T // CHUNK_ROWS
-        # Classes by how often this rank has seen them as targets, most frequent first (before this step).
-        order = np.argsort(-self.counts, kind="stable")
+        # Classes by how often this rank has seen them as targets, most frequent first (before this step):
+        # the first `width` or more of the full stable order, enough for any fill below (class_order).
+        order = class_order(self.counts, width)
         for k in range(chunks):
             rows = slice(k * CHUNK_ROWS, (k + 1) * CHUNK_ROWS)
             cols = slice(k * width, (k + 1) * width)
@@ -167,7 +187,9 @@ class StratifiedBuilder:
             assert num_tail >= MIN_TAIL_IDS, f"{num_targets} distinct targets leave a tail of {num_tail}"
             self.grown_chunks += num_targets > exact_ids
             if num_exact != num_targets:
-                mark[order[~mark[order]][:num_exact - num_targets]] = True
+                fill = order[~mark[order]][:num_exact - num_targets]
+                assert fill.shape[0] == num_exact - num_targets, "class_order prefix too short for the fill"
+                mark[fill] = True
             rest = np.flatnonzero(~mark[:V])
             tail = self.rng.choice(rest, size=num_tail, replace=False)
             is_tail.fill(False)

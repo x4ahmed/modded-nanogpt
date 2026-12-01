@@ -15,8 +15,10 @@ Race contract (the ordering on the device buffers the loss reads):
     microbatch runs per step: its backward is enqueued before the next step's upload and gather.
   - Pinned slots rotate through a ring; before the host rewrites a slot it waits for that slot's
     previous H2D to finish.
-  - The prep thread runs pure host numpy work on frozen inputs, and at most one build is in flight, so
-    the builder's scratch arrays have one writer.
+  - The prep thread runs pure host numpy work on frozen inputs. Several builds may be queued (the
+    stratified window builds two steps ahead, sampled_softmax.SampledSoftmax.prefetch_ahead), but the
+    one worker runs them one at a time in submission order, so the builders' scratch arrays have one
+    writer and their running counts see the steps in order.
 
 Provenance: record #360 (ANVIL2): the `_hprep` pool, `sns_war_record` / `sns_upload_async`.
 """
@@ -63,13 +65,13 @@ class CandidateStaging:
         # One worker; the no-op submit starts its thread here, off the clock.
         self.prep = ThreadPoolExecutor(max_workers=1)
         self.prep.submit(int).result()
-        self.pending: tuple[int, Future] | None = None
+        self.pending: dict[int, Future] = {}  # step -> its queued build, in submission (= step) order
         self.copy_stream = torch.cuda.Stream(device=device)
         self.readers_done = torch.cuda.Event()
         self.readers_done.record()  # vacuous first stamp
 
     def reset(self):
-        assert self.pending is None
+        assert not self.pending, f"builds still queued for steps {list(self.pending)}"
 
     def fill_slot(self, candidates: np.ndarray, target_pos: np.ndarray, prefix_pos: np.ndarray | None,
                   col_logw: np.ndarray | None = None) -> StagedCandidates:
@@ -90,18 +92,20 @@ class CandidateStaging:
         return StagedCandidates(slot, candidates.shape[0], target_pos.shape[0], num_prefix_rows, num_weights)
 
     def submit(self, step: int, build, *args):
-        """Run `build(*args)` on the prep thread; take(step) joins it."""
-        assert self.pending is None
-        self.pending = (step, self.prep.submit(build, *args))
+        """Queue `build(*args)` on the prep thread; take(step) joins it. Steps are submitted in order."""
+        assert step not in self.pending and all(s < step for s in self.pending), \
+            f"step {step} submitted out of order after {list(self.pending)}"
+        self.pending[step] = self.prep.submit(build, *args)
 
     def take(self, step: int) -> StagedCandidates | None:
-        """The prefetched build for `step`, or None if nothing was prefetched."""
-        if self.pending is None:
+        """The prefetched build for `step`, or None if nothing was prefetched for it."""
+        if not self.pending:
             return None
-        pending_step, future = self.pending
-        self.pending = None
-        assert pending_step == step, f"prefetched step {pending_step}, loading step {step}"
-        return future.result()
+        first = next(iter(self.pending))
+        assert first >= step, f"step {first}'s build was never taken (loading step {step})"
+        if first != step:
+            return None
+        return self.pending.pop(step).result()
 
     def upload(self, staged: StagedCandidates, candidates: Tensor, target_pos: Tensor, prefix_pos: Tensor,
                col_logw: Tensor | None = None):

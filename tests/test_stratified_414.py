@@ -308,14 +308,81 @@ class KernelSourceTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# The fast class order and the prep thread's build queue
+
+class ClassOrderTests(unittest.TestCase):
+    def test_class_order_is_a_prefix_of_the_full_stable_order(self):
+        rng = np.random.default_rng(2)
+        cases = [np.zeros(V, np.int64), rng.integers(0, 3, V), np.full(V, 7, np.int64),
+                 np.bincount(zipf_targets(rng, 400_000), minlength=V)]
+        for counts in cases:
+            full = np.argsort(-counts, kind="stable")
+            for k in (1, 13184, V - 1, V):
+                order = strat.class_order(counts, k)
+                self.assertGreaterEqual(order.shape[0], k)
+                np.testing.assert_array_equal(order, full[:order.shape[0]])
+
+    def test_builder_sets_are_unchanged_by_the_fast_order(self):
+        rng = np.random.default_rng(4)
+        prefix_table = np.full(V, -1, dtype=np.int64)
+        prefix_table[:REAL_V] = rng.integers(-1, REAL_V, size=REAL_V)
+        steps = [zipf_targets(rng, 49152) for _ in range(40)]
+        steps.insert(3, rng.integers(0, 22000, 49152))  # ~11.5k distinct per chunk: a grown exact part
+        outputs = []
+        for order_fn in (strat.class_order, lambda counts, k: np.argsort(-counts, kind="stable")):
+            saved, strat.class_order = strat.class_order, order_fn
+            try:
+                b = strat.StratifiedBuilder(V, 49152, rank=5)
+                out = []
+                for t in steps:
+                    out.append(tuple(a.copy() for a in b.build(t, prefix_table)))
+                    b.observe(t)
+                out.append((b.rng.bit_generator.state["state"]["state"], b.grown_chunks))
+                outputs.append(out)
+            finally:
+                strat.class_order = saved
+        self.assertGreater(outputs[0][-1][1], 0)
+        for a, b in zip(*outputs):
+            for x, y in zip(a, b):
+                np.testing.assert_array_equal(x, y)
+
+    def test_candidate_staging_queues_builds_in_step_order(self):
+        from concurrent.futures import ThreadPoolExecutor
+        overlap = importlib.import_module("track_1_short.perf.sampled_softmax_overlap")
+        staging = object.__new__(overlap.CandidateStaging)  # no CUDA: only the queue
+        staging.prep, staging.pending = ThreadPoolExecutor(max_workers=1), {}
+        ran = []
+        for step in (5, 6, 7):
+            staging.submit(step, lambda s: ran.append(s) or s, step)
+        self.assertIsNone(staging.take(4))  # nothing queued for 4
+        self.assertEqual([staging.take(s) for s in (5, 6)], [5, 6])
+        with self.assertRaises(AssertionError):
+            staging.submit(6, int)  # out of order behind 7
+        with self.assertRaises(AssertionError):
+            staging.take(8)  # 7 was never taken
+        self.assertEqual(staging.take(7), 7)
+        self.assertEqual(ran, [5, 6, 7])
+        staging.reset()
+
+    def test_lookahead_knob(self):
+        self.assertEqual(strat.PREP_LOOKAHEAD, 2)
+        code = ("import os; os.environ['STRATIFIED_PREP_LOOKAHEAD'] = '4'; "
+                "import track_1_short.stratified_softmax")
+        result = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("STRATIFIED_PREP_LOOKAHEAD must be 1-3", result.stderr)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 # SampledSoftmax wiring on the CPU (fake staging: no pinned memory, streams or threads)
 
 class FakeStaging:
     def __init__(self, max_candidates, max_rows, device, weights=False):
-        self.max_candidates, self.weights, self.pending = max_candidates, weights, None
+        self.max_candidates, self.weights, self.pending = max_candidates, weights, {}
+        self.submitted = []  # every submitted step, in order (the prep thread's queue)
 
     def reset(self):
-        pass
+        assert not self.pending
 
     def fill_slot(self, candidates, target_pos, prefix_pos, col_logw=None):
         assert candidates.shape[0] <= self.max_candidates
@@ -323,11 +390,17 @@ class FakeStaging:
         return tuple(None if a is None else torch.from_numpy(a.copy()) for a in (candidates, target_pos, prefix_pos, col_logw))
 
     def submit(self, step, build, *args):
-        self.pending = (step, build(*args))
+        # The real one queues on one worker thread; running the build now keeps the same order.
+        assert step not in self.pending and all(s < step for s in self.pending)
+        self.submitted.append(step)
+        self.pending[step] = build(*args)
 
     def take(self, step):
-        pending, self.pending = self.pending, None
-        return None if pending is None else pending[1]
+        if not self.pending:
+            return None
+        first = next(iter(self.pending))
+        assert first >= step
+        return self.pending.pop(step) if first == step else None
 
     def upload(self, staged, candidates, target_pos, prefix_pos, col_logw=None):
         assert (col_logw is None) == (staged[3] is None)
@@ -477,6 +550,54 @@ class WiringTests(unittest.TestCase):
         self.assertEqual((int(a.stratified.counts.sum()), a.served), (0, 0))
         _, sets_again = run(3)
         self.assertTrue(torch.equal(sets_again[2], sets_a[2]))
+
+    def test_prefetch_runs_two_steps_ahead_only_near_the_stratified_window(self):
+        for enabled in (True, False):
+            sampled = self.make(enabled=enabled)
+            rng = np.random.default_rng(5)
+            batches = {s: types.SimpleNamespace(targets_cpu=torch.from_numpy(zipf_targets(rng, 49152)))
+                       for s in range(830, 990)}
+            sampled.prefetched_through = 829  # as if prefetch_ahead had run every step before 830
+            horizons = {}
+            for step in range(830, 985):
+                sampled.prefetch_ahead(step, batches.__getitem__)
+                horizons[step] = sampled.prefetched_through
+                if sampled.counts[step]:
+                    sampled.upload(step, batches[step].targets_cpu)
+                    sampled.uploaded = None  # skip the gather: only the queue is under test
+            submitted = sampled.staging.submitted
+            self.assertEqual(submitted, sorted(set(submitted)))  # each step once, in order
+            self.assertEqual(submitted, [s for s in range(831, 986) if sampled.counts[s]])  # 830 itself: inline
+            for step, h in horizons.items():
+                near = enabled and any(s in sampled.stratified_steps for s in (step + 1, step + 2))
+                self.assertEqual(h, step + 2 if near else step + 1, f"step {step}")
+            if enabled:
+                self.assertEqual((horizons[842], horizons[843], horizons[968], horizons[969]), (843, 845, 970, 970))
+
+    def test_prefetching_ahead_builds_the_same_sets_as_one_step_ahead(self):
+        rng = np.random.default_rng(9)
+        prefix_table = np.full(V, -1, dtype=np.int64)
+        prefix_table[:REAL_V] = rng.integers(-1, REAL_V, size=REAL_V)
+        batches = {s: types.SimpleNamespace(targets_cpu=torch.from_numpy(zipf_targets(rng, 49152)))
+                   for s in range(838, 852)}
+        sets = []
+        for lookahead in (1, 2):
+            sampled = self.make()
+            sampled.set_prefix_table(prefix_table)
+            built = []
+            for step in range(838, 850):
+                if lookahead == 1:
+                    sampled.prefetch(step + 1, batches[step + 1].targets_cpu)
+                else:
+                    sampled.prefetch_ahead(step, batches.__getitem__)
+                staged = sampled.staging.take(step + 1)
+                self.assertIsNotNone(staged)
+                built.append((step + 1, tuple(None if a is None else a.clone() for a in staged)))
+            sets.append(dict(built))
+        self.assertEqual(sorted(sets[0]), sorted(sets[1]))
+        for step in sets[0]:
+            for a, b in zip(sets[0][step], sets[1][step]):
+                self.assertTrue((a is None and b is None) or torch.equal(a, b), f"step {step}")
 
 
 # ---------------------------------------------------------------------------------------------------------------------

@@ -49,6 +49,7 @@ from track_1_short.stratified_softmax import (
     CHUNK_ROWS,
     ENABLED as STRATIFIED_ENABLED,
     EXACT_IDS as STRATIFIED_EXACT_IDS,
+    PREP_LOOKAHEAD as STRATIFIED_PREP_LOOKAHEAD,
     TAIL_IDS as STRATIFIED_TAIL_IDS,
     WIDTH as STRATIFIED_WIDTH,
     StratifiedBuilder,
@@ -256,8 +257,10 @@ class SampledSoftmax:
             self.stratified.reset()
             # Host counters for the end-of-run summary: sets served, prep-thread build time, main-thread wait.
             self.served, self.build_s, self.wait_s = 0, 0.0, 0.0
+            self.numpy_s, self.slot_s = 0.0, 0.0  # build_s split: numpy work vs the pinned slot's wait + copy
         self.staging.reset()
         self.uploaded: tuple[int, StagedCandidates] | None = None  # (step, slot) between upload and gather
+        self.prefetched_through = -1  # the last step prefetch_ahead() has handed to the prep thread
 
     def set_prefix_table(self, prefix_table: np.ndarray):
         self.prefix_table = prefix_table
@@ -279,8 +282,9 @@ class SampledSoftmax:
         steps = max(1, self.served // max(1, self.chunks))
         return (f"served={self.served} chunk sets on rank {self.rank}; chunks with a grown exact part "
                 f"{self.stratified.grown_chunks}; host build {1000 * self.build_s:.1f} ms on the prep thread "
-                f"({1000 * self.build_s / steps:.2f} ms per stratified step), main-thread wait for it "
-                f"{1000 * self.wait_s:.1f} ms")
+                f"({1000 * self.build_s / steps:.2f} ms per stratified step: numpy {1000 * self.numpy_s / steps:.2f}, "
+                f"pinned-slot wait + copy {1000 * self.slot_s / steps:.2f}), main-thread wait for it "
+                f"{1000 * self.wait_s:.1f} ms; prep lookahead {STRATIFIED_PREP_LOOKAHEAD}")
 
     def count_change_steps(self) -> list[int]:
         """Steps whose P differs from the previous step's: each P is its own compiled graph."""
@@ -296,9 +300,17 @@ class SampledSoftmax:
         """Build step `step`'s candidate set(s) on the host and copy them into a pinned slot."""
         if step in self.stratified_steps:
             t0 = time.perf_counter()
-            staged = self.staging.fill_slot(*self.stratified.build(targets, self.prefix_table))
+            parts = self.stratified.build(targets, self.prefix_table)
+            t1 = time.perf_counter()
+            # fill_slot first waits (GIL released) for the slot's previous H2D, i.e. for the device to
+            # catch up: timed apart from the numpy work so the log tells host cost from host run-ahead.
+            staged = self.staging.fill_slot(*parts)
+            t2 = time.perf_counter()
             self.stratified.observe(targets)  # after the build: a step's ranking is the targets before it
-            self.build_s += time.perf_counter() - t0
+            t3 = time.perf_counter()
+            self.build_s += t3 - t0
+            self.numpy_s += (t1 - t0) + (t3 - t2)
+            self.slot_s += t2 - t1
             self.served += self.chunks
             return staged
         P = self.counts[step]
@@ -312,6 +324,20 @@ class SampledSoftmax:
         """Start step `step`'s host build on the prep thread (joined by upload(step))."""
         if self.counts[step]:
             self.staging.submit(step, self._stage, step, targets_cpu.numpy())
+
+    def prefetch_horizon(self, step: int) -> int:
+        """The last step to have queued once `step`'s backward is enqueued: step + 1 as in #414, or
+        step + PREP_LOOKAHEAD while any of those steps is stratified (stratified_softmax.PREP_LOOKAHEAD)."""
+        ahead = range(step + 1, step + 1 + STRATIFIED_PREP_LOOKAHEAD)
+        horizon = ahead[-1] if any(s in self.stratified_steps for s in ahead) else step + 1
+        return min(horizon, self.schedule.total_steps - 1)
+
+    def prefetch_ahead(self, step: int, peek):
+        """Queue the prep-thread builds of the steps up to prefetch_horizon(step) not queued yet, in order.
+        peek(s) is the batch of step s (data.ScheduledBatches.peek)."""
+        for s in range(max(self.prefetched_through, step) + 1, self.prefetch_horizon(step) + 1):
+            self.prefetch(s, peek(s).targets_cpu)
+            self.prefetched_through = s
 
     def upload(self, step: int, targets_cpu: Tensor):
         """Start uploading step `step`'s candidate set (async, on the copy stream); gather(step) completes
