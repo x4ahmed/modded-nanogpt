@@ -71,6 +71,7 @@ from track_1_short.portable import config as rtx
 from track_1_short.portable.attention import build_training_window_masks, build_window_masks, check_truncated_backward
 from track_1_short.portable.data import MicrobatchLoader, microbatch_cu_seqlens_rows, validation_batches
 from track_1_short.portable.grads import GradAccumulator
+from track_1_short.portable.kernel_checks import check_cplm_lut_matches_plain
 from track_1_short.portable.memory import MemoryReport, gib
 from track_1_short.portable.sampled import PortableSampledSoftmax
 from track_1_short.portable.tables import LocalNgramTable, LocalTables, LocalValueEmbeds
@@ -213,6 +214,9 @@ def main():
     for p in ALL_CANDIDATE_COUNTS:
         assert check_ce_lut_matches_plain(SAMPLED_CE_LUT_KERNELS[p], SAMPLED_CE_KERNELS[p], p), \
             f"[kernels] the LUT cross-entropy kernel differs from the plain one at width {p}"
+    # The same for the CPLM kernels the training loss runs (upstream checked them offline, on H100 only).
+    problem = check_cplm_lut_matches_plain(sorted(cplm.CPLM_CE_KERNELS))
+    assert problem is None, f"[kernels] CPLM LUT cross-entropy: {problem}"
     # The truncated attention backward rides on FlexAttention reading its narrowed window in the backward: check that the
     # compiled kernels do (a wrong one would silently train the exact gradient).
     problem = check_truncated_backward(device)
