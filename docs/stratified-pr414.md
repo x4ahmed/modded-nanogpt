@@ -1,6 +1,6 @@
 # PR #403 (stratified sampled softmax) on the PR #414 port (branch pr-vocab-prune)
 
-**Status (2026-12-01):** five paired seeds (999-1003): loss +1.23 +/- 0.58 mnat SD (SE 0.26, worse on every seed), time -1.14 +/- 1.14% SD (median -0.61%). The time mean is noise-driven (slow baselines on a shared node); seed 999's in-window saving is -0.69%, half the forecast, and at that saving the price (1.8 mnat per 1%) fails the 1.2 bar. The microbenchmark shows the kernels deliver ~74 ms/step on the GPU; the host-side set build and its stalls eat about half. Option 1 (LUT on the exact part) gives nothing on the 5090 and is dropped. Pending: in-window breakdown of all five pairs (command below); the user decides on the next lever.
+**Status (2026-12-01):** five paired seeds (999-1003): loss +1.23 +/- 0.58 mnat SD (SE 0.26, worse on every seed), time -1.14 +/- 1.14% SD (median -0.61%; the mean is noise-driven, slow baselines on a shared node; in-window -5.95 s). The kernels deliver ~74 ms/step on the GPU; the host set build and its stalls eat about half. Option 1 (LUT on the exact part) gives nothing on the 5090 and is dropped. Fast order (a4d4b6a) cut the host build only to 0.72x and missed its 0.7x gate: ~-0.74 s more at best, short of the go line; its pairs were not run and the user stopped the build-time line (2026-12-01). Next (user): the 13,184-wide exact-part variant (researcher planning).
 
 Base: `pr-baseline` (PR #414 on one RTX 5090, docs/pr414-port.md). Knob: `RTX_STRATIFIED_SOFTMAX` = 0 (default,
 #414's own candidate sets, same computation as pr-baseline) | 1 (this idea). Code: `track_1_short/portable/
@@ -173,3 +173,28 @@ CE 0.254, dX 0.586, dW 0.377, host 0.872.
   lost in the real step (likely the GPU waiting on the per-microbatch host build, upload and sync) eat about half.
 - If the build left the critical path, the window would give ~59-74 ms/step = ~-7.4 to -9.3 s (~-1.0 to -1.3%), about
   0.95-1.2 mnat per 1% at +1.23 mnat. Next lever: async/prefetched or GPU-side set building (not agreed yet).
+
+## Fast order: cheaper host set build (2026-12-01)
+Question: does ranking only the top-8192 classes (an exact prefix of the stable class order) instead of a full stable
+argsort make the host set build fast enough to matter? Knob `RTX_STRATIFIED_FAST_ORDER=1` (a4d4b6a; only with
+`RTX_STRATIFIED_SOFTMAX=1`; sets byte-identical). Pre-set gate before the five pairs (label pr414-stratified-fastorder):
+fast order < 0.7x of the full-sort build time.
+```bash
+source ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt && git switch pr-vocab-prune && git pull --ff-only && python -u tools/bench_stratified_ce.py --iters 30
+```
+
+### Result (2026-12-01, RTX 5090 tujestpolin, a4d4b6a, iters 30)
+| Host set build per microbatch | ms | vs full sort |
+| --- | --- | --- |
+| record (#414) | 0.239 | |
+| stratified, full stable sort | 0.886 | 1.00x |
+| stratified, fast order | 0.641 | 0.72x |
+
+Sets identical: True. Per step (24 microbatches): F (B with fast-order host) 63.3 ms vs B 69.2 vs A 127.7; GPU A-B
+74.1 ms/step, unchanged; LUT no faster than plain (0.579 vs 0.589 ms).
+- Gate failed narrowly (0.72x vs < 0.7x), so the five pairs were not run.
+- Saving if the host is on the critical path: 5.9 ms/step = 0.74 s over 125 steps. The researcher had predicted ~13 ms/step
+  from laptop timing; the node CPU sorts faster, so less was there to win.
+- Projection: in-window -5.95 s -> about -6.7 s at best: below the go line (-7.0 s), at the kill line (-6.6 s), short of
+  the price bar (-7.34 s).
+- Decision (user, 2026-12-01): stop the build-time line; next test the 13,184-wide exact-part variant (researcher planning).
