@@ -395,6 +395,78 @@ class LocalTablesTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# tests/diagnose_pr414.py: the probes and the plain-torch stand-ins it bisects with
+
+
+def import_diagnose():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("diagnose_pr414", ROOT / "tests/diagnose_pr414.py")
+    diag = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(diag)
+    return diag
+
+
+class DiagnoseTests(unittest.TestCase):
+    def test_probes_name_the_block_whose_backward_went_non_finite(self):
+        diag = import_diagnose()
+        log = diag.ProbeLog()
+        probe = diag.make_probe(log)
+
+        class Breaks(torch.autograd.Function):  # a finite forward whose backward makes NaN
+            @staticmethod
+            def forward(ctx, x):
+                return x * 2
+
+            @staticmethod
+            def backward(ctx, g):
+                return g * float("nan")
+        x = torch.ones(4, requires_grad=True)
+        h = probe(x, "embed.out")
+        h = probe(h * 3, "block1.out")
+        h = probe(Breaks.apply(h), "block2.out")
+        loss = probe(h.sum(), "loss.out")
+        loss.backward()
+        self.assertIsNone(log.first_bad(log.forward))
+        self.assertEqual([n for n, *_ in log.backward], ["loss.out", "block2.out", "block1.out", "embed.out"])
+        self.assertEqual(log.first_bad(log.backward), "block1.out")  # the first gradient after block2's backward
+        self.assertEqual(log.last_good_before_bad(log.backward), "block2.out")
+
+    def test_moe_reference_routes_top1_and_gates(self):
+        diag = import_diagnose()
+        g = torch.Generator().manual_seed(0)
+        E, D, H, T = 4, 8, 16, 32
+        x = torch.randn(T, D, generator=g, dtype=torch.float64)
+        w_fc, w_proj, router = (torch.randn(E, H, D, generator=g, dtype=torch.float64),
+                                torch.randn(E, H, D, generator=g, dtype=torch.float64),
+                                torch.randn(E, D, generator=g, dtype=torch.float64))
+        post = torch.tensor(0.5, dtype=torch.float64)
+        out, aux = diag.moe_reference(x, w_fc, w_proj, router, post, E)
+        probs = torch.softmax(x @ router.T, -1)
+        for t in range(T):
+            e = int(probs[t].argmax())
+            want = torch.relu(x[t] @ w_fc[e].T).square() @ w_proj[e] * probs[t, e] * 0.5
+            torch.testing.assert_close(out[t], want, rtol=1e-5, atol=1e-5)  # the router runs in fp32
+        counts = torch.bincount(probs.argmax(-1), minlength=E).double()
+        torch.testing.assert_close(aux.double(), E * (counts / T * probs.mean(0)).sum(), rtol=1e-5, atol=1e-6)
+
+    def test_sampled_ce_reference(self):
+        diag = import_diagnose()
+        g = torch.Generator().manual_seed(1)
+        x, w = torch.randn(6, 8, generator=g), torch.randn(8, 20, generator=g)
+        cand = torch.tensor([1, 4, 7, 9, 15])
+        pos = torch.tensor([0, 1, 2, 3, 4, 0])
+        z = 23 * torch.sigmoid((x @ w[:, cand] + 5) / 7.5)
+        torch.testing.assert_close(diag.sampled_ce_reference(x, w, cand, pos),
+                                   torch.nn.functional.cross_entropy(z, pos, reduction="none"))
+
+    def test_every_case_is_reachable(self):
+        diag = import_diagnose()
+        source_text = module_source("tests/diagnose_pr414.py")
+        for case in diag.CASES:
+            self.assertIn(f'"{case}"', source_text)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 # The trainer's wiring
 
 
@@ -421,7 +493,7 @@ class TrainerWiringTests(unittest.TestCase):
                      "prime_grouped_stage_cache(MOE_EXPERTS, MOE_TOPK", "sampled_head.init(device, 0)",
                      "cplm.cplm_init(ALL_CANDIDATE_COUNTS)", "training_manager.optimizer.land_bf16_replicas()",
                      "canon_mask_builder.release(model.canon_mask)", "canon_mask_builder.poll_upload(model.canon_mask)",
-                     "uncompiled.cplm_diag.zero_()"):
+                     "uncompiled.cplm_diag.zero_()", "check_cplm_lut_matches_plain(sorted(cplm.CPLM_CE_KERNELS))"):
             self.assertIn(text, TRAINER)
         self.assertEqual(TRAINER.count("quantize_moe_full()"), 2)  # at init and after the post-warmup reset
         # The result lines run_pair.py and the pool statistics parse are unchanged.
