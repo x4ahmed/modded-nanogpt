@@ -1,6 +1,6 @@
 # PR #403 (stratified sampled softmax) on the PR #414 port (branch pr-vocab-prune)
 
-**Status (2026-12-01):** seed-999 pair done: +0.381 mnat / -4.314 s (-0.607%). Gray zone of the pre-registration (go needs time <= -0.7%, kill is time worse than -0.5%); the loss is noise-level. Only ~43% of the forecast -10 s showed up. Pending: the per-window time breakdown of the two logs (below), then the user decides on seeds 1000-1003.
+**Status (2026-12-01):** five paired seeds (999-1003): loss +1.23 +/- 0.58 mnat SD (SE 0.26, worse on every seed), time -1.14 +/- 1.14% SD (median -0.61%). The time mean is noise-driven (slow baselines on a shared node); seed 999's in-window saving is -0.69%, half the forecast, and at that saving the price (1.8 mnat per 1%) fails the 1.2 bar. The microbenchmark shows the kernels deliver ~74 ms/step on the GPU; the host-side set build and its stalls eat about half. Option 1 (LUT on the exact part) gives nothing on the 5090 and is dropped. Pending: in-window breakdown of all five pairs (command below); the user decides on the next lever.
 
 Base: `pr-baseline` (PR #414 on one RTX 5090, docs/pr414-port.md). Knob: `RTX_STRATIFIED_SOFTMAX` = 0 (default,
 #414's own candidate sets, same computation as pr-baseline) | 1 (this idea). Code: `track_1_short/portable/
@@ -63,67 +63,113 @@ pr414-stratified-1gpu-seed-999. Baseline arm: no torch fallback in use (lrs_torc
   >= 0.75% to pass. On #92 (965-1106, five seeds) #403 gave +1.00 mnat / -2.12%; here the saving is ~3.5x smaller.
 - 8xH100 guess by the one transfer point (0.62): ~-0.38%, ~-0.11 s on #414's 29.858 s; #414's loss margin under 3.28 is
   only ~1.3 mnat.
-- STRATIFIED_SOFTMAX proof lines (on / warmup served=8 / run served=3000) not yet pasted.
+- Proof line: `STRATIFIED_SOFTMAX run served=3000` (from the logs, 2026-12-01).
 
-### Window breakdown (pending)
-Per-step time before / in / after steps 845-969 for both arms, recompile and torch._dynamo lines, and the
-STRATIFIED_SOFTMAX lines. Prints are every 25 steps, so the window is read as 850-949 (all stratified) plus two edge
-blocks. Recompiles are logged only when the recompile limit is hit (no TORCH_LOGS), so a timing spike outside the window
-is the stronger signal. Runs on any node with the checkout (antemurale or tujestpolin):
+### Window breakdown, seed 999 (2026-12-01)
+From the two console logs (timing printed every 25 steps; no step-0 line). Steps 850-949 (all stratified): baseline
+1016.8 vs candidate 979.1 ms/step = -37.7 ms/step. Edge blocks: 825-849 -9.6 ms/step, 950-974 -34.2 ms/step. In-window
+total ~-4.9 s (-0.69%). Outside the window only noise: +0.66 s net, though 25-step blocks drift -18 ms/step (steps
+25-249) and +5 to +20 ms/step (300-824) where the code is identical. 0 recompiles; `STRATIFIED_SOFTMAX run served=3000`.
+The node (tujestpolin) is shared: other users' jobs run on its other three 5090s.
+
+## Seeds 1000-1003 (2026-12-01)
+Same pre-registration. Candidate at 9a0a1e7 (= c7d646d training code + docs + the benchmark tool); baseline pr-baseline
+4059ed7 throughout.
 ```bash
-cd ~/speed-run/modded-nanogpt && python3 - logs/pairs/20261201T094857Z/seed-999.json <<'PY'
-import json, re, sys
-r = json.load(open(sys.argv[1]))
+source ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt && git switch pr-vocab-prune && git pull --ff-only && python -u tools/run_pair.py --seeds 1000 1001 1002 1003 --label pr414-stratified --candidate-env RTX_STRATIFIED_SOFTMAX=1
+```
+
+### Result (2026-12-01, seeds 999-1003)
+| Seed | Baseline loss / s | Candidate loss / s | Loss delta | Time delta |
+| --- | --- | --- | --- | --- |
+| 999 (c7d646d) | 3.297411 / 711.0 | 3.297792 / 706.7 | +0.000381 | -0.607% |
+| 1000 | 3.295802 / 722.2 | 3.297597 / 702.0 | +0.001795 | -2.794% |
+| 1001 | 3.294651 / 711.4 | 3.296233 / 707.5 | +0.001582 | -0.543% |
+| 1002 | 3.298659 / 703.3 | 3.299545 / 703.5 | +0.000886 | +0.038% |
+| 1003 | 3.295324 / 716.8 | 3.296830 / 703.9 | +0.001506 | -1.800% |
+| Mean +/- SD | | | +0.00123 +/- 0.00058 (SE 0.00026) | -1.141 +/- 1.140% (SE 0.51; -8.2 s) |
+
+Cluster folder of seeds 1000-1003 not pasted yet (seed 999: `logs/pairs/20261201T094857Z`).
+- Loss: +1.23 mnat, t 4.7 (p 0.009): a real cost, worse on all five seeds. Above the +0.9 forecast, inside its five-seed
+  range (+0.5 to +1.5) and inside the +2 mnat bar. #403 on the #92 port gave +1.00 +/- 0.51 mnat.
+- Time: the mean is not trustworthy. The pair SD is 1.14%, ~5x the 0.2% assumed and the 0.16-0.24% of the #92 port's
+  five-seed pairs. Candidates sit tight (702.0-707.5 s, SD 2.3 s), baselines spread (703.3-722.2 s, SD 7.1 s), and the
+  time change follows the baseline's time (r = -0.97): two slow baselines (seeds 1000, 1003) make the mean. Median
+  -0.61%, t -2.2 (p 0.09), Wilcoxon one-sided p 0.06; without 1000 and 1003 -0.37%. Likely cause: contention from other
+  jobs on the shared node (run_pair always runs the baseline first, so a slow phase can hit one arm only).
+- Price per 1% saved: 1.08 mnat on the mean (bar 1.2: passes narrowly), 2.0 on the median, 1.8 on seed 999's in-window
+  saving (-0.69%). The in-window figure is the honest one until all five pairs are broken down; on it the bar fails.
+- 8xH100 by the one transfer point (0.62 for time and loss): ~-0.43% (~-0.13 s on #414's 29.858 s), loss ~+0.76 mnat.
+  That leaves ~0.5 of #414's ~1.3 mnat margin under 3.28: rule 2 at n=18 would give p ~0.03-0.06 (per-run SD 1.14-1.36
+  mnat from #403's pool; needs p < 0.01), so ~25-35 runs. The full port loss (+1.23) would leave almost no margin.
+
+### Window breakdown, all five pairs (command)
+In-window delta (snapped to 825-974) = the low-noise estimate of the real saving; outside = total - in-window. Runs on
+any node with the checkout (antemurale or tujestpolin), reads logs only:
+```bash
+cd ~/speed-run/modded-nanogpt && python3 - pr414-stratified <<'PY'
+import glob, json, re, statistics as st, sys
 step_re = re.compile(r"^step:(\d+)/\d+ (?:train_loss_per_token|val_loss):\S+ train_time:(\d+)ms")
-flag_re = re.compile(r"recompil|dynamo|graph.?break|cache_size_limit|recompile_limit|UserWarning|inductor", re.I)
-arms = {}
-for arm in ("baseline", "candidate"):
-    a = r[arm]
-    lines = open(a["console_log"], errors="replace").read().splitlines()
-    t = {}
-    for line in lines:
+fin_re = re.compile(r"final_val_loss=\S+ training_time_ms=(\d+)")
+flag_re = re.compile(r"recompil|graph.?break|cache_size_limit|recompile_limit", re.I)
+def read(path):
+    t, fin, flags, served = {}, [], 0, "?"
+    for line in open(path, errors="replace"):
         m = step_re.match(line)
         if m:
             t[int(m.group(1))] = int(m.group(2))
-    fin = [int(x) for l in lines for x in re.findall(r"final_val_loss=\S+ training_time_ms=(\d+)", l)]
-    end = max(t)
+        fin += [int(x) for x in fin_re.findall(line)]
+        flags += bool(flag_re.search(line))
+        s = re.search(r"STRATIFIED_SOFTMAX run served=(\d+)", line)
+        if s:
+            served = s.group(1)
     if fin:
-        t[end] = fin[-1]
-    arms[arm] = (t, lines)
-    print(f"{arm}: {a['console_log']} commit {a['commit'][:7]} loss {a['final_val_loss']:.6f} "
-          f"time {a['training_seconds']:.3f} s, last step {end}, {len(t)} timing points")
-tb, tc = arms["baseline"][0], arms["candidate"][0]
-end = max(tb)
-assert end == max(tc), "arms ended at different steps"
-print("\nWindows (prints every 25 steps; stratified steps are 845-969). ms = on-clock time; d = candidate - baseline")
-rows = [("on clock before step 0", None, 0), ("steps 0-824 (none)", 0, 825), ("steps 825-849 (5 stratified)", 825, 850),
-        ("steps 850-949 (all 100 stratified)", 850, 950), ("steps 950-974 (20 stratified)", 950, 975),
-        (f"steps 975-{end - 1} + final (none)", 975, end)]
-total = 0
-for name, a, b in rows:
-    if a is None:
-        xb, xc, n = tb[b], tc[b], 1
-    else:
-        xb, xc, n = tb[b] - tb[a], tc[b] - tc[a], b - a
-    total += xc - xb
-    print(f"  {name:38s} base {xb:9d} ms ({xb / n:7.2f}/step)  cand {xc:9d} ms ({xc / n:7.2f}/step)  "
-          f"d {xc - xb:+7d} ms ({(xc - xb) / n:+7.2f} ms/step)")
-print(f"  {'sum of d (= total)':38s} {total:+d} ms; in-window estimate 845-969 = 850-949 rate x 125 = "
-      f"{(tc[950] - tc[850] - tb[950] + tb[850]) / 100 * 125:+.0f} ms")
-print("\n25-step blocks with |d| >= 75 ms, or touching 825-975:")
-pts = sorted(set(tb) & set(tc))
-for a, b in zip(pts, pts[1:]):
-    d = (tc[b] - tc[a]) - (tb[b] - tb[a])
-    if abs(d) >= 75 or (b > 825 and a < 975):
-        print(f"  {a:4d}-{b - 1:4d}  base {(tb[b] - tb[a]) / (b - a):7.2f}  cand {(tc[b] - tc[a]) / (b - a):7.2f} ms/step  d {d:+6d} ms")
-for arm, (t, lines) in arms.items():
-    hits = [l for l in lines if flag_re.search(l)]
-    print(f"\n{arm}: {len(hits)} recompile / dynamo / warning lines" + (" (first 15):" if hits else ""))
-    for l in hits[:15]:
-        print("   ", l[:220])
-    for l in lines:
-        if "STRATIFIED_SOFTMAX" in l:
-            print("   ", l[:220])
-print("\nExpected candidate: 'STRATIFIED_SOFTMAX on: steps 845-969 (125)', warmup served=8, run served=3000.")
+        t[max(t)] = fin[-1]
+    return t, flags, served
+rows = []
+for p in sorted(glob.glob("logs/pairs/*/seed-*.json")):
+    r = json.load(open(p))
+    if r.get("label") != sys.argv[1] or r.get("status") != "complete":
+        continue
+    (tb, fb, _), (tc, fc, served) = read(r["baseline"]["console_log"]), read(r["candidate"]["console_log"])
+    pts = sorted(set(tb) & set(tc))
+    snap = lambda s: max(q for q in pts if q <= s)
+    a, b, end = snap(825), snap(975), pts[-1]
+    assert max(tb) == max(tc) == end, (p, max(tb), max(tc))
+    d_in = (tc[b] - tc[a]) - (tb[b] - tb[a])
+    d_tot = tc[end] - tb[end]
+    base_s = r["baseline"]["training_seconds"]
+    rows.append((r["seed"], d_in, d_tot - d_in, d_tot, 100 * d_in / 1000 / base_s))
+    print(f"seed {r['seed']} ({p.split('/')[-2]}, cand {r['candidate']['commit'][:7]}): window {a}-{b - 1} "
+          f"base {(tb[b] - tb[a]) / (b - a):7.2f} cand {(tc[b] - tc[a]) / (b - a):7.2f} ms/step | "
+          f"in {d_in:+6d} ms ({d_in / (b - a):+6.2f} ms/step, {rows[-1][4]:+.3f}%) | out {d_tot - d_in:+6d} ms | "
+          f"total {d_tot:+6d} ms (json {1000 * r['seconds_delta']:+.0f}) | flags b/c {fb}/{fc} served={served}")
+if len(rows) > 1:
+    for i, name in ((1, "in-window ms"), (4, "in-window % "), (2, "outside ms  "), (3, "total ms    ")):
+        x = [row[i] for row in rows]
+        print(f"n={len(x)} {name} mean {st.mean(x):+9.2f} SD {st.stdev(x):8.2f} SE {st.stdev(x) / len(x) ** 0.5:8.2f}")
 PY
 ```
+(The seed-999-only version of this breakdown is in commit 6807cde.)
+
+## Microbenchmark: option 1 and where the window time goes (2026-12-01)
+`tools/bench_stratified_ce.py` (9a0a1e7), RTX 5090, iters=30, real fineweb targets (~4224 distinct per microbatch). ms
+per 16384-row microbatch; per step = x24.
+
+| Config | GPU | + host | per step |
+| --- | --- | --- | --- |
+| A P=24576 LUT (#414) | 5.021 | 5.320 | 127.7 |
+| E P=24576 plain | 5.007 | 5.307 | 127.4 |
+| B P=8192 plain weighted (candidate) | 1.930 | 2.863 | 68.7 |
+| C P=8192 LUT unweighted (ceiling) | 1.946 | 2.876 | 69.0 |
+| D 6144 LUT + 2048 weighted (estimate) | | | 69.0 |
+
+A parts: gather 0.067, upload 0.058, logit GEMM 1.886, CE 0.589, dX 1.706, dW 0.772, host 0.241. B parts: GEMM 0.647,
+CE 0.254, dX 0.586, dW 0.377, host 0.872.
+- The LUT gives no speed-up on the 5090 (CE 0.576 plain vs 0.589 LUT at 24576). Option 1 (LUT on the 6144 exact part)
+  saves -0.3 ms/step = -0.04 s over 125 steps: dropped (coordinator, 2026-12-01).
+- A-B: GPU only 74.2 ms/step (1.97x the measured 37.7), with upload + host 59.0 ms/step (1.56x). The kernels deliver the
+  modelled GPU saving; the stratified host builder (0.872 vs 0.241 ms per microbatch, +15 ms/step) and ~21 ms/step more
+  lost in the real step (likely the GPU waiting on the per-microbatch host build, upload and sync) eat about half.
+- If the build left the critical path, the window would give ~59-74 ms/step = ~-7.4 to -9.3 s (~-1.0 to -1.3%), about
+  0.95-1.2 mnat per 1% at +1.23 mnat. Next lever: async/prefetched or GPU-side set building (not agreed yet).
