@@ -1,6 +1,6 @@
 # PR #403 (stratified sampled softmax) on the PR #414 port (branch pr-vocab-prune)
 
-**Status (2026-12-01):** five paired seeds (999-1003): loss +1.23 +/- 0.58 mnat SD (SE 0.26, worse on every seed), time -1.14 +/- 1.14% SD (median -0.61%; the mean is noise-driven, slow baselines on a shared node; in-window -5.95 s). The kernels deliver ~74 ms/step on the GPU; the host set build and its stalls eat about half. Option 1 (LUT on the exact part) gives nothing on the 5090 and is dropped. Fast order (a4d4b6a) cut the host build only to 0.72x and missed its 0.7x gate: ~-0.74 s more at best, short of the go line; its pairs were not run and the user stopped the build-time line (2026-12-01). X11136 (P=13184 = 11136 exact + 2048 tail, b5585bf), 3 of 5 seeds (999-1001): in-window -4.20 +/- 0.52 s SD (-0.59%), loss -0.05 +/- 0.67 mnat SD (SE 0.39), pre-registered GO; loss -1.28 mnat vs 8192 for 1.75 s less window saving. Seeds 1002-1003 running (user, 2026-12-01). See "X11136".
+**Status (2026-12-01):** X11136 (P=13184 = 11136 exact + 2048 tail, b5585bf), five paired seeds (999-1003): in-window -4.10 +/- 0.60 s SD (SE 0.27; -0.575%), loss +0.03 +/- 0.56 mnat SD (SE 0.25, noise-level; mean + 2 SE +0.53). The pre-registered 8xH100 five-seed gate passes. vs the 8192 set: loss -1.20 mnat (SE 0.36) for 1.85 s less window. No 8xH100 port of the knob exists yet. Open: the CE partial-load anomaly at 13184 (~0.7 s/run) and EXACT_IDS=10240 (P=12288). Earlier: the 8192 set (five seeds) cost +1.23 +/- 0.58 mnat SD for -5.95 s in-window; option 1 (LUT) dropped; fast order missed its gate and the user stopped the build-time line. See "X11136".
 
 Base: `pr-baseline` (PR #414 on one RTX 5090, docs/pr414-port.md). Knob: `RTX_STRATIFIED_SOFTMAX` = 0 (default,
 #414's own candidate sets, same computation as pr-baseline) | 1 (this idea). Code: `track_1_short/portable/
@@ -223,25 +223,57 @@ with fast order 34.1. Host build at 13184: full sort 0.945 ms, fast order 0.755 
   partial last 2048-column load (13184 is not a multiple of 2048): ~5.5 ms/step, ~0.7 s/run. A multiple of 2048 (12288 =
   EXACT 10240; allowed, not a record width) would avoid it: a follow-up only if the loss holds.
 
-### Result (2026-12-01, seeds 999-1001, baseline pr-baseline 4059ed7, candidate b5585bf)
-| Seed | In-window (825-974) | Total | Loss delta | Recompiles |
-| --- | --- | --- | --- | --- |
-| 999 | -4.716 s (-0.659%) | -6.406 s | +0.632 mnat | 0/0 |
-| 1000 | -3.687 s (-0.518%) | -1.582 s | -0.711 mnat | 0/0 |
-| 1001 | -4.185 s (-0.585%) | -4.039 s | -0.075 mnat | 0/0 |
-| Mean +/- SD | -4.196 +/- 0.515 s (SE 0.297; -0.587%) | -4.009 +/- 2.412 s (SE 1.39) | -0.051 +/- 0.672 mnat (SE 0.388) | |
+### Result (2026-12-01, seeds 999-1003, baseline pr-baseline 4059ed7, candidate b5585bf)
+Cluster: `logs/pairs/20261201T144453Z` (seeds 999, 1000, 1001), `logs/pairs/20261201T161541Z` (1002, 1003). Seeds
+1002-1003 ran with the same command, `--seeds 1002 1003`.
 
-Proof lines OK on all three: `P=13184 (11136 exact + 2048 tail, w=19.12)`, `fast_order=off`, `served=3000`, grown 0.
-Absolute losses and times and the cluster folder were not pasted (user paste had deltas only).
-- Pre-registered 3-seed verdict: GO. The window saving (-4.20 s, t -14) beats the forecast (-3.0 to -3.6 s); the loss
-  (-0.05 mnat) is noise-level and under the +0.3 central forecast.
-- vs 8192 (five seeds: in-window -5.95 s, loss +1.23 +/- 0.26 SE): loss -1.28 mnat (SE ~0.47, t -2.7), window 1.75 s
-  smaller. 8192's narrower exact part bought ~0.25% for ~1.28 mnat (~5 mnat per 1%): the narrow exact part was the loss
-  source, as on #92 (13184 there: -1.19 mnat / -1.58% over 3 seeds).
-- Real vs bench: -4.20 s over 125 steps = 33.6 ms/step, between the bench's host-included (29.6) and GPU-only (46.7)
-  figures; less is lost in the real step than at 8192 (47.6 measured vs 59.0 / 74.2).
-- H100 gate met on 3 seeds (loss -0.05 <= +0.5; window -4.20 <= -2.5 s; price ~0). At 2 SE worse (+0.73 mnat) the
-  price is 1.24 mnat per 1%, just over 1.2. 8xH100 transfer (researcher): -0.17 to -0.28 s; by the 0.62 ratio ~-0.36%
-  (~-0.11 s on #414's 29.858 s). Rule-2 runs needed vs #414's ~1.3 mnat margin: ~7 at +0, ~11-16 at +0.3, ~18 at +0.5.
-- Total time is noisy (outside-window +2.1 s on seed 1000, -1.7 s on 999): judge on the window.
-- Next (pre-registration): seeds 1002 1003, running (user, 2026-12-01).
+| Seed | Baseline loss / s | Candidate loss / s | Loss delta | In-window (825-974) | Total | Recompiles |
+| --- | --- | --- | --- | --- | --- | --- |
+| 999 | 3.296633 / 715.6 | 3.297265 / 709.2 | +0.632 mnat | -4.716 s (-0.659%) | -6.4 s | 0/0 |
+| 1000 | 3.296021 / 711.8 | 3.295310 / 710.2 | -0.711 mnat | -3.687 s (-0.518%) | -1.6 s | 0/0 |
+| 1001 | 3.294419 / 714.8 | 3.294344 / 710.8 | -0.075 mnat | -4.185 s (-0.585%) | -4.0 s | 0/0 |
+| 1002 | 3.297953 / 707.5 | 3.297726 / 704.6 | -0.227 mnat | -3.307 s (-0.467%) | -2.9 s | 0/0 |
+| 1003 | 3.294304 / 712.2 | 3.294848 / 713.9 | +0.544 mnat | -4.599 s (-0.646%) | +1.7 s | 0/0 |
+| Mean +/- SD | | | +0.033 +/- 0.560 mnat (SE 0.250) | -4.099 +/- 0.599 s (SE 0.268; -0.575 +/- 0.082%) | -2.64 +/- 3.00 s (SE 1.34) | |
+
+Proof lines OK on seeds 999-1001 (`P=13184 (11136 exact + 2048 tail, w=19.12)`, `fast_order=off`, `served=3000`, grown
+0); for 1002-1003 the user reported recompiles only.
+- Loss: +0.03 mnat, t 0.13: no measurable cost. 95% CI -0.66 to +0.73 mnat; mean + 2 SE +0.53. The forecast (+0.3
+  central, -0.8 to +1.2) holds.
+- Window: -4.10 s, t -15, every seed between -3.3 and -4.7 s; beats the forecast (-3.0 to -3.6 s). Total time is noisy
+  (outside the window +1.46 +/- 3.02 s; seed 1003 +6.3 s outside, where the code is the same): judge on the window.
+- Price: 0.06 mnat per 1% saved; 0.93 at mean + 2 SE loss; 1.06 with the window also 2 SE smaller. Bar 1.2: passes.
+- Pre-registered 8xH100 five-seed gate (loss <= +0.5 mnat, in-window <= -2.5 s, <= 1.2 mnat per 1%): PASSES. The loss
+  line passes on the mean; at 2 SE (+0.53) it would sit just over +0.5 (one-sided chance the true loss exceeds +0.5:
+  ~7%).
+- vs 8192 (five seeds, in-window -5.95 s, loss +1.23 +/- 0.26 SE): loss -1.20 mnat (SE 0.36, t -3.3, Welch p 0.011) for
+  1.85 s (~0.26%) less window. 8192's extra cut costs ~4.6 mnat per 1%, four times the bar: the narrow exact part was
+  the loss source. Same pattern as the #92 port (13184 there: -1.19 mnat / -1.58% over 3 seeds).
+- Real vs bench: -4.10 s over 125 steps = 32.8 ms/step, between the bench's host-included (29.6) and GPU-only (46.7)
+  figures.
+
+### What it means for 8xH100 (2026-12-01)
+- Time: -0.575% x 0.62 (the one transfer point, #403 on #92) = -0.36%, ~-0.11 s on #414's 29.858 s. The researcher's
+  model gives -0.17 to -0.28 s. Either way small: about a third of #403's -0.53 s on #92.
+- Loss: x 0.62 gives ~+0.02 mnat, ~+0.33 at 2 SE. #414's margin under 3.28 is 1.31 mnat (val 3.27869 +/- 0.00144,
+  n=16), so 0.98-1.29 mnat stays.
+- Rule 2 (one-sided t-test that the mean is < 3.28, p < 0.01, every run counts), with per-run SD 1.14-1.44 mnat (#403's
+  pool and #414's runs): the expected p reaches 0.01 at ~8-10 runs if the loss change is +0, ~11-15 at +0.3, ~14-21 at
+  +0.5. 18 candidate runs cover up to ~+0.45. Rule 4 (Welch, faster than same-node #414 runs) is easy: at -0.11 s with
+  #403's pool SDs (0.042 / 0.017 s) 18 + 9 runs give t ~9.
+- Price on 8xH100: -0.11 s for +0.33 mnat at 2 SE = ~320 ms per mnat (bar 120-250: passes); un-scaled port loss +0.53:
+  ~200 ms per mnat (inside the band).
+- No 8xH100 code exists for this: the knob is port-only (`portable/`, `train_gpt_rtx.py`). The H100 tree
+  (experiment/vocab-prune-h100) is #403 on #92, not #414.
+
+### Open items (2026-12-01)
+- CE partial-load anomaly at 13184 (~0.23 ms per microbatch, ~0.7 s/run on the port; see "Bench" above). 13184 is not a
+  multiple of 2048.
+- EXACT_IDS=10240 -> P=12288 (a multiple of 2048, not a record width): `width_of(10240)` = 12288 is accepted (checked on
+  CPU, 2026-12-01). `tools/bench_stratified_ce.py` hard-codes config G at 13184 (`exact_ids=11136`), so benching 12288
+  needs a small engineer change (an `--exact-ids` flag); the pair runs without one.
+- Two possible next steps, the user's choice: (a) an 8xH100 pool of X11136 on #414 (engineer build first); (b) a 5090
+  3-seed screen of EXACT_IDS=10240:
+```bash
+source ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt && git fetch origin && git switch pr-vocab-prune && git pull --ff-only && python -u tools/run_pair.py --seeds 999 1000 1001 --label pr414-stratified-x10240 --candidate-env RTX_STRATIFIED_SOFTMAX=1 --candidate-env RTX_STRATIFIED_EXACT_IDS=10240 2>&1 | tee logs/pair-pr414-stratified-x10240.console.txt
+```
