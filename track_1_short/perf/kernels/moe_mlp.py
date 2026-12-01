@@ -65,8 +65,21 @@ GRAD_E4M3 = DW_PROMOTE = DX_PROMOTE = False
 
 
 @triton.jit
+def _lrs_store(desc, ptr, value, row, col, ld, POINTER_IO: tl.constexpr):
+    # The single-GPU port (SM120): the epilogue's tiles as plain pointer stores instead of TMA descriptor stores, the
+    # policy f466280 took for the dense MLP's narrow tiles (perf/kernels/mlp.py _store_mlp_tile). Same values.
+    if POINTER_IO:
+        rr = row + tl.arange(0, value.shape[0])
+        cc = col + tl.arange(0, value.shape[1])
+        tl.store(ptr + rr.to(tl.int64)[:, None] * ld + cc[None, :], value)
+    else:
+        desc.store([row, col], value)
+
+
+@triton.jit
 def grouped_lrs_kernel(a_desc, b_desc, tile_expert_ptr, dequant_ptr, dq2_ptr, M, N, K,
                        f8_desc, t_desc, aux_desc, post_scale_ptr, amax_ptr, dpre_scale_ptr,
+                       f8_ptr, t_ptr, aux_ptr, POINTER_IO: tl.constexpr,
                        BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_K: tl.constexpr,
                        NUM_SMS: tl.constexpr, FORWARD: tl.constexpr):
     """Forward: post = relu(a @ b[e].T * dq[e])^2 -> e4m3 (row and transposed), amax.
@@ -120,7 +133,12 @@ def grouped_lrs_kernel(a_desc, b_desc, tile_expert_ptr, dequant_ptr, dq2_ptr, M,
             q1 = tl.minimum(c1f * inv_post_scale, 448.0).to(tl.float8e4nv)
             tile_max = tl.max(tl.max(tl.maximum(c0f, c1f), axis=1), axis=0)
         else:
-            aux_tile = aux_desc.load([offs_am, offs_bn])     # e4m3 post, re-split like the accumulator
+            if POINTER_IO:  # SM120 (see _lrs_store): a plain load of the [BLOCK_M, BLOCK_N] e4m3 post tile
+                ar = offs_am + tl.arange(0, BLOCK_SIZE_M)
+                ac = offs_bn + tl.arange(0, BLOCK_SIZE_N)
+                aux_tile = tl.load(aux_ptr + ar.to(tl.int64)[:, None] * N + ac[None, :])
+            else:
+                aux_tile = aux_desc.load([offs_am, offs_bn])     # e4m3 post, re-split like the accumulator
             aux_tile = tl.reshape(aux_tile, (BLOCK_SIZE_M, 2, BLOCK_SIZE_N // 2))
             aux_tile = tl.permute(aux_tile, (0, 2, 1))
             a0_raw, a1_raw = tl.split(aux_tile)
@@ -129,10 +147,10 @@ def grouped_lrs_kernel(a_desc, b_desc, tile_expert_ptr, dequant_ptr, dq2_ptr, M,
             q0 = tl.maximum(tl.minimum(c0f * inv_dpre_scale, 57344.0), -57344.0).to(tl.float8e5)
             q1 = tl.maximum(tl.minimum(c1f * inv_dpre_scale, 57344.0), -57344.0).to(tl.float8e5)
             tile_max = tl.max(tl.max(tl.maximum(tl.abs(c0f), tl.abs(c1f)), axis=1), axis=0)
-        f8_desc.store([offs_am, offs_bn], q0)
-        f8_desc.store([offs_am, offs_bn + BLOCK_SIZE_N // 2], q1)
-        t_desc.store([offs_bn, offs_am], tl.trans(q0))
-        t_desc.store([offs_bn + BLOCK_SIZE_N // 2, offs_am], tl.trans(q1))
+        _lrs_store(f8_desc, f8_ptr, q0, offs_am, offs_bn, N, POINTER_IO)
+        _lrs_store(f8_desc, f8_ptr, q1, offs_am, offs_bn + BLOCK_SIZE_N // 2, N, POINTER_IO)
+        _lrs_store(t_desc, t_ptr, tl.trans(q0), offs_bn, offs_am, M, POINTER_IO)
+        _lrs_store(t_desc, t_ptr, tl.trans(q1), offs_bn + BLOCK_SIZE_N // 2, offs_am, M, POINTER_IO)
         tl.atomic_max(amax_ptr, tile_max)
 
 
@@ -164,11 +182,60 @@ def _check_scalars(*ts):
         assert t.dtype == torch.float32 and t.numel() == 1, (t.dtype, t.shape)
 
 
+# The single-GPU port: devices without H100-class shared memory (RTX 5090 / SM120, 99 KB) run the grouped LRS kernel's
+# epilogue with pointer loads / stores (_lrs_store). The 669e5d4 start-up check found its backward wrong on the 5090
+# with descriptor I/O (rel 0.72 vs torch, the row and transposed outputs disagreeing); the forward passed.
+H100_CLASS_SHARED_MEMORY = 200 * 1024
+
+
+def _pointer_io(device) -> bool:
+    props = torch.cuda.get_device_properties(device)
+    return getattr(props, "shared_memory_per_block_optin", props.shared_memory_per_block) < H100_CLASS_SHARED_MEMORY
+
+
+# ... and if that still fails the start-up check (portable/kernel_checks.py), the directions (forward: True / backward:
+# False) whose fused GEMM runs in torch instead: cuBLAS _scaled_mm per expert segment, the epilogue in torch.
+LRS_TORCH_FALLBACK: set = set()
+
+
+def _grouped_lrs_torch(a_f8, b_f8, tile_expert, dequant, dq2, n_per_expert, *, forward, post_scale, amax, aux=None,
+                       dpre_scale=None):
+    """grouped_lrs_kernel's arithmetic in torch: acc = a @ b[e].T * dequant[e] * dq2 (fp32), then forward
+    q = e4m3(min(bf16(relu(bf16(acc)))^2 / post_scale, 448)), backward q = e5m2(clamp(bf16(2 acc sqrt(aux post_scale))
+    / dpre_scale)); amax = max(amax, max |pre-quantization value|). Reads tile_expert on the host."""
+    M, N = a_f8.shape[0], n_per_expert
+    out_dtype = E4M3 if forward else E5M2
+    f8 = torch.empty((M, N), device=a_f8.device, dtype=out_dtype)
+    experts = tile_expert.tolist()
+    start = 0
+    tile_max = torch.zeros((), device=a_f8.device)
+    for i in range(1, len(experts) + 1):
+        if i == len(experts) or experts[i] != experts[start]:
+            e, lo, hi = experts[start], start * BLOCK_M, i * BLOCK_M
+            acc = torch._scaled_mm(a_f8[lo:hi], b_f8[e * N:(e + 1) * N].T, scale_a=dq2.reshape(()),
+                                   scale_b=dequant[e].reshape(()), out_dtype=torch.float32, use_fast_accum=False)
+            if forward:
+                c = torch.relu(acc.to(torch.bfloat16))
+                c = (c * c).float()
+                q = torch.clamp(c * (1.0 / post_scale.reshape(())), max=448.0).to(E4M3)
+            else:
+                c = (2.0 * acc * torch.sqrt(aux[lo:hi].float() * post_scale.reshape(()))).to(torch.bfloat16).float()
+                q = torch.clamp(c * (1.0 / dpre_scale.reshape(())), -57344.0, 57344.0).to(E5M2)
+            f8[lo:hi] = q
+            tile_max = torch.maximum(tile_max, c.abs().amax())
+            start = i
+    amax.copy_(torch.maximum(amax, tile_max.reshape(amax.shape)))
+    return f8, f8.T.contiguous()
+
+
 def _grouped_lrs_impl(a_f8, b_f8, tile_expert, dequant, dq2, n_per_expert, *, forward, post_scale,
                                amax, aux=None, dpre_scale=None):
     """Forward (a = x e4m3): (post e4m3 [M, N], its transpose). Backward (a = g e5m2, aux = the e4m3 post):
     (dpre e5m2 [M, N], its transpose). See the kernel. With MOE_G3 on, the Gluon kernel of moe_g3.py runs where its
     shapes fit (outputs and amax checked bit-identical to the Triton kernel at start-up); the Triton kernel otherwise."""
+    if forward in LRS_TORCH_FALLBACK:
+        return _grouped_lrs_torch(a_f8, b_f8, tile_expert, dequant, dq2, n_per_expert, forward=forward,
+                                  post_scale=post_scale, amax=amax, aux=aux, dpre_scale=dpre_scale)
     if MOE_G3 and _g3_eligible(a_f8, b_f8, n_per_expert, forward, aux):    # it asserts the same contract itself
         return _grouped_lrs_g3(a_f8, b_f8, tile_expert, dequant, dq2, n_per_expert, forward=forward,
                                post_scale=post_scale, amax=amax, aux=aux, dpre_scale=dpre_scale)
@@ -207,6 +274,7 @@ def _grouped_lrs_triton(a_f8, b_f8, tile_expert, dequant, dq2, n_per_expert, *, 
         grouped_lrs_kernel[grid](
             a_desc, b_desc, tile_expert, dequant, dq2, M, N, K,
             f8_desc, t_desc, aux_desc, post_scale, amax, post_scale if forward else dpre_scale,
+            f8, f8_t, f8 if forward else aux, POINTER_IO=_pointer_io(a_f8.device),
             BLOCK_SIZE_M=BLOCK_M, BLOCK_SIZE_N=BLOCK_N, BLOCK_SIZE_K=BLOCK_K, NUM_SMS=num_sms, FORWARD=forward,
             num_stages=stages, num_warps=8)
 
