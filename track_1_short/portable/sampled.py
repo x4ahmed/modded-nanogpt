@@ -14,6 +14,8 @@ class is visited uniformly, which is what the staggering is for.
 RTX_STRATIFIED_SOFTMAX=1: the widest steps take PR #403's stratified sets instead (portable/stratified_softmax.py),
 one 8192-wide weighted set per microbatch; start_step() hands it the step's targets first.
 """
+import time
+
 import numpy as np
 import torch
 from torch import Tensor
@@ -92,7 +94,9 @@ class PortableSampledSoftmax:
         inputs = self.loss_inputs[P]
         if self.stratified is not None and step in self.stratified.steps:
             candidates, target_pos, prefix_pos, col_logw = self.stratified.next_set(step, targets_cpu.numpy())
-            inputs.col_logw.copy_(torch.from_numpy(col_logw))
+            t0 = time.perf_counter()
+            inputs.col_logw.copy_(torch.from_numpy(col_logw))  # the first pageable copy: it waits for the GPU
+            self.stratified.record_drain(time.perf_counter() - t0)
         else:
             candidates, target_pos, prefix_pos = self.builder.build(P, targets_cpu.numpy(), self.prefix_table)
         # Pageable H2D copies return once the host source is read, so the builder may reuse its scratch.

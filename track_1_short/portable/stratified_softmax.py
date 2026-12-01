@@ -28,13 +28,14 @@ microbatch, on the host, while the GPU still runs the previous microbatch.
 
 Host-side and numpy-only; the GPU half is portable/stratified_ce.py.
 """
+import time
 from dataclasses import dataclass
 
 import numpy as np
 from torch import Tensor
 
 from track_1_short.config import COPY_TOKEN_ID
-from track_1_short.portable.config import VIRTUAL_WORLD
+from track_1_short.portable.config import STRATIFIED_FAST_ORDER, VIRTUAL_WORLD
 from track_1_short.sampled_softmax import SampledLoss
 
 # The record candidate count these sets replace (sampled_softmax.CANDIDATES_BY_STAGE: stage 2's last third).
@@ -83,14 +84,29 @@ def weighted_kernel_source(source: str) -> str:
     return source
 
 
+def rank_order(counts: np.ndarray, fast: bool) -> np.ndarray:
+    """Classes by count, most frequent first, ties by id: np.argsort(-counts, kind="stable"), or with `fast` an exact
+    prefix of it (RTX_STRATIFIED_FAST_ORDER): every class whose count reaches the WIDTH-th largest, sorted the same way.
+    All ties at that count are in, so it is the full order's first len(prefix) >= WIDTH entries; the fill never reads
+    past WIDTH (it needs num_exact <= WIDTH - MIN_TAIL_IDS ids, the targets among them). An all-equal count makes the
+    prefix the whole vocabulary (correct, just no faster)."""
+    V = counts.shape[0]
+    if not fast or V <= WIDTH:
+        return np.argsort(-counts, kind="stable")
+    kth = np.partition(counts, V - WIDTH)[V - WIDTH]
+    head = np.flatnonzero(counts >= kth)
+    return head[np.argsort(-counts[head], kind="stable")]
+
+
 class StratifiedBuilder:
     """Host build of one rank's stratified sets (PR #403's, plus <copy> in the exact part). Scratch is reused, so one
     build runs at a time."""
 
-    def __init__(self, vocab_size: int, max_rows: int, rank: int):
+    def __init__(self, vocab_size: int, max_rows: int, rank: int, fast_order: bool = False):
         assert max_rows % CHUNK_ROWS == 0 and COPY_TOKEN_ID < vocab_size
         self.vocab_size = V = vocab_size
         self.rank = rank
+        self.fast_order = fast_order
         max_chunks = max_rows // CHUNK_ROWS
         self.counts = np.zeros(V, dtype=np.int64)       # this rank's targets so far: the ranking's data
         self.mark = np.zeros(V + 1, dtype=bool)         # the chunk's exact part
@@ -126,7 +142,7 @@ class StratifiedBuilder:
         assert T % CHUNK_ROWS == 0, f"{T} rows is not a whole number of {CHUNK_ROWS}-row chunks"
         chunks = T // CHUNK_ROWS
         # Classes by how often this rank has seen them as targets, most frequent first (before this step).
-        order = np.argsort(-self.counts, kind="stable")
+        order = rank_order(self.counts, self.fast_order)
         for k in range(chunks):
             rows = slice(k * CHUNK_ROWS, (k + 1) * CHUNK_ROWS)
             cols = slice(k * WIDTH, (k + 1) * WIDTH)
@@ -140,7 +156,9 @@ class StratifiedBuilder:
             assert num_tail >= MIN_TAIL_IDS, f"{num_targets} distinct targets leave a tail of {num_tail}"
             self.grown_chunks += num_targets > EXACT_IDS
             if num_exact != num_targets:
-                mark[order[~mark[order]][:num_exact - num_targets]] = True
+                fill = order[~mark[order]][:num_exact - num_targets]
+                assert fill.size == num_exact - num_targets, "the class order is shorter than the exact fill"
+                mark[fill] = True
             rest = np.flatnonzero(~mark[:V])
             tail = self.rng.choice(rest, size=num_tail, replace=False)
             is_tail.fill(False)
@@ -169,7 +187,8 @@ class WeightedSampledLoss(SampledLoss):
 class PortableStratified:
     """The 8 virtual ranks' builders and the step's sets, handed out one microbatch (= one chunk) at a time."""
 
-    def __init__(self, record_counts: list[int], step_rows: list[int], vocab_size: int, microbatch_rows: int):
+    def __init__(self, record_counts: list[int], step_rows: list[int], vocab_size: int, microbatch_rows: int,
+                 fast_order: bool = STRATIFIED_FAST_ORDER):
         """record_counts: the record's candidate count per step; step_rows: the record's rows per rank per step."""
         assert microbatch_rows == CHUNK_ROWS, f"a microbatch must be one {CHUNK_ROWS}-row chunk, not {microbatch_rows}"
         self.counts = stratified_counts(record_counts)
@@ -178,24 +197,46 @@ class PortableStratified:
         assert len(rank_rows) == 1 and all(r % CHUNK_ROWS == 0 for r in rank_rows), \
             f"stratified steps need one rank batch size, a multiple of {CHUNK_ROWS} rows: {rank_rows}"
         self.rank_rows = rank_rows.pop()
-        self.builders = [StratifiedBuilder(vocab_size, self.rank_rows, rank) for rank in range(VIRTUAL_WORLD)]
+        self.fast_order = fast_order
+        self.builders = [StratifiedBuilder(vocab_size, self.rank_rows, rank, fast_order) for rank in range(VIRTUAL_WORLD)]
         self.step = None
         self.served = 0  # microbatches that took a stratified set since the last reset
+        self.reset_timers()
+
+    def reset_timers(self):
+        """Host time counters (no syncs added): the builds (build + observe in next_set) and the wait of each stratified
+        microbatch's first pageable copy in PortableSampledSoftmax.prepare (it drains the GPU), split by whether the
+        microbatch is its virtual rank's first (chunk 0, which built) or not."""
+        self.build_s, self.build_steps = 0.0, set()
+        self.drain_s, self.drain_n = [0.0, 0.0], [0, 0]
+        self.last_chunk = None
+
+    def record_drain(self, seconds: float):
+        first = 0 if self.last_chunk == 0 else 1
+        self.drain_s[first] += seconds
+        self.drain_n[first] += 1
 
     def describe(self) -> str:
         return (f"steps {min(self.steps)}-{max(self.steps)} ({len(self.steps)}) run P={WIDTH} "
                 f"({EXACT_IDS} exact incl. <copy> + {TAIL_IDS} weighted tail) per {CHUNK_ROWS}-row chunk, "
-                f"{self.rank_rows // CHUNK_ROWS} chunks per virtual rank, {VIRTUAL_WORLD} virtual ranks")
+                f"{self.rank_rows // CHUNK_ROWS} chunks per virtual rank, {VIRTUAL_WORLD} virtual ranks, "
+                f"fast_order={'on' if self.fast_order else 'off'}")
 
     def summary(self) -> str:
+        steps = max(1, len(self.build_steps))
+        drain = " ".join(f"{name} {1000 * s:.1f} ms / {n} ({1000 * s / max(1, n):.2f} ms each)"
+                         for name, s, n in zip(("chunk0", "other"), self.drain_s, self.drain_n))
         return (f"served={self.served} stratified microbatch sets; chunks with a grown exact part "
-                f"{sum(b.grown_chunks for b in self.builders)}")
+                f"{sum(b.grown_chunks for b in self.builders)}; fast_order={'on' if self.fast_order else 'off'} "
+                f"build {1000 * self.build_s:.1f} ms total, {1000 * self.build_s / steps:.2f} ms per stratified step "
+                f"({len(self.build_steps)} steps); drain-wait {drain}")
 
     def reset(self):
         for builder in self.builders:
             builder.reset()
         self.step = None
         self.served = 0
+        self.reset_timers()
 
     def start_step(self, step: int, targets: list[np.ndarray], prefix_table: np.ndarray | None, sampled: bool):
         """Before a step's first microbatch: its microbatches' targets, in order. A sampled step that is not
@@ -222,10 +263,14 @@ class PortableStratified:
         self.next_microbatch += 1
         assert np.array_equal(targets, self.targets[m]), "microbatches prepared out of order"
         rank, chunk = divmod(m, self.per_rank)
+        self.last_chunk = chunk
         if chunk == 0:
+            t0 = time.perf_counter()
             rank_targets = self._rank_targets(rank)
             self.rank_sets = self.builders[rank].build(rank_targets, self.prefix_table)
             self.builders[rank].observe(rank_targets)  # after the build: a step's ranking is the targets before it
+            self.build_s += time.perf_counter() - t0
+            self.build_steps.add(step)
         candidates, target_pos, prefix_pos, col_logw = self.rank_sets
         self.served += 1
         cols, rows = slice(chunk * WIDTH, (chunk + 1) * WIDTH), slice(chunk * CHUNK_ROWS, (chunk + 1) * CHUNK_ROWS)

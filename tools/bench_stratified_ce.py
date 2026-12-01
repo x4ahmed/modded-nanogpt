@@ -12,7 +12,8 @@ the trainer's own kernels and calls:
     ce        the fused CPLM CE kernel, forward + logit gradient
     dx_gemm   dX = grad @ W (sampled_head.ce_backward's)
     dw        the sampled dW (nanogpt::sampled_head_wg) + sampled_densify into [D, V]
-    host      the host set build per microbatch (CandidateBuilder, or the 8 virtual ranks' stratified builds) / 24
+    host      the host set build per microbatch (CandidateBuilder, or the 8 virtual ranks' stratified builds) / 24;
+              the stratified build both with the full class sort and with RTX_STRATIFIED_FAST_ORDER's top-WIDTH prefix
 Configs:
     A  P=24576, #414's LUT CPLM kernel (pr-baseline on these steps)
     E  P=24576, #414's plain CPLM kernel (the LUT kernel's own speedup)
@@ -150,21 +151,30 @@ def main():
     builder = CandidateBuilder(VOCAB, 24576, ROWS)
     builder.reset(rank=0, world_size=1)
     record_counts = [24576] * 2
-    stratified = PortableStratified(record_counts, [ROWS * 3, ROWS * 3], VOCAB, ROWS)
-    for rank_builder in stratified.builders:
-        rank_builder.observe(np.concatenate(step_targets))  # a warm ranking, as mid-run
+    stratified = PortableStratified(record_counts, [ROWS * 3, ROWS * 3], VOCAB, ROWS, fast_order=False)
+    stratified_fast = PortableStratified(record_counts, [ROWS * 3, ROWS * 3], VOCAB, ROWS, fast_order=True)
+    for mapped in (stratified, stratified_fast):
+        for rank_builder in mapped.builders:
+            rank_builder.observe(np.concatenate(step_targets))  # a warm ranking, as mid-run
     sets = {}
 
     def build_record():
         for t in step_targets:
             builder.build(24576, t, None)
 
-    def build_stratified():
-        stratified.start_step(0, step_targets, None, sampled=True)
-        sets["stratified"] = [tuple(np.copy(a) if a is not None else None for a in stratified.next_set(0, t))
-                              for t in step_targets]
-    host = {"record": host_ms(build_record, max(3, args.iters // 6)) / PER_STEP,
-            "stratified": host_ms(build_stratified, max(3, args.iters // 6)) / PER_STEP}
+    def build_stratified(mapped=stratified, key="stratified"):
+        mapped.start_step(0, step_targets, None, sampled=True)
+        sets[key] = [tuple(np.copy(a) if a is not None else None for a in mapped.next_set(0, t)) for t in step_targets]
+    rounds = max(3, args.iters // 6)
+    host = {"record": host_ms(build_record, rounds) / PER_STEP,
+            "stratified": host_ms(build_stratified, rounds) / PER_STEP,
+            "fast": host_ms(lambda: build_stratified(stratified_fast, "fast"), rounds) / PER_STEP}
+    # Both builders saw the same targets the same number of times: their last step's sets must be byte-identical.
+    same = all(np.array_equal(a, b) for x, y in zip(sets["stratified"], sets["fast"]) for a, b in zip(x, y)
+               if a is not None)
+    print(f"BENCH host set build per microbatch: record {host['record']:.3f} ms, stratified full sort "
+          f"{host['stratified']:.3f} ms, stratified fast order {host['fast']:.3f} ms "
+          f"({host['fast'] / host['stratified']:.2f}x); fast-order sets identical: {same}", flush=True)
     record_set = tuple(np.copy(a) for a in builder.build(24576, step_targets[0], None)[:2])
     strat_set = sets["stratified"][0]
 
@@ -270,9 +280,10 @@ def main():
                         dx_gemm=cuda_ms(two_dx, args.iters), dw=results["B"]["dw"], host=results["B"]["host"])
     ce_parts = (cuda_ms(ce_e, args.iters), cuda_ms(ce_t, args.iters))
 
+    results["F"] = dict(results["B"], host=host["fast"])
     configs = [("A", "P=24576 LUT CPLM (#414, pr-baseline)"), ("E", "P=24576 plain CPLM"),
-               ("B", "P=8192 plain weighted (pr-vocab-prune)"), ("C", "P=8192 LUT unweighted (ceiling)"),
-               ("D", "6144 LUT + 2048 weighted (estimate)")]
+               ("B", "P=8192 plain weighted (pr-vocab-prune)"), ("F", "B with RTX_STRATIFIED_FAST_ORDER=1 host"),
+               ("C", "P=8192 LUT unweighted (ceiling)"), ("D", "6144 LUT + 2048 weighted (estimate)")]
     print("\nBENCH ms per 16384-row microbatch (x24 = per step of the window)", flush=True)
     for line in format_table(results, configs):
         print("BENCH " + line, flush=True)
@@ -288,6 +299,9 @@ def main():
                       ("option 1 ceiling (LUT at 8192, no tail kernel)", "C")):
         per_step = (total["B"] - total[key]) * PER_STEP
         print(f"BENCH {name}: {per_step:.1f} ms/step, {per_step * WINDOW_STEPS / 1000:.2f} s over {WINDOW_STEPS} steps")
+    per_step = (total["B"] - total["F"]) * PER_STEP
+    print(f"BENCH fast order saving vs current candidate (host only, if the host is on the critical path): "
+          f"{per_step:.1f} ms/step, {per_step * WINDOW_STEPS / 1000:.2f} s over {WINDOW_STEPS} steps", flush=True)
     print("BENCH_DONE", flush=True)
 
 

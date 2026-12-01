@@ -168,6 +168,71 @@ class BuilderTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# RTX_STRATIFIED_FAST_ORDER: the top-WIDTH prefix of the class order, byte-identical sets
+
+
+class FastOrderTests(unittest.TestCase):
+    def pair(self, rank=0):
+        return (strat.StratifiedBuilder(V, 3 * strat.CHUNK_ROWS, rank, fast_order=False),
+                strat.StratifiedBuilder(V, 3 * strat.CHUNK_ROWS, rank, fast_order=True))
+
+    def assert_same(self, old, fast, targets, prefix_table):
+        a = [None if x is None else x.copy() for x in old.build(targets, prefix_table)]
+        b = [None if x is None else x.copy() for x in fast.build(targets, prefix_table)]
+        for x, y in zip(a, b):
+            self.assertTrue((x is None and y is None) or np.array_equal(x, y))
+        old.observe(targets)
+        fast.observe(targets)
+        np.testing.assert_array_equal(old.counts, fast.counts)
+        self.assertEqual(old.rng.bit_generator.state, fast.rng.bit_generator.state)
+        self.assertEqual(old.grown_chunks, fast.grown_chunks)
+
+    def test_prefix_is_the_full_stable_order(self):
+        rng = np.random.default_rng(1)
+        for counts in (rng.zipf(1.2, V).astype(np.int64), rng.integers(0, 3, V), np.zeros(V, np.int64),
+                       np.full(V, 5, np.int64), np.r_[np.zeros(V - 100, np.int64), np.arange(100)]):
+            full = np.argsort(-counts, kind="stable")
+            fast = strat.rank_order(counts, fast=True)
+            self.assertGreaterEqual(fast.size, strat.WIDTH)
+            np.testing.assert_array_equal(fast, full[:fast.size])
+            np.testing.assert_array_equal(strat.rank_order(counts, fast=False), full)
+
+    def test_300_consecutive_builds_per_rank_are_byte_identical(self):
+        rng = np.random.default_rng(2)
+        prefix_table = np.full(V, -1, dtype=np.int64)
+        ids = rng.choice(REAL_V, size=20000, replace=False)
+        prefix_table[ids] = rng.integers(0, REAL_V, size=ids.size)
+        for rank in (0, 5):
+            old, fast = self.pair(rank)
+            for i in range(300):
+                targets = zipf_targets(rng, 3 * strat.CHUNK_ROWS)
+                self.assert_same(old, fast, targets, prefix_table if i % 3 else None)
+
+    def test_tie_heavy_counts_and_a_grown_exact_part(self):
+        rng = np.random.default_rng(3)
+        old, fast = self.pair()
+        targets = zipf_targets(rng, strat.CHUNK_ROWS)
+        self.assert_same(old, fast, targets, None)                     # all-zero counts: the first build of a run
+        for counts in (rng.integers(0, 3, V), np.full(V, 7, np.int64)):  # values 0-2, all equal
+            old.counts[:], fast.counts[:] = counts, counts
+            self.assert_same(old, fast, zipf_targets(rng, strat.CHUNK_ROWS), None)
+        grown = np.arange(strat.CHUNK_ROWS, dtype=np.int64) % 7000       # > 6144 distinct targets
+        self.assert_same(old, fast, grown, None)
+        self.assertGreater(fast.grown_chunks, 0)
+
+    def test_knob_default_is_off_and_reaches_the_builders(self):
+        self.assertIn('os.environ.get("RTX_STRATIFIED_FAST_ORDER", "0")', source("track_1_short/portable/config.py"))
+        _, counts = record_counts()
+        s = schedule()
+        rows = [s.lookup(i)[0].batch_size // 8 for i in range(s.total_steps)]
+        self.assertFalse(any(b.fast_order for b in strat.PortableStratified(counts, rows, V, strat.CHUNK_ROWS).builders))
+        mapped = strat.PortableStratified(counts, rows, V, strat.CHUNK_ROWS, fast_order=True)
+        self.assertTrue(all(b.fast_order for b in mapped.builders))
+        self.assertIn("fast_order=on", mapped.describe())
+        self.assertIn("fast_order=on", mapped.summary())
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 # Mapping onto #414's schedule and the 8 virtual ranks
 
 
@@ -287,6 +352,9 @@ class SampledWiringTests(unittest.TestCase):
             self.assertEqual(int((loss.col_logw != 0).sum()), strat.TAIL_IDS)
             self.assertTrue(torch.equal(loss.rows.view(torch.uint8), lm_head.T.contiguous().view(torch.uint8)[cand]))
         self.assertEqual(sampled.stratified.served, 24)
+        self.assertEqual(sampled.stratified.drain_n, [8, 16])  # the first pageable copy timed: 8 rank-first microbatches
+        self.assertEqual(len(sampled.stratified.build_steps), 1)
+        self.assertIn("fast_order=off", sampled.stratified.summary())
         loss = sampled.prepare(700, batches[0].targets_cpu, lm_head)  # other sampled steps: #414's own sets
         self.assertNotIsInstance(loss, mod.WeightedSampledLoss)
         self.assertEqual(loss.rows.shape[0], 14336)
