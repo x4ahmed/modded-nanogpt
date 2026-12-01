@@ -61,3 +61,23 @@ step_graphs.py / train_gpt.py, pool_statistics regexes vs the printed lines and 
 - Whether the prep-thread build (~3 ms per step on the port's CPU) stays hidden on the node: read the wait in the
   `run served=` line.
 - Forecast (researcher, from the port): about -0.11 to -0.28 s, loss ~+0 to +0.3 mnat; 18 + 9 pool.
+
+## Result on 8xH100 (Nebius, 2026-12-01) and decision
+
+| run | train_time | val_loss |
+|---|---|---|
+| smoke (3248aac) | 29.629 s | 3.2785 |
+| pool leg 1, this branch | 29.626 s | 3.2781 |
+| pool leg 2, #414 (5df6c16), same node | 29.683 s | 3.2766 |
+| smoke2 (e4c977d) | 29.644 s | 3.2800 |
+
+- **Changed:** #403's stratified sets, 13,184 wide (11,136 exact + 2,048 tail), on #414's steps 845-969.
+- **Result:** -57 ms against #414 on the same node, all of it inside the window: about 0.45 ms per
+  stratified step (forecast 1.4-2.2). Blocks of 25 steps: before -3 ms, 850-949 -46 ms, 950-974 -9 ms,
+  after -10 ms. Loss within one-run noise.
+- **Likely reason:** on the GPU. The host build costs 3.35 ms of numpy per step and runs ahead of the
+  device (36 ms of each "build" is the pinned slot waiting for the GPU), so building two steps ahead
+  (e4c977d) changed nothing. Unmeasured suspects: #414's LUT CE kernel much faster than the plain
+  weighted kernel on Hopper (equal on the RTX 5090), and the per-chunk overhead (3 row gathers, 3x the
+  GEMMs and CE launches, the sampled dW per chunk).
+- **Decision (user, 2026-12-01):** stop the #403-on-#414 line; no microbenchmark, no pool.
