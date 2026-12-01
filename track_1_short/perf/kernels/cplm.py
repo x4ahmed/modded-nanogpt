@@ -48,6 +48,8 @@ from track_1_short.perf.kernels.cross_entropy import (
     _ce_lut_minb,
 )
 from track_1_short.perf.kernels.sampled_cross_entropy import sampled_densify
+from track_1_short.perf.kernels.stratified_cplm import StratifiedCPLMCrossEntropy
+from track_1_short.sampled_softmax import ChunkedSampledLoss
 
 COPY_BLOCK = 2048      # training copy band: one to two blocks (queries of block b see key blocks b-1 and b)
 
@@ -621,6 +623,14 @@ def cplm_loss(m, x, input_seq, target_seq, seqlens, mtp_weights, prefix_weight, 
     block = COPY_BLOCK if m.training else m.copy_eval_block
     p_copy, a_sink = copy_sink_probs(q, k, m.copy_k_sink, input_seq, target_seq, seqlens, block)
     if m.training:
+        if isinstance(sampled_loss, ChunkedSampledLoss):
+            # STRATIFIED_SOFTMAX (PR #403): one set of exact ids + a weighted tail per 16384-row chunk, column log
+            # weights in the plain CPLM kernel (perf/kernels/stratified_cplm.py); <copy> is exact in every chunk's set.
+            n = target_seq.size(0)
+            return StratifiedCPLMCrossEntropy.apply(
+                xf, mtp_weights, sampled_loss.target_pos[:n], sampled_loss.prefix_pos[:n], prefix_weight,
+                m.lm_head.weight, sampled_loss.col_logw, m.lm_head.x_s, m.lm_head.w_s, m.lm_head.grad_s, p_copy, a_sink,
+                *sampled_loss.slabs)
         if sampled_loss is not None:
             # <copy> is forced into the candidate set (CandidateBuilder.build); its position in C is vocab_pos[<copy>],
             # refilled by SampledSoftmax.gather

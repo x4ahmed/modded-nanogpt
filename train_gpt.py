@@ -97,7 +97,7 @@ from track_1_short.perf.cuda_graphs.fp8_refresh_graphs import Fp8RefreshGraphs
 from track_1_short.perf.cuda_graphs.optimizer_graphs import AnvilBankGraphs, assert_banks_alias_live_state
 from track_1_short.perf.cuda_graphs.step_graphs import StepGraphs
 from track_1_short.perf.deferred_gathers import DEFERRED_LABELS, DeferredGathers
-from track_1_short.perf.kernels import cplm, mlp_g3, moe_mlp, sampled_head
+from track_1_short.perf.kernels import cplm, mlp_g3, moe_mlp, sampled_head, stratified_cplm
 from track_1_short.perf.kernels.cross_entropy import (
     CE_KERNEL_VOCAB_SIZE,
     ce_fwd_bwd_kernel,
@@ -273,6 +273,15 @@ def main():
         rank=env.rank, world_size=env.world_size, device=env.device,
     )
     print0(f"sampled softmax: P by step change {[(s, sampled_softmax.counts[s]) for s in [0, *sampled_softmax.count_change_steps()]]}")
+    if sampled_softmax.stratified is not None:
+        # PR #403's stratified sets (track_1_short/stratified_softmax.py): the column-weighted CPLM CE kernel (nvrtc,
+        # untimed) and its self-check on this rank's GPU, before anything runs on it.
+        stratified_cplm.init()
+        problem = stratified_cplm.check_weighted_kernel()
+        assert problem is None, f"[stratified] {problem}"
+    print0(f"STRATIFIED_SOFTMAX {sampled_softmax.describe()}"
+           + ("; weighted CPLM CE kernel self-check passed (zero weights == #414's plain kernel byte for byte, "
+              "weighted tail == fp64 loss and gradient)" if sampled_softmax.stratified is not None else ""), console=True)
     sampled_head.init(env.device, env.rank)  # the sampled lm_head dW's counter, one per rank
     print0(f"[sampled-head] dW of the LM head sampled 1 row in {sampled_head.GROUP} (positive part) at >= "
            f"{sampled_head.MIN_ROWS} rows; negative part, <copy> and dX exact (PR #371/#382)", console=True)
@@ -546,6 +555,8 @@ def main():
         hellaswag.evaluate(model=model, schedule_cfg=training_manager.get_forward_args(),
                            seq_len=val_tokens_per_rank, get_bigram_hash=ngram_cache_slots, print0=print0)
 
+    if sampled_softmax.stratified is not None:
+        print0(f"STRATIFIED_SOFTMAX run {sampled_softmax.stratified_summary()}", console=True)
     print0(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
            f"reserved: {torch.cuda.max_memory_reserved() // 1024 // 1024} MiB", console=True)
     dist.destroy_process_group()
