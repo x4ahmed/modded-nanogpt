@@ -35,15 +35,34 @@ import numpy as np
 from torch import Tensor
 
 from track_1_short.config import COPY_TOKEN_ID
-from track_1_short.portable.config import STRATIFIED_FAST_ORDER, VIRTUAL_WORLD
+from track_1_short.portable.config import STRATIFIED_EXACT_IDS, STRATIFIED_FAST_ORDER, VIRTUAL_WORLD
 from track_1_short.sampled_softmax import SampledLoss
 
 # The record candidate count these sets replace (sampled_softmax.CANDIDATES_BY_STAGE: stage 2's last third).
 REPLACED_COUNT = 24576
-EXACT_IDS = 6144
+RECORD_WIDTHS = (10240, 14336, 24576)  # the record's own candidate counts: a stratified width must differ from them
+DEFAULT_EXACT_IDS = 6144               # PR #403's
 TAIL_IDS = 2048
-WIDTH = EXACT_IDS + TAIL_IDS  # 8192: a legal CE kernel width (a multiple of 256 * 8)
+SM120_SHARED_MEMORY = 101376           # bytes per block on the RTX 5090
 CHUNK_ROWS = 16384
+
+
+def width_of(exact_ids: int) -> int:
+    """The set width for `exact_ids` exact columns (RTX_STRATIFIED_EXACT_IDS) plus the tail, checked: at least PR
+    #403's exact part, whole 128-column blocks, narrower than the set it replaces and none of the record's widths (each P
+    is its own compiled graph and loss_inputs slot), and the plain CE kernel's fp16 row (2 B per column, plus its
+    statics) inside SM120's shared memory."""
+    width = exact_ids + TAIL_IDS
+    assert exact_ids >= DEFAULT_EXACT_IDS, f"RTX_STRATIFIED_EXACT_IDS={exact_ids} < {DEFAULT_EXACT_IDS}"
+    assert width % 128 == 0, f"width {width} is not a whole number of 128-column blocks"
+    assert width < REPLACED_COUNT, f"width {width} is not narrower than the replaced {REPLACED_COUNT}"
+    assert width not in RECORD_WIDTHS, f"width {width} is a record candidate count {RECORD_WIDTHS}"
+    assert 2 * width + 1024 <= SM120_SHARED_MEMORY, f"width {width}: the CE kernel's row does not fit SM120"
+    return width
+
+
+EXACT_IDS = STRATIFIED_EXACT_IDS
+WIDTH = width_of(EXACT_IDS)  # 8192 by default: a legal CE kernel width (a multiple of 8)
 # A chunk with more distinct targets than EXACT_IDS grows its exact part and shrinks its tail (still
 # unbiased); the tail never goes below this.
 MIN_TAIL_IDS = 256
@@ -51,10 +70,10 @@ MIN_TAIL_IDS = 256
 TAIL_SEED = 20011
 
 
-def stratified_counts(record_counts: list[int]) -> list[int]:
-    """The run's candidate count per step: WIDTH where the record's is REPLACED_COUNT."""
-    assert WIDTH not in record_counts, f"{WIDTH} is already a record candidate count"
-    return [WIDTH if count == REPLACED_COUNT else count for count in record_counts]
+def stratified_counts(record_counts: list[int], width: int = WIDTH) -> list[int]:
+    """The run's candidate count per step: `width` where the record's is REPLACED_COUNT."""
+    assert width not in record_counts, f"{width} is already a record candidate count"
+    return [width if count == REPLACED_COUNT else count for count in record_counts]
 
 
 def weighted_kernel_source(source: str) -> str:
@@ -84,16 +103,16 @@ def weighted_kernel_source(source: str) -> str:
     return source
 
 
-def rank_order(counts: np.ndarray, fast: bool) -> np.ndarray:
+def rank_order(counts: np.ndarray, fast: bool, width: int = WIDTH) -> np.ndarray:
     """Classes by count, most frequent first, ties by id: np.argsort(-counts, kind="stable"), or with `fast` an exact
     prefix of it (RTX_STRATIFIED_FAST_ORDER): every class whose count reaches the WIDTH-th largest, sorted the same way.
     All ties at that count are in, so it is the full order's first len(prefix) >= WIDTH entries; the fill never reads
     past WIDTH (it needs num_exact <= WIDTH - MIN_TAIL_IDS ids, the targets among them). An all-equal count makes the
     prefix the whole vocabulary (correct, just no faster)."""
     V = counts.shape[0]
-    if not fast or V <= WIDTH:
+    if not fast or V <= width:
         return np.argsort(-counts, kind="stable")
-    kth = np.partition(counts, V - WIDTH)[V - WIDTH]
+    kth = np.partition(counts, V - width)[V - width]
     head = np.flatnonzero(counts >= kth)
     return head[np.argsort(-counts[head], kind="stable")]
 
@@ -102,11 +121,14 @@ class StratifiedBuilder:
     """Host build of one rank's stratified sets (PR #403's, plus <copy> in the exact part). Scratch is reused, so one
     build runs at a time."""
 
-    def __init__(self, vocab_size: int, max_rows: int, rank: int, fast_order: bool = False):
+    def __init__(self, vocab_size: int, max_rows: int, rank: int, fast_order: bool = False,
+                 exact_ids: int = EXACT_IDS):
         assert max_rows % CHUNK_ROWS == 0 and COPY_TOKEN_ID < vocab_size
         self.vocab_size = V = vocab_size
         self.rank = rank
         self.fast_order = fast_order
+        self.exact_ids, self.width = exact_ids, width_of(exact_ids)
+        WIDTH = self.width
         max_chunks = max_rows // CHUNK_ROWS
         self.counts = np.zeros(V, dtype=np.int64)       # this rank's targets so far: the ranking's data
         self.mark = np.zeros(V + 1, dtype=bool)         # the chunk's exact part
@@ -123,7 +145,7 @@ class StratifiedBuilder:
     def reset(self):
         self.counts.fill(0)
         self.rng = np.random.Generator(np.random.PCG64([TAIL_SEED, self.rank]))
-        self.grown_chunks = 0  # chunks whose distinct targets (and <copy>) exceeded EXACT_IDS
+        self.grown_chunks = 0  # chunks whose distinct targets (and <copy>) exceeded the exact part
 
     def observe(self, targets: np.ndarray):
         """Count a step's targets. Called for every sampled step, after its set is built."""
@@ -138,11 +160,12 @@ class StratifiedBuilder:
         prefix_pos is None when there is no prefix table yet (warmup).
         """
         V, mark, is_tail, pos = self.vocab_size, self.mark, self.is_tail, self.pos
+        WIDTH, EXACT_IDS = self.width, self.exact_ids
         T = targets.shape[0]
         assert T % CHUNK_ROWS == 0, f"{T} rows is not a whole number of {CHUNK_ROWS}-row chunks"
         chunks = T // CHUNK_ROWS
         # Classes by how often this rank has seen them as targets, most frequent first (before this step).
-        order = rank_order(self.counts, self.fast_order)
+        order = rank_order(self.counts, self.fast_order, WIDTH)
         for k in range(chunks):
             rows = slice(k * CHUNK_ROWS, (k + 1) * CHUNK_ROWS)
             cols = slice(k * WIDTH, (k + 1) * WIDTH)
@@ -188,17 +211,19 @@ class PortableStratified:
     """The 8 virtual ranks' builders and the step's sets, handed out one microbatch (= one chunk) at a time."""
 
     def __init__(self, record_counts: list[int], step_rows: list[int], vocab_size: int, microbatch_rows: int,
-                 fast_order: bool = STRATIFIED_FAST_ORDER):
+                 fast_order: bool = STRATIFIED_FAST_ORDER, exact_ids: int = EXACT_IDS):
         """record_counts: the record's candidate count per step; step_rows: the record's rows per rank per step."""
         assert microbatch_rows == CHUNK_ROWS, f"a microbatch must be one {CHUNK_ROWS}-row chunk, not {microbatch_rows}"
-        self.counts = stratified_counts(record_counts)
+        self.exact_ids, self.width, self.vocab_size = exact_ids, width_of(exact_ids), vocab_size
+        self.counts = stratified_counts(record_counts, self.width)
         self.steps = frozenset(s for s in range(len(step_rows)) if self.counts[s] != record_counts[s])
         rank_rows = {step_rows[s] for s in self.steps}
         assert len(rank_rows) == 1 and all(r % CHUNK_ROWS == 0 for r in rank_rows), \
             f"stratified steps need one rank batch size, a multiple of {CHUNK_ROWS} rows: {rank_rows}"
         self.rank_rows = rank_rows.pop()
         self.fast_order = fast_order
-        self.builders = [StratifiedBuilder(vocab_size, self.rank_rows, rank, fast_order) for rank in range(VIRTUAL_WORLD)]
+        self.builders = [StratifiedBuilder(vocab_size, self.rank_rows, rank, fast_order, exact_ids)
+                         for rank in range(VIRTUAL_WORLD)]
         self.step = None
         self.served = 0  # microbatches that took a stratified set since the last reset
         self.reset_timers()
@@ -217,8 +242,10 @@ class PortableStratified:
         self.drain_n[first] += 1
 
     def describe(self) -> str:
-        return (f"steps {min(self.steps)}-{max(self.steps)} ({len(self.steps)}) run P={WIDTH} "
-                f"({EXACT_IDS} exact incl. <copy> + {TAIL_IDS} weighted tail) per {CHUNK_ROWS}-row chunk, "
+        # The nominal tail weight only off the default, so the default's line is unchanged.
+        w = "" if self.exact_ids == DEFAULT_EXACT_IDS else f", w={(self.vocab_size - self.exact_ids) / TAIL_IDS:.2f}"
+        return (f"steps {min(self.steps)}-{max(self.steps)} ({len(self.steps)}) run P={self.width} "
+                f"({self.exact_ids} exact incl. <copy> + {TAIL_IDS} weighted tail{w}) per {CHUNK_ROWS}-row chunk, "
                 f"{self.rank_rows // CHUNK_ROWS} chunks per virtual rank, {VIRTUAL_WORLD} virtual ranks, "
                 f"fast_order={'on' if self.fast_order else 'off'}")
 
@@ -273,5 +300,6 @@ class PortableStratified:
             self.build_steps.add(step)
         candidates, target_pos, prefix_pos, col_logw = self.rank_sets
         self.served += 1
-        cols, rows = slice(chunk * WIDTH, (chunk + 1) * WIDTH), slice(chunk * CHUNK_ROWS, (chunk + 1) * CHUNK_ROWS)
+        W = self.width
+        cols, rows = slice(chunk * W, (chunk + 1) * W), slice(chunk * CHUNK_ROWS, (chunk + 1) * CHUNK_ROWS)
         return candidates[cols], target_pos[rows], None if prefix_pos is None else prefix_pos[rows], col_logw[cols]

@@ -35,9 +35,10 @@ class Tee:
 
 def configure(args):
     # Stale debug flags must not turn this into a different execution path. This branch's knob stays:
-    # RTX_STRATIFIED_SOFTMAX and RTX_STRATIFIED_FAST_ORDER (pr-vocab-prune) check the stratified path, which the warmup
+    # RTX_STRATIFIED_SOFTMAX, _FAST_ORDER and _EXACT_IDS (pr-vocab-prune) check the stratified path, which the warmup
     # visits.
-    stratified = {k: v for k, v in os.environ.items() if k in ("RTX_STRATIFIED_SOFTMAX", "RTX_STRATIFIED_FAST_ORDER")}
+    stratified = {k: v for k, v in os.environ.items()
+                  if k in ("RTX_STRATIFIED_SOFTMAX", "RTX_STRATIFIED_FAST_ORDER", "RTX_STRATIFIED_EXACT_IDS")}
     for key in list(os.environ):
         if key.startswith("RTX_"):
             del os.environ[key]

@@ -233,6 +233,90 @@ class FastOrderTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# RTX_STRATIFIED_EXACT_IDS: a wider exact part (the 13,184-wide variant: 11136 exact + 2048 tail)
+
+
+class ExactIdsTests(unittest.TestCase):
+    X = 11136
+
+    def test_widths_are_checked(self):
+        self.assertEqual(strat.width_of(6144), 8192)
+        self.assertEqual(strat.width_of(self.X), 13184)
+        for bad in (5000, 6000, 12288, 22528, 6145):  # too few; 14336 and 24576 are record widths; not 128-aligned
+            with self.assertRaises(AssertionError, msg=bad):
+                strat.width_of(bad)
+
+    def test_sets_are_13184_wide_with_the_tail_weight(self):
+        rng = np.random.default_rng(11)
+        builder = strat.StratifiedBuilder(V, 3 * strat.CHUNK_ROWS, 0, exact_ids=self.X)
+        for _ in range(3):
+            builder.observe(zipf_targets(rng, strat.CHUNK_ROWS))
+        targets = zipf_targets(rng, 3 * strat.CHUNK_ROWS)
+        candidates, target_pos, _, col_logw = builder.build(targets, None)
+        self.assertEqual(candidates.shape, (3 * 13184,))
+        for k in range(3):
+            cand, logw = candidates[k * 13184:(k + 1) * 13184], col_logw[k * 13184:(k + 1) * 13184]
+            self.assertTrue(np.all(np.diff(cand) > 0))
+            self.assertEqual((int((logw == 0).sum()), int((logw != 0).sum())), (self.X, 2048))
+            self.assertTrue(np.allclose(logw[logw != 0], math.log((V - self.X) / 2048), rtol=1e-6))
+            rows = slice(k * strat.CHUNK_ROWS, (k + 1) * strat.CHUNK_ROWS)
+            np.testing.assert_array_equal(cand[target_pos[rows]], targets[rows])
+            self.assertTrue((logw[target_pos[rows]] == 0).all())
+            self.assertEqual(logw[np.searchsorted(cand, COPY_TOKEN_ID)], 0.0)
+        self.assertEqual(builder.grown_chunks, 0)
+        self.assertAlmostEqual((V - self.X) / 2048, 19.125)
+
+    def test_weighted_normalizer_is_unbiased(self):
+        rng = np.random.default_rng(12)
+        builder = strat.StratifiedBuilder(V, strat.CHUNK_ROWS, 0, exact_ids=self.X)
+        builder.observe(zipf_targets(rng, 8 * strat.CHUNK_ROWS))
+        targets = zipf_targets(rng, strat.CHUNK_ROWS)
+        mass = np.exp(rng.normal(0.0, 1.5, size=V))
+        estimates = [float((mass[c] * np.exp(w.astype(np.float64))).sum())
+                     for c, _, _, w in (builder.build(targets, None) for _ in range(400))]
+        self.assertAlmostEqual(np.mean(estimates) / mass.sum(), 1.0, delta=0.02)
+
+    def test_fast_order_is_byte_identical_at_the_new_width(self):
+        rng = np.random.default_rng(13)
+        old = strat.StratifiedBuilder(V, 3 * strat.CHUNK_ROWS, 2, fast_order=False, exact_ids=self.X)
+        fast = strat.StratifiedBuilder(V, 3 * strat.CHUNK_ROWS, 2, fast_order=True, exact_ids=self.X)
+        for _ in range(40):
+            targets = zipf_targets(rng, 3 * strat.CHUNK_ROWS)
+            for a, b in zip(old.build(targets, None), fast.build(targets, None)):
+                self.assertTrue((a is None and b is None) or np.array_equal(a, b))
+            old.observe(targets)
+            fast.observe(targets)
+            self.assertEqual(old.rng.bit_generator.state, fast.rng.bit_generator.state)
+
+    def test_only_845_969_change_and_the_proof_line(self):
+        _, counts = record_counts()
+        s = schedule()
+        rows = [s.lookup(i)[0].batch_size // 8 for i in range(s.total_steps)]
+        mapped = strat.PortableStratified(counts, rows, V, strat.CHUNK_ROWS, fast_order=False, exact_ids=self.X)
+        changed = [i for i, (a, b) in enumerate(zip(counts, mapped.counts)) if a != b]
+        self.assertEqual((changed[0], changed[-1], len(changed)), (845, 969, 125))
+        self.assertEqual({mapped.counts[i] for i in changed}, {13184})
+        self.assertIn("steps 845-969 (125) run P=13184 (11136 exact incl. <copy> + 2048 weighted tail, w=19.12) per "
+                      "16384-row chunk", mapped.describe())
+        self.assertTrue(mapped.describe().endswith("fast_order=off"))
+        default = strat.PortableStratified(counts, rows, V, strat.CHUNK_ROWS, fast_order=False)
+        self.assertIn("run P=8192 (6144 exact incl. <copy> + 2048 weighted tail) per", default.describe())  # unchanged
+
+    def test_the_knob_is_read_at_import(self):
+        import subprocess
+        code = ("import sys, types; stub = types.ModuleType('track_1_short.perf.kernels.transpose'); "
+                "stub.transpose_copy = None; sys.modules['track_1_short.perf.kernels.transpose'] = stub; "
+                "from track_1_short.portable import stratified_softmax as s; print(s.EXACT_IDS, s.WIDTH)")
+        run = lambda **env: subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True,
+                                           env={**os.environ, "PORTABLE": "1", **env})
+        self.assertEqual(run(RTX_STRATIFIED_SOFTMAX="1", RTX_STRATIFIED_EXACT_IDS="11136").stdout.split(),
+                         ["11136", "13184"])
+        self.assertEqual(run(RTX_STRATIFIED_SOFTMAX="0").stdout.split(), ["6144", "8192"])
+        self.assertNotEqual(run(RTX_STRATIFIED_SOFTMAX="0", RTX_STRATIFIED_EXACT_IDS="11136").returncode, 0)
+        self.assertNotEqual(run(RTX_STRATIFIED_SOFTMAX="1", RTX_STRATIFIED_EXACT_IDS="12288").returncode, 0)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 # Mapping onto #414's schedule and the 8 virtual ranks
 
 

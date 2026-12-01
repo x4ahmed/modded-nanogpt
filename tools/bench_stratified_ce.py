@@ -19,6 +19,8 @@ Configs:
     E  P=24576, #414's plain CPLM kernel (the LUT kernel's own speedup)
     B  P=8192 stratified, plain CPLM kernel + column weights (pr-vocab-prune now)
     C  P=8192, LUT CPLM kernel without weights (option 1's ceiling: the fastest kernel at this width)
+    G  P=13184 stratified (RTX_STRATIFIED_EXACT_IDS=11136: 11136 exact + 2048 tail), the weighted plain kernel
+       compiled at that width (its last load partial), host build with the full sort (fast-order host printed too)
     D  option 1 ESTIMATE: 6144 exact columns on the LUT kernel + 2048 tail columns on the weighted plain kernel, as two
        launches on two logit blocks (two logit GEMMs, two dX GEMMs + an add), dw as B. A LOWER BOUND: a correct
        option 1 also has to merge the two halves' normalizers (each kernel normalizes over its own columns), which no
@@ -114,12 +116,16 @@ def main():
     cplm.cplm_init([24576])
     stratified_ce.init()                                     # weighted plain kernel at 8192
     lut_8192, lut_6144 = cplm._compile_lut(8192), cplm._compile_lut(6144)
-    decls = f"\nconstexpr int VOCAB_SIZE = 2048;\nconstexpr int BLOCK_SIZE = {CE_KERNEL_BLOCK_SIZE};\n"
-    weighted_2048 = torch.cuda._compile_kernel(decls + cplm_source(weighted_kernel_source(CE_KERNEL_SOURCE)),
-                                               "cplm_ce_fwd_bwd_kernel", compute_capability="90",
-                                               cuda_include_dirs=CUDA_INCLUDE_DIRS,
-                                               nvcc_options=["-lineinfo", "--use_fast_math"])
-    weighted_2048.set_shared_memory_config(2048 * 2)
+    def weighted_kernel(width):
+        """stratified_ce.init's kernel (plain CPLM + column weights) at another width."""
+        decls = f"\nconstexpr int VOCAB_SIZE = {width};\nconstexpr int BLOCK_SIZE = {CE_KERNEL_BLOCK_SIZE};\n"
+        kernel = torch.cuda._compile_kernel(decls + cplm_source(weighted_kernel_source(CE_KERNEL_SOURCE)),
+                                            "cplm_ce_fwd_bwd_kernel", compute_capability="90",
+                                            cuda_include_dirs=CUDA_INCLUDE_DIRS,
+                                            nvcc_options=["-lineinfo", "--use_fast_math"])
+        kernel.set_shared_memory_config(width * 2)
+        return kernel
+    weighted_2048, weighted_13184 = weighted_kernel(2048), weighted_kernel(13184)
     sampled_head.init(dev, 0)
 
     # ---- targets: the first training shard's tokens (24 microbatches of one step), else a long-tailed draw
@@ -153,7 +159,9 @@ def main():
     record_counts = [24576] * 2
     stratified = PortableStratified(record_counts, [ROWS * 3, ROWS * 3], VOCAB, ROWS, fast_order=False)
     stratified_fast = PortableStratified(record_counts, [ROWS * 3, ROWS * 3], VOCAB, ROWS, fast_order=True)
-    for mapped in (stratified, stratified_fast):
+    wide = PortableStratified(record_counts, [ROWS * 3, ROWS * 3], VOCAB, ROWS, fast_order=False, exact_ids=11136)
+    wide_fast = PortableStratified(record_counts, [ROWS * 3, ROWS * 3], VOCAB, ROWS, fast_order=True, exact_ids=11136)
+    for mapped in (stratified, stratified_fast, wide, wide_fast):
         for rank_builder in mapped.builders:
             rank_builder.observe(np.concatenate(step_targets))  # a warm ranking, as mid-run
     sets = {}
@@ -168,13 +176,17 @@ def main():
     rounds = max(3, args.iters // 6)
     host = {"record": host_ms(build_record, rounds) / PER_STEP,
             "stratified": host_ms(build_stratified, rounds) / PER_STEP,
-            "fast": host_ms(lambda: build_stratified(stratified_fast, "fast"), rounds) / PER_STEP}
+            "fast": host_ms(lambda: build_stratified(stratified_fast, "fast"), rounds) / PER_STEP,
+            "wide": host_ms(lambda: build_stratified(wide, "wide"), rounds) / PER_STEP,
+            "wide_fast": host_ms(lambda: build_stratified(wide_fast, "wide_fast"), rounds) / PER_STEP}
     # Both builders saw the same targets the same number of times: their last step's sets must be byte-identical.
     same = all(np.array_equal(a, b) for x, y in zip(sets["stratified"], sets["fast"]) for a, b in zip(x, y)
                if a is not None)
     print(f"BENCH host set build per microbatch: record {host['record']:.3f} ms, stratified full sort "
           f"{host['stratified']:.3f} ms, stratified fast order {host['fast']:.3f} ms "
           f"({host['fast'] / host['stratified']:.2f}x); fast-order sets identical: {same}", flush=True)
+    print(f"BENCH host set build per microbatch at P=13184 (EXACT_IDS=11136): full sort {host['wide']:.3f} ms, "
+          f"fast order {host['wide_fast']:.3f} ms", flush=True)
     record_set = tuple(np.copy(a) for a in builder.build(24576, step_targets[0], None)[:2])
     strat_set = sets["stratified"][0]
 
@@ -247,6 +259,10 @@ def main():
     bench("E", rec, cplm.CPLM_CE_KERNELS[24576], False)
     bench("B", strat, stratified_ce.KERNEL, False, strat["logw"], "stratified")
     bench("C", strat, lut_8192, True, None, "stratified")
+    wide_set = sets["wide"][0]
+    assert wide_set[0].shape == (13184,) and int((wide_set[3] == 0).sum()) == 11136
+    sg = device_set(wide_set[0], wide_set[1], wide_set[3])
+    bench("G", sg, weighted_13184, False, sg["logw"], "wide")
 
     # D: the exact 6144 columns and the 2048 tail columns as two blocks (an estimate, see the docstring)
     logw_np = strat_set[3]
@@ -283,7 +299,8 @@ def main():
     results["F"] = dict(results["B"], host=host["fast"])
     configs = [("A", "P=24576 LUT CPLM (#414, pr-baseline)"), ("E", "P=24576 plain CPLM"),
                ("B", "P=8192 plain weighted (pr-vocab-prune)"), ("F", "B with RTX_STRATIFIED_FAST_ORDER=1 host"),
-               ("C", "P=8192 LUT unweighted (ceiling)"), ("D", "6144 LUT + 2048 weighted (estimate)")]
+               ("C", "P=8192 LUT unweighted (ceiling)"), ("D", "6144 LUT + 2048 weighted (estimate)"),
+               ("G", "P=13184 plain weighted (EXACT_IDS=11136)")]
     print("\nBENCH ms per 16384-row microbatch (x24 = per step of the window)", flush=True)
     for line in format_table(results, configs):
         print("BENCH " + line, flush=True)
@@ -302,6 +319,15 @@ def main():
     per_step = (total["B"] - total["F"]) * PER_STEP
     print(f"BENCH fast order saving vs current candidate (host only, if the host is on the critical path): "
           f"{per_step:.1f} ms/step, {per_step * WINDOW_STEPS / 1000:.2f} s over {WINDOW_STEPS} steps", flush=True)
+    for name, t in (("GPU only", gpu), ("GPU + upload + host (full sort)", total)):
+        print(f"BENCH A - G ({name}): {t['A'] - t['G']:.3f} ms/microbatch = {(t['A'] - t['G']) * PER_STEP:.1f} ms/step, "
+              f"{(t['A'] - t['G']) * PER_STEP * WINDOW_STEPS / 1000:.2f} s over {WINDOW_STEPS} steps", flush=True)
+    g_fast = total["G"] - host["wide"] + host["wide_fast"]
+    print(f"BENCH A - G (GPU + upload + host, fast order): {(total['A'] - g_fast) * PER_STEP:.1f} ms/step", flush=True)
+    a_minus_g = (gpu["A"] - gpu["G"]) * PER_STEP
+    ok = 2.6 <= gpu["G"] <= 3.2 and a_minus_g >= 45
+    print(f"BENCH G gate: gpu={gpu['G']:.3f} ms/microbatch (2.6-3.2) A-G gpu-only={a_minus_g:.1f} ms/step (>= 45) -> "
+          f"{'PASS' if ok else 'FAIL'}", flush=True)
     print("BENCH_DONE", flush=True)
 
 

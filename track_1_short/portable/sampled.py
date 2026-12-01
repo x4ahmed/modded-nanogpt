@@ -22,7 +22,7 @@ from torch import Tensor
 
 from track_1_short.perf.kernels.transpose import transpose_copy
 from track_1_short.portable.config import STRATIFIED_SOFTMAX, VIRTUAL_WORLD
-from track_1_short.portable.stratified_softmax import WIDTH, PortableStratified, WeightedSampledLoss
+from track_1_short.portable.stratified_softmax import PortableStratified, WeightedSampledLoss
 from track_1_short.sampled_softmax import CandidateBuilder, SampledLoss, _stage_index, candidate_count_at
 from track_1_short.schedule import TrainingSchedule
 
@@ -56,11 +56,12 @@ class PortableSampledSoftmax:
         }
         if self.stratified is not None:
             # WIDTH appears only on the stratified steps: its sets carry column log weights.
-            self.loss_inputs[WIDTH] = WeightedSampledLoss(
-                rows=torch.zeros(WIDTH, model_dim, dtype=e4m3, device=device),
-                rows_t=torch.zeros(model_dim, WIDTH, dtype=e4m3, device=device),
+            W = self.stratified.width
+            self.loss_inputs[W] = WeightedSampledLoss(
+                rows=torch.zeros(W, model_dim, dtype=e4m3, device=device),
+                rows_t=torch.zeros(model_dim, W, dtype=e4m3, device=device),
                 target_pos=target_pos, prefix_pos=prefix_pos, vocab_pos=vocab_pos,
-                col_logw=torch.zeros(WIDTH, dtype=torch.float32, device=device))
+                col_logw=torch.zeros(W, dtype=torch.float32, device=device))
         self.reset()
 
     def reset(self):

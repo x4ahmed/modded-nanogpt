@@ -15,6 +15,8 @@ under PORTABLE and default to values sized for one 32 GB RTX 5090:
   RTX_MAX_STEPS          stop after this many optimizer steps (smoke tests); the run then validates.
   RTX_STRATIFIED_SOFTMAX 1 = PR #403's stratified sampled softmax on the widest sampled steps (portable/
                          stratified_softmax.py); 0 (default) = PR #414's own candidate sets on every step.
+  RTX_STRATIFIED_EXACT_IDS  exact ids per stratified set (default 6144, PR #403's); the set is that + 2048 weighted
+                         tail columns wide. Only with RTX_STRATIFIED_SOFTMAX=1 (checked in stratified_softmax.py).
   RTX_STRATIFIED_FAST_ORDER 1 = with RTX_STRATIFIED_SOFTMAX=1, the set build ranks only the top WIDTH classes (an
                          exact prefix of the full stable sort: byte-identical sets); 0 (default) = the full sort.
 """
@@ -35,6 +37,8 @@ MAX_STEPS = int(os.environ["RTX_MAX_STEPS"]) if os.environ.get("RTX_MAX_STEPS") 
 STRATIFIED_SOFTMAX = os.environ.get("RTX_STRATIFIED_SOFTMAX", "0")
 assert STRATIFIED_SOFTMAX in ("0", "1"), f"RTX_STRATIFIED_SOFTMAX must be 0 or 1, got {STRATIFIED_SOFTMAX!r}"
 STRATIFIED_SOFTMAX = STRATIFIED_SOFTMAX == "1"
+STRATIFIED_EXACT_IDS = int(os.environ.get("RTX_STRATIFIED_EXACT_IDS", "6144"))
+assert STRATIFIED_SOFTMAX or STRATIFIED_EXACT_IDS == 6144, "RTX_STRATIFIED_EXACT_IDS needs RTX_STRATIFIED_SOFTMAX=1"
 STRATIFIED_FAST_ORDER = os.environ.get("RTX_STRATIFIED_FAST_ORDER", "0")
 assert STRATIFIED_FAST_ORDER in ("0", "1"), f"RTX_STRATIFIED_FAST_ORDER must be 0 or 1, got {STRATIFIED_FAST_ORDER!r}"
 STRATIFIED_FAST_ORDER = STRATIFIED_FAST_ORDER == "1"
