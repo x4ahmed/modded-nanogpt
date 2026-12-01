@@ -32,6 +32,6 @@ fp64 reference.
   run #414's plain CPLM kernel (8192 wide) with the weights; #414's other steps keep the LUT kernels.
 
 ## Run
-`run_pair.py --candidate-env RTX_STRATIFIED_SOFTMAX=1` pairs pr-baseline (669e5d4) with this branch, 1049 updates.
+`run_pair.py --candidate-env RTX_STRATIFIED_SOFTMAX=1` pairs pr-baseline (4059ed7) with this branch, 1049 updates.
 Proof lines: `STRATIFIED_SOFTMAX on: steps 845-969 (125) ...`, `STRATIFIED_SOFTMAX warmup served=8 ...`,
 `STRATIFIED_SOFTMAX run served=3000 ...` (125 steps x 24 microbatches).

@@ -33,7 +33,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = "pr-baseline"
-BASELINE_COMMIT = "669e5d49dae323ed5857560af20c8459b4a185a0"  # pr-baseline: PR #414 ported to one RTX 5090
+BASELINE_COMMIT = "4059ed79a18a70504dc11059fb876284f5cf00d7"  # pr-baseline: PR #414 ported to one RTX 5090
 FULL_UPDATES = 1049
 FULL_SCHEDULED = 981  # NUM_SCHEDULED_ITERATIONS of the full run; the other 68 updates do not scale
 SCHEDULED = "NUM_SCHEDULED_ITERATIONS"
