@@ -3,6 +3,7 @@
 Run inside a one-RTX-5090 allocation (sbatch or tmux), from the checkout root:
     python -u tests/diagnose_pr414.py                 # all cases (~15-25 min)
     python -u tests/diagnose_pr414.py --cases eager   # a subset; --steps / --tokens to narrow further
+    python -u tests/diagnose_pr414.py --only moe      # ~2 min: only the MoE kernel check (no trainer, no model)
 
 It builds the production trainer exactly as train_gpt_rtx.py does (stopping before the warmup; the start-up kernel checks
 are reported instead of asserted), takes one training microbatch, and runs its forward + backward once per case from
@@ -137,6 +138,7 @@ def main():
     parser.add_argument("--tokens", type=int, default=16384)
     parser.add_argument("--steps", nargs="+", type=int, default=[300, 900, 1000, 1040],
                         help="steps of the 'stages' case (the others run step 0)")
+    parser.add_argument("--only", choices=["moe"], help="moe: only the start-up MoE kernel check, then exit")
     args = parser.parse_args()
     configure()
     os.chdir(ROOT)
@@ -144,6 +146,18 @@ def main():
     import torch
     print(f"DIAG_ENV device={torch.cuda.get_device_name(0)} torch={torch.__version__} cuda={torch.version.cuda} "
           f"cpus={len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count()}", flush=True)
+    if args.only == "moe":
+        from track_1_short.model.moe import MOE_EXPERTS, MOE_TOPK
+        from track_1_short.perf.kernels import moe_mlp
+        from track_1_short.portable.kernel_checks import check_moe_kernels
+        moe_mlp.prime_grouped_stage_cache(MOE_EXPERTS, MOE_TOPK, g3_k=768)
+        problem = check_moe_kernels()
+        print(f"DIAG case=moe_only status={'ok' if problem is None else 'FAIL'} result={problem} "
+              f"pointer_io={moe_mlp._pointer_io(torch.device('cuda'))} lrs_torch={sorted(moe_mlp.LRS_TORCH_FALLBACK)} "
+              f"mm_cublas={sorted(str(d) for d in moe_mlp.MM_TORCH_FALLBACK)} "
+              f"num_stages={dict(moe_mlp._glrs_stage_cache)}", flush=True)
+        print("DIAG_DONE", flush=True)
+        return
     summary = []
 
     def report(line):

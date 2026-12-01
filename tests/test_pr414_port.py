@@ -403,7 +403,7 @@ def fake_moe_kernels(broken_mm_dtype=None):
     for that A dtype unless it is in MM_TORCH_FALLBACK (what the 5090 did to the MoE dx)."""
     R = 128
     e4, e5 = torch.float8_e4m3fn, torch.float8_e5m2
-    fake = types.SimpleNamespace(BLOCK_M=R, MM_TORCH_FALLBACK=set())
+    fake = types.SimpleNamespace(BLOCK_M=R, MM_TORCH_FALLBACK=set(), LRS_TORCH_FALLBACK=set())
 
     def quant(t, fmt, scale):
         limit = 448.0 if fmt == e4 else 57344.0
@@ -531,17 +531,58 @@ class MoeKernelCheckTests(unittest.TestCase):
         want = want * (dequant[rows][:, None] * dq2)
         torch.testing.assert_close(out.float(), want, rtol=1e-2, atol=1e-2)
 
-    def test_a_broken_kernel_without_fallback_is_reported(self):
+    def test_a_broken_lrs_backward_moves_to_torch(self):
+        """What the 5090 did (669e5d4): the fused backward wrong, its row and transposed outputs disagreeing."""
         fake = fake_moe_kernels()
         good = fake.grouped_linear_relu_square
 
         def broken(*a, **k):
             out, out_t = good(*a, **k)
-            return out, out_t.flip(0)  # transposed layout no longer the transpose
+            if k["forward"] or False in fake.LRS_TORCH_FALLBACK:
+                return out, out_t
+            return out, out_t.flip(0)
         fake.grouped_linear_relu_square = broken
+        problem, lines = self.run_check(fake)
+        self.assertIsNone(problem, lines)
+        self.assertEqual(fake.LRS_TORCH_FALLBACK, {False})
+        self.assertTrue(any(l.startswith("[moe-check] lrs_backward FAIL") and "transposed_equal=False" in l for l in lines))
+        self.assertTrue(any(l.startswith("[moe-check] lrs_backward(torch) ok") for l in lines), lines)
+
+    def test_a_broken_kernel_without_fallback_is_reported(self):
+        fake = fake_moe_kernels()
+        good = fake.dx_combine
+        fake.dx_combine = lambda *a: good(*a) * 2
         problem, _ = self.run_check(fake)
-        self.assertIn("lrs_forward", problem)
-        self.assertIn("transposed_equal=False", problem)
+        self.assertIn("dx_combine", problem)
+
+    def test_the_torch_lrs_is_the_kernels_arithmetic(self):
+        """moe_mlp._grouped_lrs_torch (the fallback itself, on CPU) against the kernel's epilogue, both directions."""
+        ns = {"torch": torch, "BLOCK_M": 128, "E4M3": torch.float8_e4m3fn, "E5M2": torch.float8_e5m2}
+        for node in ast.parse(module_source("track_1_short/perf/kernels/moe_mlp.py")).body:
+            if isinstance(node, ast.FunctionDef) and node.name == "_grouped_lrs_torch":
+                exec(compile(ast.Module([node], []), "moe_mlp", "exec"), ns)
+        fake = fake_moe_kernels()
+        g = torch.Generator().manual_seed(4)
+        E, N, K = 3, 256, 128
+        tile_expert = torch.tensor([0, 2, 2, 1, 2], dtype=torch.int32)
+        a = (torch.randn(128 * 5, K, generator=g) * 4).to(torch.float8_e4m3fn)
+        b = (torch.randn(E * N, K, generator=g) * 4).to(torch.float8_e4m3fn)
+        dequant, dq2, ps = torch.tensor([0.01, 0.02, 0.005]), torch.tensor([0.0625]), torch.tensor([0.25])
+        amax_t, amax_f = torch.zeros(1), torch.zeros(1)
+        post, post_t = ns["_grouped_lrs_torch"](a, b, tile_expert, dequant, dq2, N, forward=True, post_scale=ps,
+                                                amax=amax_t)
+        want, _ = fake.grouped_linear_relu_square(a, b, tile_expert, dequant, dq2, N, forward=True, post_scale=ps,
+                                                  amax=amax_f)
+        self.assertLess(float((post.float() - want.float()).norm() / want.float().norm()), 2e-2)
+        self.assertTrue(torch.equal(post_t.view(torch.uint8), post.view(torch.uint8).T))
+        self.assertGreater(float(amax_t), 0)
+        grad = (torch.randn(128 * 5, K, generator=g)).to(torch.float8_e5m2)
+        ds = torch.tensor([2.0 ** -6])
+        dpre, _ = ns["_grouped_lrs_torch"](grad, b, tile_expert, dequant, dq2, N, forward=False, post_scale=ps,
+                                           amax=torch.zeros(1), aux=post, dpre_scale=ds)
+        want, _ = fake.grouped_linear_relu_square(grad, b, tile_expert, dequant, dq2, N, forward=False, post_scale=ps,
+                                                  amax=torch.zeros(1), aux=post, dpre_scale=ds)
+        self.assertLess(float((dpre.float() - want.float()).norm() / want.float().norm()), 2e-2)
 
 
 # ---------------------------------------------------------------------------------------------------------------------

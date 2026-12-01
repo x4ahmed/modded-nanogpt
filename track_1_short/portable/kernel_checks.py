@@ -132,7 +132,8 @@ def moe_kernel_report(experts: int = 8, hidden: int = 1024, dim: int = 768, toke
                                                     post_scale=post_scale, amax=amax)
     pre = (per_expert(x_f8, w1_f8, H) * dq_w1 * x_scale).bfloat16()
     post_ref = torch.relu(pre).square()
-    check("lrs_forward", post_f8.float(), quant(post_ref, e4, post_scale).float(), 5e-2, (post_f8, post_t))
+    check(f"lrs_forward{'(torch)' if True in mm.LRS_TORCH_FALLBACK else ''}", post_f8.float(),
+          quant(post_ref, e4, post_scale).float(), 5e-2, (post_f8, post_t))
 
     y = mm.grouped_mm(post_f8, w2_cols, tile_expert, w2s, post_scale, D)
     check(f"mm_forward_e4m3{'(cublas)' if e4 in mm.MM_TORCH_FALLBACK else ''}", y,
@@ -155,7 +156,8 @@ def moe_kernel_report(experts: int = 8, hidden: int = 1024, dim: int = 768, toke
                                                     dpre_scale=dpre_scale)
     acc = per_expert(g_f8, w2_f8, H) * dq_w2 * g_scale
     dpre_ref = (2.0 * acc * torch.sqrt(post_f8.float() * post_scale)).bfloat16()
-    check("lrs_backward", dpre_f8.float(), quant(dpre_ref, e5, dpre_scale).float(), 5e-2, (dpre_f8, dpre_t))
+    check(f"lrs_backward{'(torch)' if False in mm.LRS_TORCH_FALLBACK else ''}", dpre_f8.float(),
+          quant(dpre_ref, e5, dpre_scale).float(), 5e-2, (dpre_f8, dpre_t))
 
     dx_pad = mm.grouped_mm(dpre_f8, w1_cols, tile_expert, w1s, dpre_scale, D)
     check(f"mm_backward_e5m2{'(cublas)' if e5 in mm.MM_TORCH_FALLBACK else ''}", dx_pad,
@@ -180,19 +182,22 @@ def moe_kernel_report(experts: int = 8, hidden: int = 1024, dim: int = 768, toke
 
 
 def check_moe_kernels(print0=lambda message, console=False: print(message, flush=True)) -> str | None:
-    """Every MoE kernel against torch on this card. A failing grouped GEMM (mm_*) is moved to the cuBLAS fallback
-    (moe_mlp.MM_TORCH_FALLBACK) and checked again; anything else that fails is returned (None = all good)."""
+    """Every MoE kernel against torch on this card. A failing grouped GEMM (mm_*, lrs_*) is moved to its torch / cuBLAS
+    fallback (moe_mlp.MM_TORCH_FALLBACK, LRS_TORCH_FALLBACK) and checked again; anything else that fails is returned
+    (None = all good). The [moe-check] lines say which path each kernel runs: '(cublas)' / '(torch)' = the fallback."""
     from track_1_short.perf.kernels import moe_mlp as mm
     report = moe_kernel_report()
     for name, (ok, detail) in report.items():
         print0(f"[moe-check] {name} {'ok' if ok else 'FAIL'} {detail}", console=True)
-    fallback = {name: dtype for name, dtype in (("mm_forward_e4m3", torch.float8_e4m3fn),
-                                                ("mm_backward_e5m2", torch.float8_e5m2))
-                if name in report and not report[name][0]}
+    # kernel -> (the fallback set it joins, its key there)
+    options = {"mm_forward_e4m3": (mm.MM_TORCH_FALLBACK, torch.float8_e4m3fn),
+               "mm_backward_e5m2": (mm.MM_TORCH_FALLBACK, torch.float8_e5m2),
+               "lrs_forward": (mm.LRS_TORCH_FALLBACK, True), "lrs_backward": (mm.LRS_TORCH_FALLBACK, False)}
+    fallback = [name for name, (ok, _) in report.items() if not ok and name in options]
     if fallback:
-        mm.MM_TORCH_FALLBACK.update(fallback.values())
-        print0(f"[moe-check] grouped GEMM -> cuBLAS per expert for {sorted(str(d) for d in fallback.values())}; "
-               f"checking again", console=True)
+        for name in fallback:
+            options[name][0].add(options[name][1])
+        print0(f"[moe-check] {', '.join(fallback)} -> torch / cuBLAS per expert segment; checking again", console=True)
         report = moe_kernel_report()
         for name, (ok, detail) in report.items():
             print0(f"[moe-check] {name} {'ok' if ok else 'FAIL'} {detail}", console=True)
