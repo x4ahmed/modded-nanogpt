@@ -395,6 +395,156 @@ class LocalTablesTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# portable/kernel_checks.py check_moe_kernels: its references, against a torch model of moe_mlp.py's kernels
+
+
+def fake_moe_kernels(broken_mm_dtype=None):
+    """moe_mlp.py's kernels as their docstrings define them, in torch (CPU). broken_mm_dtype: grouped_mm returns NaN
+    for that A dtype unless it is in MM_TORCH_FALLBACK (what the 5090 did to the MoE dx)."""
+    R = 128
+    e4, e5 = torch.float8_e4m3fn, torch.float8_e5m2
+    fake = types.SimpleNamespace(BLOCK_M=R, MM_TORCH_FALLBACK=set())
+
+    def quant(t, fmt, scale):
+        limit = 448.0 if fmt == e4 else 57344.0
+        return (t.float() * (1.0 / scale)).clamp(-limit, limit).to(fmt)
+
+    def dispatch(expert, E):
+        T = expert.numel()
+        counts = torch.bincount(expert, minlength=E)
+        padded = (counts + R - 1) // R * R
+        offs = padded.cumsum(0)
+        m_pad = (T + R - 1) // R * R + (E - 1) * R
+        src = torch.full((m_pad,), T, dtype=torch.int32)
+        dest = torch.empty(T, dtype=torch.int32)
+        tile_expert = torch.full((m_pad // R,), E - 1, dtype=torch.int32)
+        start = 0
+        for e in range(E):
+            tokens = (expert == e).nonzero(as_tuple=True)[0]
+            src[start:start + tokens.numel()] = tokens.int()
+            dest[tokens] = torch.arange(start, start + tokens.numel(), dtype=torch.int32)
+            tile_expert[start // R:(start + int(padded[e])) // R] = e
+            start += int(padded[e])
+        return dest, src, offs.int(), tile_expert, counts.int()
+
+    def rows_of(t, src):
+        return torch.cat([t, t.new_zeros(1, t.shape[1])])[src.long()]
+
+    def row_expert(tile_expert):
+        return tile_expert.long().repeat_interleave(R)
+
+    def per_expert(a, w, n, te):
+        re = row_expert(te)
+        out = torch.zeros(a.shape[0], n)
+        for e in range(int(re.max()) + 1):
+            idx = (re == e).nonzero(as_tuple=True)[0]
+            out[idx] = a.float()[idx] @ w[e * n:(e + 1) * n].float().T
+        return out
+
+    def gather_x(x, src, scale):
+        f8 = quant(rows_of(x, src), e4, scale)
+        return f8, f8.T.contiguous()
+
+    def lrs(a, b, te, dequant, dq2, n, *, forward, post_scale, amax, aux=None, dpre_scale=None):
+        acc = per_expert(a, b, n, te) * (dequant[row_expert(te)][:, None] * dq2)
+        if forward:
+            out = quant(torch.relu(acc.bfloat16()).square(), e4, post_scale)
+        else:
+            c = (2.0 * acc * torch.sqrt(aux.float() * post_scale)).bfloat16()
+            out = quant(c, e5, dpre_scale)
+        return out, out.T.contiguous()
+
+    def mm(a, b, te, dequant, dq2, n):
+        out = (per_expert(a, b, n, te) * (dequant[row_expert(te)][:, None] * dq2)).bfloat16()
+        if a.dtype == broken_mm_dtype and a.dtype not in fake.MM_TORCH_FALLBACK:
+            out[::7] = float("nan")
+        return out
+
+    def gather_g(grad, y_pad, src, gate, scale):
+        valid = (src < grad.shape[0])
+        g = rows_of(grad.float() * gate[:, None], src)
+        f8 = quant(g, e5, scale)
+        ds = (rows_of(grad.float(), src) * y_pad.float()).sum(1) * valid
+        return f8, f8.T.contiguous(), ds
+
+    def dw(a_t, b_t, offs, scale_a, scale_b, E, out, acc_flag):
+        H = a_t.shape[0]
+        ends = offs.tolist()
+        for e in range(E):
+            lo, hi = (ends[e - 1] if e else 0), ends[e]
+            block = (a_t[:, lo:hi].float() @ b_t[:, lo:hi].float().T) * (scale_a * scale_b)
+            out[e * H:(e + 1) * H] = block.bfloat16()
+        return out
+
+    def dx_combine(dx_pad, dest, dlogits, router):
+        return (dx_pad.float()[dest.long()] + dlogits @ router.float()).bfloat16()
+
+    fake.moe_dispatch, fake.gather_quant_dual, fake.grouped_linear_relu_square = dispatch, gather_x, lrs
+    fake.grouped_mm, fake.grad_gather_quant, fake._grouped_weight_grad_impl, fake.dx_combine = mm, gather_g, dw, dx_combine
+    return fake
+
+
+class MoeKernelCheckTests(unittest.TestCase):
+    def run_check(self, fake):
+        from track_1_short.portable import kernel_checks
+        lines = []
+        with patch.dict(sys.modules, {"track_1_short.perf.kernels.moe_mlp": fake}):
+            with patch.object(kernel_checks, "moe_kernel_report",
+                              lambda: kernel_checks.__dict__["_report_impl"](experts=4, hidden=256, dim=256,
+                                                                             tokens=1024, device="cpu")):
+                problem = kernel_checks.check_moe_kernels(lambda message, console=False: lines.append(message))
+        return problem, lines
+
+    def setUp(self):
+        from track_1_short.portable import kernel_checks
+        kernel_checks._report_impl = kernel_checks.moe_kernel_report
+
+    def test_the_references_accept_correct_kernels(self):
+        problem, lines = self.run_check(fake_moe_kernels())
+        self.assertIsNone(problem, lines)
+        self.assertEqual(len(lines), 10)  # one line per kernel, no fallback
+        self.assertTrue(all(" ok " in line for line in lines), lines)
+
+    def test_a_nan_grouped_gemm_moves_to_cublas_and_passes(self):
+        fake = fake_moe_kernels(broken_mm_dtype=torch.float8_e5m2)
+        problem, lines = self.run_check(fake)
+        self.assertIsNone(problem, lines)
+        self.assertEqual(fake.MM_TORCH_FALLBACK, {torch.float8_e5m2})
+        self.assertTrue(any(line.startswith("[moe-check] mm_backward_e5m2 FAIL rel=nan") for line in lines), lines)
+        self.assertTrue(any(line.startswith("[moe-check] mm_backward_e5m2(cublas) ok") for line in lines), lines)
+
+    def test_the_cublas_fallback_is_the_grouped_gemm(self):
+        """moe_mlp._grouped_mm_scaled (the fallback itself, run on CPU) against the per-tile definition."""
+        ns = {"torch": torch, "BLOCK_M": 128}
+        for node in ast.parse(module_source("track_1_short/perf/kernels/moe_mlp.py")).body:
+            if isinstance(node, ast.FunctionDef) and node.name == "_grouped_mm_scaled":
+                exec(compile(ast.Module([node], []), "moe_mlp", "exec"), ns)
+        g = torch.Generator().manual_seed(3)
+        E, N, K = 3, 32, 64
+        tile_expert = torch.tensor([0, 0, 2, 2, 2, 1, 2], dtype=torch.int32)  # runs, and a tail tile of E - 1
+        a = (torch.randn(128 * 7, K, generator=g) * 4).to(torch.float8_e5m2)
+        b = (torch.randn(E * N, K, generator=g) * 4).to(torch.float8_e4m3fn)
+        dequant, dq2 = torch.tensor([0.5, 0.25, 2.0]), torch.tensor([0.125])
+        out = ns["_grouped_mm_scaled"](a, b, tile_expert, dequant, dq2, N)
+        rows = tile_expert.long().repeat_interleave(128)
+        want = torch.stack([a.float()[r] @ b[rows[r] * N:(rows[r] + 1) * N].float().T for r in range(a.shape[0])])
+        want = want * (dequant[rows][:, None] * dq2)
+        torch.testing.assert_close(out.float(), want, rtol=1e-2, atol=1e-2)
+
+    def test_a_broken_kernel_without_fallback_is_reported(self):
+        fake = fake_moe_kernels()
+        good = fake.grouped_linear_relu_square
+
+        def broken(*a, **k):
+            out, out_t = good(*a, **k)
+            return out, out_t.flip(0)  # transposed layout no longer the transpose
+        fake.grouped_linear_relu_square = broken
+        problem, _ = self.run_check(fake)
+        self.assertIn("lrs_forward", problem)
+        self.assertIn("transposed_equal=False", problem)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 # tests/diagnose_pr414.py: the probes and the plain-torch stand-ins it bisects with
 
 

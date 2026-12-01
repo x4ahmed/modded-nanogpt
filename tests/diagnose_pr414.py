@@ -171,6 +171,7 @@ def main():
     module.check_ce_lut_matches_plain = reporting("ce_lut", module.check_ce_lut_matches_plain, ok=lambda r: r is True)
     module.check_cplm_lut_matches_plain = reporting("cplm_lut", module.check_cplm_lut_matches_plain)
     module.check_truncated_backward = reporting("flex_truncated_backward", module.check_truncated_backward)
+    module.check_moe_kernels = reporting("moe_kernels", module.check_moe_kernels)
 
     class Ready(Exception):
         pass
@@ -252,8 +253,15 @@ def main():
             sink = trainer.ngram.grad_sink(tokens)
             model.train()
             net = compiled if use_compiled else model
-            losses = net(batch.inputs, batch.targets, batch.cum_seqlens, batch.ngram_ids, tm.get_forward_args(sampled),
-                         ngram_sink=sink, value_embed_grad=trainer.value_embeds.grad_accum, window_masks=masks)
+            # Eager only: the in-place bank gradients (moe_bank_grad, mlp_bank_grad) are saved for backward by every
+            # MoE / MLP op and written by the backward of the ones before it, which autograd's per-op version check
+            # rejects ("modified by an inplace operation"). The compiled graph has one backward and no such check;
+            # identity saved-tensor hooks skip the check here, as the graph does.
+            hooks = (contextlib.nullcontext() if use_compiled
+                     else torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t))
+            with hooks:
+                losses = net(batch.inputs, batch.targets, batch.cum_seqlens, batch.ngram_ids, tm.get_forward_args(sampled),
+                             ngram_sink=sink, value_embed_grad=trainer.value_embeds.grad_accum, window_masks=masks)
             loss = losses.sum()
             loss_value = float(loss.detach())
             if short is not None:

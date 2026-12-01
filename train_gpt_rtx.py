@@ -71,7 +71,7 @@ from track_1_short.portable import config as rtx
 from track_1_short.portable.attention import build_training_window_masks, build_window_masks, check_truncated_backward
 from track_1_short.portable.data import MicrobatchLoader, microbatch_cu_seqlens_rows, validation_batches
 from track_1_short.portable.grads import GradAccumulator
-from track_1_short.portable.kernel_checks import check_cplm_lut_matches_plain
+from track_1_short.portable.kernel_checks import check_cplm_lut_matches_plain, check_moe_kernels
 from track_1_short.portable.memory import MemoryReport, gib
 from track_1_short.portable.sampled import PortableSampledSoftmax
 from track_1_short.portable.tables import LocalNgramTable, LocalTables, LocalValueEmbeds
@@ -201,6 +201,9 @@ def main():
     # kernels are Hopper wgmma code and fall back to the record's own Triton kernels here.
     prime_stage_cache()
     prime_grouped_stage_cache(MOE_EXPERTS, MOE_TOPK, g3_k=model.lm_head.in_features)
+    # Every MoE kernel against torch on this card (a failing grouped GEMM moves to cuBLAS), before anything trains on them.
+    problem = check_moe_kernels(print0)
+    assert problem is None, f"[moe] {problem}"
     print0(f"[kernels] dense G3 (Gluon) {mlp_g3._g3_ok[0]} ({mlp_g3.G3_FALLBACK_REASON}), grouped MoE G3 {moe_mlp.MOE_G3} "
            f"({moe_mlp.MOE_G3_FALLBACK_REASON}), CPLM LUT cross-entropy {cplm.CPLM_LUT}; "
            f"EXACT_LEVERS={','.join(sorted(EXACT_LEVERS)) or 'none'}", console=True)

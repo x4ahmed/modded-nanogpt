@@ -252,6 +252,27 @@ def grouped_mm_kernel(a_desc, b_desc, c_desc, tile_expert_ptr, dequant_ptr, dq2_
 
 
 MM_BLOCK_N = 256
+# The single-GPU port (RTX 5090, SM120): the A dtypes whose grouped GEMM runs as one cuBLAS _scaled_mm per expert segment
+# instead of grouped_mm_kernel. Filled at start-up by portable/kernel_checks.py (check_moe_kernels) when the Triton
+# kernel fails its check against a torch reference on this card; empty (the record) otherwise.
+MM_TORCH_FALLBACK: set = set()
+
+
+def _grouped_mm_scaled(a_f8, b_rows, tile_expert, dequant, dq2, n_per_expert):
+    """_grouped_mm_impl as one torch._scaled_mm per run of 128-row tiles of one expert (fp32 accumulation, bf16 out).
+    Reads tile_expert on the host: a sync per call."""
+    M, N = a_f8.shape[0], n_per_expert
+    out = torch.empty((M, N), device=a_f8.device, dtype=torch.bfloat16)
+    experts = tile_expert.tolist()
+    start = 0
+    for i in range(1, len(experts) + 1):
+        if i == len(experts) or experts[i] != experts[start]:
+            e, lo, hi = experts[start], start * BLOCK_M, i * BLOCK_M
+            out[lo:hi] = torch._scaled_mm(a_f8[lo:hi], b_rows[e * N:(e + 1) * N].T, scale_a=dq2.reshape(()),
+                                          scale_b=dequant[e].reshape(()), out_dtype=torch.bfloat16,
+                                          use_fast_accum=False)
+            start = i
+    return out
 
 
 def _grouped_mm_impl(a_f8, b_rows, tile_expert, dequant, dq2, n_per_expert):
@@ -265,6 +286,8 @@ def _grouped_mm_impl(a_f8, b_rows, tile_expert, dequant, dq2, n_per_expert):
     assert tile_expert.dtype == torch.int32 and tile_expert.numel() == M // BLOCK_M
     assert dequant.dtype == torch.float32 and dequant.numel() == EN // N
     _check_scalars(dq2)
+    if a_f8.dtype in MM_TORCH_FALLBACK:
+        return _grouped_mm_scaled(a_f8, b_rows, tile_expert, dequant, dq2, n_per_expert)
     out = torch.empty((M, N), device=a_f8.device, dtype=torch.bfloat16)
     a_desc = TensorDescriptor.from_tensor(a_f8, [BLOCK_M, BLOCK_K])
     b_desc = TensorDescriptor.from_tensor(b_rows, [MM_BLOCK_N, BLOCK_K])

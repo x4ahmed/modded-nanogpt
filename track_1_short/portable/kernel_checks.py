@@ -1,5 +1,9 @@
 """Start-up checks of PR #414 kernels that upstream verified offline on H100 only (GPU, eager, untimed).
 
+check_moe_kernels: every kernel of the routed fp8 MoE (dispatch, gathers, the grouped GEMMs, the weight gradient, the dx
+combine) against torch on the same fp8 inputs. The 48b9c66 smoke found the MoE's dx non-finite on the RTX 5090 (forward
+and bank gradient finite); a grouped GEMM that fails is moved to a cuBLAS per-expert fallback and checked again.
+
 check_cplm_lut_matches_plain: the CPLM CE kernels the trainer runs (the 256-entry-table LUT variant, cplm.py) must
 reproduce the plain CPLM kernel byte for byte on this card -- losses, e5m2 gradient bytes, d p_copy, d a_sink -- at
 every width the run uses. #414 asserts the same for the plain CE kernels at start-up (check_ce_lut_matches_plain), but
@@ -51,3 +55,146 @@ def check_cplm_lut_matches_plain(widths, n_rows: int = 64, seed: int = 4242) -> 
             if bad or not finite:
                 return f"width {vocab} ({mode} logits): LUT != plain on {bad or 'nothing'}, plain finite={finite}"
     return None
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The MoE's grouped fp8 kernels (perf/kernels/moe_mlp.py), one by one, against torch on the same fp8 inputs.
+
+def _rel(got, want) -> float:
+    got, want = got.float(), want.float()
+    if not bool(torch.isfinite(got).all()):
+        return float("nan")
+    return float((got - want).norm() / want.norm().clamp_min(1e-30))
+
+
+def moe_kernel_report(experts: int = 8, hidden: int = 1024, dim: int = 768, tokens: int = 4096, seed: int = 7,
+                      device: str = "cuda"):
+    """{kernel: (ok, detail)} for every kernel of one routed MoE forward + backward on random data. References are fp32
+    torch on the kernels' own fp8 inputs, so only accumulation order and the output rounding separate them."""
+    from track_1_short.perf.kernels import moe_mlp as mm
+    dev = torch.device(device)
+    g = torch.Generator(device=dev)
+    g.manual_seed(seed)
+    E, H, D, T, R = experts, hidden, dim, tokens, mm.BLOCK_M
+    e4, e5 = torch.float8_e4m3fn, torch.float8_e5m2
+    report = {}
+
+    def check(name, got, want, tol, exact_t=None):
+        rel = _rel(got, want)
+        transposed = True if exact_t is None else torch.equal(exact_t[0].view(torch.uint8), exact_t[1].view(torch.uint8).T)
+        ok = rel == rel and rel <= tol and transposed
+        report[name] = (ok, f"rel={rel:.3g} tol={tol:g}" + ("" if exact_t is None else f" transposed_equal={transposed}"))
+
+    # routing: skewed, expert E-1 empty
+    expert = torch.randint(0, E - 1, (T,), device=dev, generator=g)
+    expert[: T // 3] = 0
+    dest, src, offs, tile_expert, counts = mm.moe_dispatch(expert, E)
+    M = src.numel()
+    row_expert = tile_expert.long().repeat_interleave(R)
+    want_counts = torch.bincount(expert, minlength=E)
+    ok = (torch.equal(counts.long(), want_counts) and torch.equal(src[dest.long()].long(), torch.arange(T, device=dev))
+          and bool((row_expert[dest.long()] == expert).all()))
+    report["dispatch"] = (ok, f"counts={counts.tolist()} offs={offs.tolist()}")
+
+    def quant(t, fmt, scale):
+        limit = 448.0 if fmt == e4 else 57344.0
+        return (t.float() / scale).clamp(-limit, limit).to(fmt)
+
+    def per_expert(a, w_rows, n):
+        """fp32 a[row] @ w_rows[e(row)].T for every padded row, w_rows [E * n, K]."""
+        out = torch.zeros(M, n, device=dev)
+        for e in range(E):
+            rows = (row_expert == e).nonzero(as_tuple=True)[0]
+            if rows.numel():
+                out[rows] = a.float()[rows] @ w_rows[e * n:(e + 1) * n].float().T  # fp32 first: no fp8 indexing
+        return out
+
+    x = torch.randn(T, D, device=dev, generator=g).bfloat16()
+    x_scale = torch.full((1,), 2.0 ** -4, device=dev)
+    x_f8, x_t = mm.gather_quant_dual(x, src, x_scale)
+    x_rows = torch.cat([x, x.new_zeros(1, D)])[src.long()]
+    check("gather_x", x_f8.float(), quant(x_rows, e4, x_scale).float(), 1e-6, (x_f8, x_t))
+
+    w1 = torch.randn(E * H, D, device=dev, generator=g) * 0.03
+    w2 = torch.randn(E * H, D, device=dev, generator=g) * 0.03            # down_row: W2[e] as [h, D]
+    w1s = (w1.view(E, -1).abs().amax(1) / 448).float()
+    w2s = (w2.view(E, -1).abs().amax(1) / 448).float()
+    w1_f8 = (w1.view(E, H, D) / w1s[:, None, None]).to(e4).view(E * H, D)
+    w2_f8 = (w2.view(E, H, D) / w2s[:, None, None]).to(e4).view(E * H, D)
+    w1_cols = w1_f8.view(E, H, D).transpose(1, 2).contiguous().view(E * D, H)   # W1[e].T [D, h], stacked
+    w2_cols = w2_f8.view(E, H, D).transpose(1, 2).contiguous().view(E * D, H)
+    dq_w1 = w1s[row_expert][:, None]
+    dq_w2 = w2s[row_expert][:, None]
+
+    post_scale = torch.full((1,), 0.25, device=dev)
+    amax = torch.zeros(1, device=dev)
+    post_f8, post_t = mm.grouped_linear_relu_square(x_f8, w1_f8, tile_expert, w1s, x_scale, H, forward=True,
+                                                    post_scale=post_scale, amax=amax)
+    pre = (per_expert(x_f8, w1_f8, H) * dq_w1 * x_scale).bfloat16()
+    post_ref = torch.relu(pre).square()
+    check("lrs_forward", post_f8.float(), quant(post_ref, e4, post_scale).float(), 5e-2, (post_f8, post_t))
+
+    y = mm.grouped_mm(post_f8, w2_cols, tile_expert, w2s, post_scale, D)
+    check(f"mm_forward_e4m3{'(cublas)' if e4 in mm.MM_TORCH_FALLBACK else ''}", y,
+          per_expert(post_f8, w2_cols, D) * dq_w2 * post_scale, 2e-2)
+
+    grad = torch.randn(T, D, device=dev, generator=g).bfloat16()
+    gate = torch.rand(T, device=dev, generator=g)
+    g_scale = torch.full((1,), 2.0 ** -6, device=dev)
+    g_f8, g_t, ds = mm.grad_gather_quant(grad, y, src, gate, g_scale)
+    valid = (src < T)
+    g_rows = torch.cat([grad.float() * gate[:, None], grad.new_zeros(1, D).float()])[src.long()]
+    check("gather_g", g_f8.float(), quant(g_rows, e5, g_scale).float(), 1e-6, (g_f8, g_t))
+    ds_ref = (torch.cat([grad.float(), grad.new_zeros(1, D).float()])[src.long()] * y.float()).sum(1) * valid
+    check("gate_grad", ds * valid, ds_ref, 1e-3)
+
+    dpre_scale = torch.full((1,), 2.0 ** -6, device=dev)
+    damax = torch.zeros(1, device=dev)
+    dpre_f8, dpre_t = mm.grouped_linear_relu_square(g_f8, w2_f8, tile_expert, w2s, g_scale, H, forward=False,
+                                                    aux=post_f8, post_scale=post_scale, amax=damax,
+                                                    dpre_scale=dpre_scale)
+    acc = per_expert(g_f8, w2_f8, H) * dq_w2 * g_scale
+    dpre_ref = (2.0 * acc * torch.sqrt(post_f8.float() * post_scale)).bfloat16()
+    check("lrs_backward", dpre_f8.float(), quant(dpre_ref, e5, dpre_scale).float(), 5e-2, (dpre_f8, dpre_t))
+
+    dx_pad = mm.grouped_mm(dpre_f8, w1_cols, tile_expert, w1s, dpre_scale, D)
+    check(f"mm_backward_e5m2{'(cublas)' if e5 in mm.MM_TORCH_FALLBACK else ''}", dx_pad,
+          per_expert(dpre_f8, w1_cols, D) * dq_w1 * dpre_scale, 2e-2)
+
+    dw = torch.zeros(E * H, D, device=dev, dtype=torch.bfloat16)
+    mm._grouped_weight_grad_impl(dpre_t, x_t, offs, dpre_scale, x_scale, E, out=dw,
+                                 acc_flag=torch.zeros(1, device=dev, dtype=torch.int32))
+    dw_ref = torch.zeros(E * H, D, device=dev)
+    ends = offs.tolist()
+    for e in range(E):
+        lo, hi = (ends[e - 1] if e else 0), ends[e]
+        if hi > lo:
+            dw_ref[e * H:(e + 1) * H] = dpre_t[:, lo:hi].float() @ x_t[:, lo:hi].float().T
+    check("dw", dw, dw_ref * dpre_scale * x_scale, 2e-2)
+
+    dlogits = torch.randn(T, E, device=dev, generator=g)
+    router = (torch.randn(E, D, device=dev, generator=g) * 0.01).bfloat16()
+    dx = mm.dx_combine(dx_pad, dest, dlogits, router)
+    check("dx_combine", dx, dx_pad.float()[dest.long()] + dlogits @ router.float(), 1e-2)
+    return report
+
+
+def check_moe_kernels(print0=lambda message, console=False: print(message, flush=True)) -> str | None:
+    """Every MoE kernel against torch on this card. A failing grouped GEMM (mm_*) is moved to the cuBLAS fallback
+    (moe_mlp.MM_TORCH_FALLBACK) and checked again; anything else that fails is returned (None = all good)."""
+    from track_1_short.perf.kernels import moe_mlp as mm
+    report = moe_kernel_report()
+    for name, (ok, detail) in report.items():
+        print0(f"[moe-check] {name} {'ok' if ok else 'FAIL'} {detail}", console=True)
+    fallback = {name: dtype for name, dtype in (("mm_forward_e4m3", torch.float8_e4m3fn),
+                                                ("mm_backward_e5m2", torch.float8_e5m2))
+                if name in report and not report[name][0]}
+    if fallback:
+        mm.MM_TORCH_FALLBACK.update(fallback.values())
+        print0(f"[moe-check] grouped GEMM -> cuBLAS per expert for {sorted(str(d) for d in fallback.values())}; "
+               f"checking again", console=True)
+        report = moe_kernel_report()
+        for name, (ok, detail) in report.items():
+            print0(f"[moe-check] {name} {'ok' if ok else 'FAIL'} {detail}", console=True)
+    bad = [f"{name} ({detail})" for name, (ok, detail) in report.items() if not ok]
+    return "; ".join(bad) or None
