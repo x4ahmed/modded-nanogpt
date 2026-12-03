@@ -68,3 +68,6 @@ python -u tools/run_pair.py --seeds 999 --label ngram-init-s4 --candidate-env RT
   gathers, cache emptied after the build; `NGRAM_INIT built` now also prints alloc_before_gib /
   alloc_after_gib. New CUDA test caps the build's extra peak under half an fp32 table copy. Suite 51/51.
   Rerun the smoke.
+- 2026-12-04: smoke PASS at scale 1: build 2,103 ms on the clock (under 5 s: tokens stay 50M; ~0.24% of a run),
+  2,638,566 of 2,643,840 rows filled, init row_rms 0.234, allocated 13.66 -> 13.84 GiB, peak 19.99 GiB
+  (baseline smoke 20.01), headroom 6.22 GiB. Next: Stage A pairs (s1, s4).
