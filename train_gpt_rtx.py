@@ -52,6 +52,7 @@ from track_1_short.optim.anvil import anvil_bank_update
 from track_1_short.perf.kernels.mlp import mlp_block_n, prime_stage_cache
 from track_1_short.perf.pinned_batches import PinnedBatchStaging
 from track_1_short.portable import config as rtx
+from track_1_short.portable import ngram_init
 from track_1_short.portable.attention import build_window_masks
 from track_1_short.portable.data import MicrobatchLoader, microbatch_cu_seqlens_rows, validation_batches
 from track_1_short.portable.grads import GradAccumulator
@@ -266,6 +267,14 @@ def main():
     # Prefix-token table: one process builds every bucket (the record splits them across ranks).
     model.prefix_table.copy_(build_prefix_table_bucket(model.vocab_size, bucket=0, num_buckets=1))
     sampled.set_prefix_table(model.prefix_table.cpu().numpy())
+    if rtx.NGRAM_INIT_SCALE > 0:
+        # experiment/ngram-init: the table starts from counts of the first training tokens, on the clock.
+        print0(ngram_init.proof_line(rtx.NGRAM_INIT_SCALE, rtx.NGRAM_INIT_TOKENS, rtx.NGRAM_INIT_SHRINK), console=True)
+        stats = ngram_init.init_table(ngram.table, uncompiled.ngram_sign_pool, uncompiled.embed.weight,
+                                      args.train_files, rtx.NGRAM_INIT_TOKENS, rtx.NGRAM_INIT_SCALE,
+                                      rtx.NGRAM_INIT_SHRINK)
+        print0("NGRAM_INIT built " + " ".join(f"{k}={v:.4g}" if isinstance(v, float) else f"{k}={v}"
+                                              for k, v in stats.items()), console=True)
     for step in range(total_steps + 1):
         last_step = step == total_steps
         training_manager.advance_schedule(step)
@@ -316,6 +325,9 @@ def main():
             tokens_window = 0
 
     gc.enable()
+    if rtx.NGRAM_INIT_SCALE > 0:
+        rms, nonzero = ngram_init.table_rms(ngram.table)  # off the clock: the trained table's scale
+        print0(f"NGRAM_INIT end row_rms={rms:.4g} rows_nonzero={nonzero}", console=True)
     print0(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
            f"reserved: {torch.cuda.max_memory_reserved() // 1024 // 1024} MiB", console=True)
     memory.verdict()

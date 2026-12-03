@@ -13,6 +13,11 @@ under PORTABLE and default to values sized for one 32 GB RTX 5090:
   RTX_WARMUP_MICROBATCHES  microbatches per warmup step (default 2: compiles every graph and exercises
                          the accumulation path; the warmup is untimed and its state is discarded).
   RTX_MAX_STEPS          stop after this many optimizer steps (smoke tests); the run then validates.
+  RTX_NGRAM_INIT_SCALE   experiment/ngram-init: 0 (default) = the record's zero-init n-gram table; > 0 = fill
+                         it from counts on the clock before step 0 (portable/ngram_init.py), with this RMS for
+                         a context that always has the same continuation.
+  RTX_NGRAM_INIT_TOKENS  training tokens counted for the init (default 50,000,000).
+  RTX_NGRAM_INIT_SHRINK  pseudo-count k: a row seen c times keeps c / (c + k) of its mean (default 4).
 """
 import os
 
@@ -28,9 +33,13 @@ VAL_SEQ_LEN = int(os.environ.get("RTX_VAL_SEQ_LEN", "262144"))
 EVAL_CE_SLAB_ROWS = int(os.environ.get("RTX_EVAL_CE_SLAB_ROWS", "4096"))
 WARMUP_MICROBATCHES = int(os.environ.get("RTX_WARMUP_MICROBATCHES", "2"))
 MAX_STEPS = int(os.environ["RTX_MAX_STEPS"]) if os.environ.get("RTX_MAX_STEPS") else None
+NGRAM_INIT_SCALE = float(os.environ.get("RTX_NGRAM_INIT_SCALE") or "0")
+NGRAM_INIT_TOKENS = int(os.environ.get("RTX_NGRAM_INIT_TOKENS") or "50000000")
+NGRAM_INIT_SHRINK = float(os.environ.get("RTX_NGRAM_INIT_SHRINK") or "4")
 
 assert MICROBATCH_TOKENS % 2048 == 0, "microbatches are whole 2048-token units"
 assert NGRAM_DIVISOR >= 1 and NGRAM_DIVISOR & (NGRAM_DIVISOR - 1) == 0 and NGRAM_DIVISOR <= 2048
 assert VAL_SEQ_LEN % 128 == 0, "validation forwards are whole attention blocks"
 assert EVAL_CE_SLAB_ROWS > 0 and WARMUP_MICROBATCHES >= 1
 assert MAX_STEPS is None or MAX_STEPS >= 1
+assert NGRAM_INIT_SCALE >= 0 and NGRAM_INIT_TOKENS >= 3 and NGRAM_INIT_SHRINK >= 0
