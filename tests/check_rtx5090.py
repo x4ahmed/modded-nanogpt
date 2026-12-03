@@ -43,6 +43,11 @@ def configure(args):
                       RTX_MICROBATCH_TOKENS="16384", RTX_NGRAM_DIVISOR="32",
                       RTX_VAL_SEQ_LEN=str(args.val_seq_len), RTX_EVAL_CE_SLAB_ROWS="4096",
                       RTX_WARMUP_MICROBATCHES="2", RTX_MIN_HEADROOM_GIB="1.5")
+    # The trainer's allocator setting (top of train_gpt_rtx.py) only takes effect if it is in the
+    # environment before CUDA initializes; this gate initializes CUDA (get_device_name) before it imports
+    # the trainer, so it sets it here (callers import torch only after configure). Without it the gate
+    # measures ~4 GiB of block-splitting slack that the training run (run_rtx.sh) does not have.
+    os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 
 
 def run_check(args):
