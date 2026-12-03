@@ -195,7 +195,9 @@ class FillTests(unittest.TestCase):
     def test_target_vectors_unit_rms_then_centred(self):
         embed = 0.005 * torch.randn(30, 16, generator=torch.Generator().manual_seed(7))
         targets = torch.randint(0, 30, (500,), generator=torch.Generator().manual_seed(8))
+        original = embed.clone()
         v = self.ni.target_vectors(embed, targets)
+        self.assertTrue(torch.equal(embed, original), "target_vectors changed the embedding")
         counts = torch.bincount(targets, minlength=30).float()
         torch.testing.assert_close(counts @ v / counts.sum(), torch.zeros(16), atol=1e-5, rtol=0)
         e_hat = embed / embed.pow(2).mean(1, keepdim=True).sqrt()
@@ -237,6 +239,59 @@ class FillTests(unittest.TestCase):
         rms, nonzero = self.ni.table_rms(table, block_rows=7)
         self.assertEqual(nonzero, stats["rows_touched"])
         self.assertAlmostEqual(rms, stats["row_rms"], places=5)
+
+    def test_zero_shrink_leaves_untouched_rows_finite(self):
+        n_rows, dim, rows, signs, targets, pool, vectors = random_case(seed=12)
+        table = torch.zeros(n_rows, dim)
+        counts = self.ni.fill_rows(table, rows, signs, targets, pool, vectors, 1.0, 0.0, block_rows=5)
+        self.assertTrue(torch.isfinite(table).all())
+        self.assertTrue((table[counts == 0] == 0).all())
+
+    def test_table_rms_matches_direct(self):
+        table = torch.randn(50, 8, generator=torch.Generator().manual_seed(13)).bfloat16()
+        table[[3, 17, 40]] = 0
+        for dtype in (torch.float32, torch.bfloat16):  # fp32: .float() would alias the table
+            before = table.to(dtype)
+            rms, nonzero = self.ni.table_rms(before, block_rows=7)
+            self.assertTrue(torch.equal(before, table.to(dtype)), "table_rms changed the table")
+        rms, nonzero = self.ni.table_rms(table, block_rows=7)
+        filled = table[table.abs().amax(1) > 0].double()
+        self.assertEqual(nonzero, 47)
+        self.assertAlmostEqual(rms, float(filled.pow(2).mean().sqrt()), places=5)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
+    def test_cuda_build_never_copies_the_table(self):
+        # Regression (first 5090 smoke, 2026-12-04): the stats made an fp32 copy of every filled row,
+        # 7.55 GiB on the 5090's table, and ran out of memory. The build's extra peak must stay well
+        # under one fp32 copy of the table.
+        n_rows, dim, vocab, n = 1 << 18, 768, 4096, 1 << 20  # table : vocab about as on the 5090
+        tokens = np.random.default_rng(14).integers(0, vocab, n, dtype=np.uint16)
+        dev = torch.device("cuda")
+        table = torch.zeros(n_rows, dim, dtype=torch.bfloat16, device=dev)
+        pool = torch.randn(64, dim, generator=torch.Generator().manual_seed(15)).sign().bfloat16().to(dev)
+        embed = torch.randn(vocab, dim, generator=torch.Generator().manual_seed(16)).bfloat16().to(dev)
+        with tempfile.TemporaryDirectory() as tmp:
+            header = np.zeros(256, dtype=np.int32)
+            header[:3] = (20240520, 1, n)
+            with open(Path(tmp) / "fineweb_train_000001.bin", "wb") as f:
+                f.write(header.tobytes() + tokens.tobytes())
+
+            def plain_pread(fd, array, offset, nbytes):
+                os.lseek(fd, offset, os.SEEK_SET)
+                data = os.read(fd, nbytes)
+                array.view(np.uint8)[:len(data)] = np.frombuffer(data, dtype=np.uint8)
+                return len(data)
+
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            before = torch.cuda.memory_allocated()
+            with patch("track_1_short.data.pread_parallel", plain_pread),                     patch.object(self.ni, "BLOCK_BYTES", 1 << 25), patch.object(self.ni, "CHUNK_ENTRIES", 8192):
+                stats = self.ni.init_table(table, pool, embed, str(Path(tmp) / "fineweb_train_*.bin"), n, 1.0, 4.0)
+            extra = torch.cuda.max_memory_allocated() - before
+        fp32_copy = n_rows * dim * 4
+        self.assertGreater(stats["rows_touched"], n_rows // 2)  # most rows filled, as on the 5090
+        self.assertLess(extra, fp32_copy // 2, f"build peak +{extra / 2**20:.0f} MiB")
+        self.assertLess(stats["alloc_after_gib"] - stats["alloc_before_gib"], 0.05)  # cuBLAS workspace only
 
 
 class KnobTests(unittest.TestCase):

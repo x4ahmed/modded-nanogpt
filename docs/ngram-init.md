@@ -23,7 +23,7 @@ Rows stay trainable (same Adam); only the starting point changes.
 - Training data only: the first RTX_NGRAM_INIT_TOKENS tokens of the shards, in the loader's order (the
   stream the run then trains on). Validation is never read.
 - Knob off (default) = the baseline: the trainer only gains two guarded blocks (tested).
-- Memory: fp32 sums one ~1 GiB block of rows at a time; never a table-sized fp32 buffer.
+- Memory: fp32 sums one 256 MiB block of rows at a time; nothing table-sized (an fp32 copy is 7.55 GiB).
 
 ## Knobs
 | Env | Default | Meaning |
@@ -63,3 +63,8 @@ python -u tools/run_pair.py --seeds 999 --label ngram-init-s4 --candidate-env RT
 ## Status
 - 2026-12-03: built; CPU tests `tests/test_ngram_init.py` 15 (fp64 reference, blocked = unblocked, hashes =
   the record's, CUDA hashes = host on the laptop 3050), suite 48/48. GPU smoke not run yet.
+- 2026-12-04: first 5090 smoke ran out of memory after the fill: the stats line copied every filled row to
+  fp32 (7.55 GiB). Fixed: stats and `table_rms` are blockwise copies, 256 MiB sum blocks, 32k-entry
+  gathers, cache emptied after the build; `NGRAM_INIT built` now also prints alloc_before_gib /
+  alloc_after_gib. New CUDA test caps the build's extra peak under half an fp32 table copy. Suite 51/51.
+  Rerun the smoke.

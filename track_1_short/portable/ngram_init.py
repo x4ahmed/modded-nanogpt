@@ -15,9 +15,10 @@ owns its row, scale * c / (c + shrink) * (mean next-token embedding - E_bar): at
 points at the tokens that follow the context, through the tied lm_head. A context that is always
 followed by the same token gets RMS ~ scale. Colliding n-grams cancel in part, as their gradients do.
 
-Memory: the fp32 sums are built one block of rows at a time (BLOCK_BYTES), so the transient is ~1 GiB
-plus the per-position ids, never a table-sized fp32 buffer. Floating-point atomics (index_add_) make the
-last bits order-dependent on the GPU.
+Memory: the fp32 sums are built one block of rows at a time (BLOCK_BYTES), so the transient is under
+1 GiB plus the per-position ids; nothing table-sized is ever allocated (the table is 2.64M x 768: an fp32
+copy is 7.55 GiB, which the first 5090 smoke ran out of memory on). The cache is emptied afterwards.
+Floating-point atomics (index_add_) make the last bits order-dependent on the GPU.
 
 Knobs (portable/config.py): RTX_NGRAM_INIT_SCALE (0 = off, the baseline), RTX_NGRAM_INIT_TOKENS,
 RTX_NGRAM_INIT_SHRINK. Proof line: `NGRAM_INIT run scale=... tokens=... shrink=...` (proof_line()).
@@ -37,8 +38,8 @@ from track_1_short.ngram_table import (
     TRIGRAM_SIGN_MULS,
 )
 
-BLOCK_BYTES = 1 << 30   # fp32 sums of one block of rows
-CHUNK_ENTRIES = 65536   # positions gathered per index_add_
+BLOCK_BYTES = 1 << 28   # fp32 sums of one block of rows (peak ~2.5x this per block)
+CHUNK_ENTRIES = 32768   # positions gathered per index_add_ (~150 MiB of 768-wide gathers)
 CHECK_TOKENS = 1 << 20  # tokens whose device hashes are checked against the host's at start-up
 
 
@@ -80,16 +81,15 @@ def sign_ids(x: Tensor, pool_rows: int) -> tuple[Tensor, Tensor]:
 
 def target_vectors(embed: Tensor, targets: Tensor) -> Tensor:
     """E_hat - E_bar [vocab, D] fp32: each embedding row at unit RMS, minus the targets' unigram mean."""
-    e = embed.float()
-    e = e / e.pow(2).mean(dim=1, keepdim=True).sqrt().clamp_min(1e-12)
+    e = embed.to(torch.float32, copy=True)  # one copy, then in place (never the caller's tensor)
+    e.div_(e.square().mean(dim=1, keepdim=True).sqrt_().clamp_min_(1e-12))
     counts = torch.bincount(targets.long(), minlength=e.shape[0]).to(e.dtype)
-    e_bar = (counts @ e) / counts.sum()
-    return e - e_bar
+    return e.sub_((counts @ e) / counts.sum())
 
 
 @torch.no_grad()
 def fill_rows(table: Tensor, rows: Tensor, signs: Tensor, targets: Tensor, sign_pool: Tensor, vectors: Tensor,
-              scale: float, shrink: float, block_rows: int | None = None, chunk: int = CHUNK_ENTRIES) -> Tensor:
+              scale: float, shrink: float, block_rows: int | None = None, chunk: int | None = None) -> Tensor:
     """table[r] = scale * sum_{i: rows[i] = r} sign_pool[signs[i]] * vectors[targets[i]] / (c_r + shrink).
 
     Rows no entry reaches are left as they are (zero after the reset). Returns the per-row counts c."""
@@ -99,6 +99,7 @@ def fill_rows(table: Tensor, rows: Tensor, signs: Tensor, targets: Tensor, sign_
     assert counts.numel() == n_rows, "row id outside the table"
     if block_rows is None:
         block_rows = max(1, BLOCK_BYTES // (4 * dim))
+    chunk = chunk or CHUNK_ENTRIES
     for lo in range(0, n_rows, block_rows):
         hi = min(lo + block_rows, n_rows)
         sel = torch.nonzero((rows >= lo) & (rows < hi)).squeeze(1)
@@ -107,12 +108,17 @@ def fill_rows(table: Tensor, rows: Tensor, signs: Tensor, targets: Tensor, sign_
         acc = torch.zeros(hi - lo, dim, dtype=torch.float32, device=table.device)
         for start in range(0, sel.numel(), chunk):
             idx = sel[start:start + chunk]
-            contrib = sign_pool[signs[idx].long()].float() * vectors[targets[idx].long()]
+            contrib = vectors[targets[idx].long()]  # fp32 gather, signed in place
+            contrib.mul_(sign_pool[signs[idx].long()])
             acc.index_add_(0, rows[idx].long() - lo, contrib)
+            del contrib
         c = counts[lo:hi]
         touched = c > 0
+        factor = torch.where(touched, scale / (c.to(torch.float32) + shrink).clamp_min(1e-30), 0.0)
+        acc.mul_(factor[:, None])
         block = table[lo:hi]
-        block[touched] = (acc[touched] * (scale / (c[touched].to(torch.float32) + shrink))[:, None]).to(table.dtype)
+        block[touched] = acc[touched].to(table.dtype)
+        del acc, sel, touched, factor
     return counts
 
 
@@ -136,6 +142,7 @@ def init_table(table: Tensor, sign_pool: Tensor, embed: Tensor, train_files: str
                scale: float, shrink: float) -> dict:
     """Fill the (reset, all-zero) n-gram table from the first n_tokens training tokens. Returns stats."""
     start = time.perf_counter()
+    alloc_before = torch.cuda.memory_allocated(table.device) if table.is_cuda else 0
     x = read_train_tokens(train_files, n_tokens).to(table.device, non_blocking=True)
     n = x.numel()
     bigram_rows, trigram_rows = row_ids(x, table.shape[0])
@@ -149,27 +156,30 @@ def init_table(table: Tensor, sign_pool: Tensor, embed: Tensor, train_files: str
     rows = torch.cat([bigram_rows[1:n - 1], trigram_rows[2:n - 1]])
     signs = torch.cat([bigram_signs[1:n - 1], trigram_signs[2:n - 1]])
     targets = torch.cat([y[1:], y[2:]])
-    del bigram_rows, trigram_rows, bigram_signs, trigram_signs
     vectors = target_vectors(embed, y)
+    del bigram_rows, trigram_rows, bigram_signs, trigram_signs, head, x, y
     counts = fill_rows(table, rows, signs, targets, sign_pool, vectors, scale, shrink)
-    touched = counts > 0
-    filled = table[touched].float()
-    stats = dict(tokens=n, rows_touched=int(touched.sum()), rows=table.shape[0],
-                 row_rms=float(filled.pow(2).mean().sqrt()) if filled.numel() else 0.0)
-    del x, rows, signs, targets, vectors, counts, touched, filled
+    del rows, signs, targets, vectors
+    row_rms, _ = table_rms(table)  # blockwise: never a table-sized copy
+    stats = dict(tokens=n, rows_touched=int((counts > 0).sum()), rows=table.shape[0], row_rms=row_rms)
+    del counts
     if table.is_cuda:
         torch.cuda.synchronize(table.device)
+        torch.cuda.empty_cache()  # hand the build's transient blocks back before training allocates
+        stats["alloc_before_gib"] = alloc_before / 2**30
+        stats["alloc_after_gib"] = torch.cuda.memory_allocated(table.device) / 2**30
     stats["build_ms"] = 1000 * (time.perf_counter() - start)
     return stats
 
 
 @torch.no_grad()
-def table_rms(table: Tensor, block_rows: int = 1 << 18) -> tuple[float, int]:
-    """(RMS over the nonzero rows, number of nonzero rows), blockwise: the end-of-run diagnostic."""
+def table_rms(table: Tensor, block_rows: int = 1 << 16) -> tuple[float, int]:
+    """(RMS over the nonzero rows, number of nonzero rows), blockwise (~200 MiB fp32 per block of 768-wide
+    rows): the build's stats and the end-of-run diagnostic. Zero rows add nothing to the sum of squares."""
     total, count = 0.0, 0
     for lo in range(0, table.shape[0], block_rows):
-        block = table[lo:lo + block_rows].float()
-        nonzero = block.abs().amax(dim=1) > 0
-        total += float(block[nonzero].pow(2).sum())
-        count += int(nonzero.sum())
+        block = table[lo:lo + block_rows].to(torch.float32, copy=True)  # copy: never square the table
+        total += float(block.square_().sum())
+        count += int((block.amax(dim=1) > 0).sum())  # squares: a row is nonzero iff its max is > 0
+        del block
     return ((total / (count * table.shape[1])) ** 0.5 if count else 0.0), count
