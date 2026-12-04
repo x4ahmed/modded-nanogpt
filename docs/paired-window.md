@@ -72,4 +72,8 @@ grep -h "^BATCH\|PAIR_COMPLETE" logs/paired-conv-batch.console.txt
 Never pull new commits into a checkout while a pair runs there (run_pair switches branches between arms).
 
 ## Results
-Not run yet.
+- 2026-12-04 overnight batches: no candidate arm ran. Both baseline arms finished (baseline-for-paired-window-128
+  3.29459, baseline-for-paired-conv-025 3.29533), then run_pair refused the candidate arm ("Checkout changed
+  during the pair"). Cause: the batch script ran from inside the checkout; `git switch baseline` deleted it while
+  bash held it open, and on NFS that leaves an untracked `.nfs*` file. Fix: the batch scripts re-run themselves
+  from a /tmp copy and stop if the checkout is not clean at start. Not a model or knob failure; rerun both batches.
