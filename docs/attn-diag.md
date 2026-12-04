@@ -18,14 +18,15 @@ with the same model code that wrote it (snapshot-vote's trainer = baseline with 
   paired cross-copy mass, gate and tanh(xsa) means, write RMS and share of the layer's write.
 - CPU tests: tests/test_attn_diag.py (7; dense float64 reference with loops).
 
-## Command (Sarmata 5090, inside the allocation, in tmux)
+## Command (Sarmata 5090, own GPU allocation, in tmux)
+Uses its own worktree, so a run going on in ~/speed-run/modded-nanogpt is not touched (no branch switch there).
 ```bash
-source ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt && git fetch origin && git switch analysis/attn-diag && git pull --ff-only
-RUN=logs/snapshots/41067c14-d23b-4fe5-b0f3-eab63419b1fc
-ls -la "$RUN"/final.snap
-python -u tools/attn_diagnostic.py "$RUN" 2>&1 | tee logs/attn-diag-seed-999.console.txt
-grep -E "ATTNDIAG (start|ref|check|status)" logs/attn-diag-seed-999.console.txt
-cat logs/attn-diag/41067c14-d23b-4fe5-b0f3-eab63419b1fc/summary.md
+source ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt && git fetch origin
+git worktree add ~/speed-run/modded-nanogpt-attn-diag origin/analysis/attn-diag
+cd ~/speed-run/modded-nanogpt-attn-diag && ln -s ~/speed-run/modded-nanogpt/data/fineweb10B data/fineweb10B
+RUN=~/speed-run/modded-nanogpt/logs/snapshots/41067c14-d23b-4fe5-b0f3-eab63419b1fc; ls -la "$RUN"/final.snap && nvidia-smi --query-gpu=index,memory.used --format=csv
+mkdir -p logs && python -u tools/attn_diagnostic.py "$RUN" 2>&1 | tee logs/attn-diag-seed-999.console.txt
+grep -E "ATTNDIAG (start|ref|check|status)" logs/attn-diag-seed-999.console.txt; cat logs/attn-diag/41067c14-d23b-4fe5-b0f3-eab63419b1fc/summary.md
 ```
 Defaults: 4 batches x 4096 queries, final validation windows (from final.snap). `--ws-short/--ws-long` (tokens)
 measure at other windows, e.g. the training end windows.
