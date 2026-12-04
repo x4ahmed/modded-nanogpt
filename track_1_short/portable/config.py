@@ -17,6 +17,12 @@ under PORTABLE and default to values sized for one 32 GB RTX 5090:
                          layers' (0, 2, 5) attention reach at R tokens (their mask window, in doubled positions,
                          becomes min(ws_short, 2R)), every stage and the final validation. A multiple of 64.
                          Masks only (portable/attention.py build_window_masks).
+  RTX_PAIRED_REACH_STAGES experiment/paired-window: a comma list, one reach per training stage (5; 0 = the record's
+                         window in that stage), in place of RTX_PAIRED_REACH during training (not both).
+  RTX_PAIRED_REACH_VAL   the paired layers' reach at validation (0 = the record's window). Unset = the last
+                         training stage's reach. Validation forwards are off the clock.
+  RTX_SHORT_REACH        caps the normal short-window layers' (1, 8) window at R tokens, every stage and the
+                         validation; 0 (default) = the record's. A multiple of 64.
   RTX_PAIRED_CONV_LAYERS experiment/paired-window: empty (default) = off; a comma list of paired layers (subset
                          of 0,2,5) that get a causal, document-local depthwise convolution over their values
                          (model/attention.py causal_doc_conv; new Adam parameter paired_conv).
@@ -39,6 +45,9 @@ EVAL_CE_SLAB_ROWS = int(os.environ.get("RTX_EVAL_CE_SLAB_ROWS", "4096"))
 WARMUP_MICROBATCHES = int(os.environ.get("RTX_WARMUP_MICROBATCHES", "2"))
 MAX_STEPS = int(os.environ["RTX_MAX_STEPS"]) if os.environ.get("RTX_MAX_STEPS") else None
 PAIRED_REACH = int(os.environ.get("RTX_PAIRED_REACH") or "0")
+PAIRED_REACH_STAGES = tuple(int(x) for x in (os.environ.get("RTX_PAIRED_REACH_STAGES") or "").split(",") if x.strip())
+PAIRED_REACH_VAL = int(os.environ["RTX_PAIRED_REACH_VAL"]) if os.environ.get("RTX_PAIRED_REACH_VAL") else None
+SHORT_REACH = int(os.environ.get("RTX_SHORT_REACH") or "0")
 PAIRED_CONV_CHOICES = (0, 2, 5)  # model/gpt.py PAIRED_HEAD_LAYERS (tests/test_paired_conv.py checks they agree)
 PAIRED_CONV_LAYERS = tuple(int(x) for x in (os.environ.get("RTX_PAIRED_CONV_LAYERS") or "").split(",") if x.strip())
 PAIRED_CONV_MODE = os.environ.get("RTX_PAIRED_CONV_MODE") or "replace"
@@ -50,6 +59,9 @@ assert VAL_SEQ_LEN % 128 == 0, "validation forwards are whole attention blocks"
 assert EVAL_CE_SLAB_ROWS > 0 and WARMUP_MICROBATCHES >= 1
 assert MAX_STEPS is None or MAX_STEPS >= 1
 assert PAIRED_REACH >= 0 and PAIRED_REACH % 64 == 0, f"RTX_PAIRED_REACH={PAIRED_REACH}: 0 or a positive multiple of 64"
+for _reach in (*PAIRED_REACH_STAGES, PAIRED_REACH_VAL or 0, SHORT_REACH):
+    assert _reach >= 0 and _reach % 64 == 0, f"reach {_reach}: 0 or a positive multiple of 64"
+assert not (PAIRED_REACH and PAIRED_REACH_STAGES), "set RTX_PAIRED_REACH or RTX_PAIRED_REACH_STAGES, not both"
 assert set(PAIRED_CONV_LAYERS) <= set(PAIRED_CONV_CHOICES) and len(set(PAIRED_CONV_LAYERS)) == len(PAIRED_CONV_LAYERS), \
     f"RTX_PAIRED_CONV_LAYERS={PAIRED_CONV_LAYERS}: distinct layers from {PAIRED_CONV_CHOICES}"
 PAIRED_CONV_LAYERS = tuple(sorted(PAIRED_CONV_LAYERS))

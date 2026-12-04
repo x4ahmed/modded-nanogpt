@@ -35,9 +35,9 @@ class Tee:
 
 def configure(args):
     # Stale debug flags must not turn this into a different execution path. This branch's knob stays:
-    # RTX_PAIRED_REACH and RTX_PAIRED_CONV_* (experiment/paired-window) check the capped masks and the
-    # convolution (tools/run_pair.py passes them here).
-    keep = {k: v for k, v in os.environ.items() if k == "RTX_PAIRED_REACH" or k.startswith("RTX_PAIRED_CONV_")}
+    # RTX_PAIRED_REACH(_STAGES, _VAL), RTX_SHORT_REACH and RTX_PAIRED_CONV_* (experiment/paired-window) check the
+    # capped masks and the convolution (tools/run_pair.py passes them here).
+    keep = {k: v for k, v in os.environ.items() if k.startswith("RTX_PAIRED_") or k == "RTX_SHORT_REACH"}
     for key in list(os.environ):
         if key.startswith("RTX_"):
             del os.environ[key]
@@ -82,8 +82,8 @@ def run_check(args):
         sys.argv[0] = entry_path
 
     state = {"reset": False, "updates": 0, "final_loss": None, "memory": False, "reach_proof": False}
-    from track_1_short.portable.attention import paired_reach_proof_line
-    reach_proof = paired_reach_proof_line(paired_reach) if paired_reach else None
+    from track_1_short.portable.attention import reach_active, reach_proof_line
+    reach_proof = reach_proof_line() if reach_active() else None
     from track_1_short.portable import config as rtx_config
     from track_1_short.portable.attention import paired_conv_proof_line
     conv_proof = paired_conv_proof_line() if rtx_config.PAIRED_CONV_LAYERS else None
@@ -198,7 +198,7 @@ def run_check(args):
     if state["updates"] != 2 or state["final_loss"] is None or not state["memory"]:
         raise RuntimeError(f"Incomplete verification: {state}")
     if reach_proof is not None and not state["reach_proof"]:
-        raise RuntimeError(f"RTX_PAIRED_REACH={paired_reach} not verified: no proof line {reach_proof!r}")
+        raise RuntimeError(f"Reach knobs (RTX_PAIRED_REACH={paired_reach}) not verified: no proof line {reach_proof!r}")
     if conv_proof is not None and not state["conv_proof"]:
         raise RuntimeError(f"RTX_PAIRED_CONV not verified: no proof line {conv_proof!r}")
     print(f"RTX5090_CHECK status=pass updates=2 final_val_loss={state['final_loss']:.6f}")

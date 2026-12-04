@@ -71,6 +71,28 @@ grep -h "^BATCH\|PAIR_COMPLETE" logs/paired-conv-batch.console.txt
 ```
 Never pull new commits into a checkout while a pair runs there (run_pair switches branches between arms).
 
+## More reach knobs (user 2026-12-04: "exploit more" on top of the two candidates)
+Masks only, all default off (portable/config.py; portable/attention.py paired_stage_reaches / paired_val_reach /
+short_window; train_gpt_rtx.py passes the stage's reach to the training masks and the val reach to every
+validation forward):
+- `RTX_PAIRED_REACH_VAL`: paired reach at validation (0 = the record's 384); unset = the last stage's. Validation
+  forwards are off the clock (train_gpt_rtx.py stops the timer before them), as upstream's long-window extension.
+- `RTX_PAIRED_REACH_STAGES`: one paired reach per training stage (5 values), in place of RTX_PAIRED_REACH.
+- `RTX_SHORT_REACH`: caps the normal short layers 1 and 8 (min(ws_short, R) tokens), training and validation.
+- Proof line, e.g. `RTX_REACH paired=64,64,64,128,128 paired_val=128 short=128,384,640,640,768 short_val=768
+  record_paired=64,192,320,320,384 record_short=128,384,640,640,768 yarn=record`.
+- CPU tests: tests/test_paired_window.py 13 (short cap = reference mask, others unchanged; stage index follows the
+  schedule; val/stage resolution; bad values; trainer wiring; smoke gate keeps the knobs). Suite 55/55.
+
+Pre-registered (seeds 1000-1003 pairs; same go rule; compare with the REACH=64 / 128 rows at the same seeds):
+| Label | Knobs | Forecast |
+|---|---|---|
+| paired-window-64-valwide | REACH=64, REACH_VAL=0 | time = REACH=64 (-2.46%); loss below its +1.53 if the wider val helps (worse if the layers fail to use keys they never saw) |
+| paired-window-stages | REACH_STAGES=64,64,64,128,128 | 128 only in the taper and extension (~100 steps): time ~-2.3%; loss between +0.3 and +1.5 |
+| short-window-384 | SHORT_REACH=384 (paired layers as the record) | time -0.4 to -1%; loss 0 to +1.5 (layers 1/8 keep 8-11% of their mass beyond 384) |
+
+A point beats both candidates if its net (% time saved - loss/1.2) > ~1.2%.
+
 ## Results
 - 2026-12-04 overnight batches: no candidate arm ran. Both baseline arms finished (baseline-for-paired-window-128
   3.29459, baseline-for-paired-conv-025 3.29533), then run_pair refused the candidate arm ("Checkout changed

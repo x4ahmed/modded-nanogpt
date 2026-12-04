@@ -12,8 +12,9 @@ memory, and the scatter replacement hit an inductor codegen bug (both seen in rt
 
 Unequal query/key and value head widths (the record's 64/128 mixed widths) are native to FlexAttention.
 
-RTX_PAIRED_REACH (experiment/paired-window, portable/config.py) narrows the paired-head layers' mask only
-(paired_window); the rotary tables, attn_scale, bm_size and the window schedule still follow the record's ws_short.
+RTX_PAIRED_REACH / _STAGES / _VAL and RTX_SHORT_REACH (experiment/paired-window, portable/config.py) narrow the
+paired-head layers' (0, 2, 5) and the normal short layers' (1, 8) masks only (paired_window, short_window); the
+rotary tables, attn_scale, bm_size and the window schedule still follow the record's ws_short.
 
 Carried over from rtx-local-v1 (portable_attention.py), where it ran on an RTX 5090.
 """
@@ -100,14 +101,47 @@ def paired_window(ws_short: int, reach: int) -> int:
     return ws_short if reach == 0 else min(ws_short, 2 * reach)
 
 
-def paired_reach_proof_line(reach: int) -> str:
-    """The startup line of a capped run: the paired layers' reach in tokens (window // 2) in every training
-    stage, in stage order, and at the final validation (the short window there is the last stage's)."""
-    stages = [paired_window(stage.window_sizes[0] * WINDOW_BLOCK, reach) // 2 for stage in TRAINING_STAGES]
-    val = paired_window(TRAINING_STAGES[-1].window_sizes[0] * WINDOW_BLOCK, reach) // 2
-    record = [stage.window_sizes[0] * WINDOW_BLOCK // 2 for stage in TRAINING_STAGES]
-    return (f"RTX_PAIRED_REACH={reach} paired_reach stages={','.join(map(str, stages))} val={val} "
-            f"record={','.join(map(str, record))} layers=paired yarn=record")
+def short_window(ws_short: int, reach: int) -> int:
+    """RTX_SHORT_REACH: the normal short layers' window in tokens. 0 = the record: ws_short; R > 0: min(ws_short, R)."""
+    if reach < 0:
+        raise ValueError(f"RTX_SHORT_REACH={reach}: must be >= 0")
+    return ws_short if reach == 0 else min(ws_short, reach)
+
+
+def paired_stage_reaches() -> tuple[int, ...]:
+    """The paired layers' reach in every training stage: RTX_PAIRED_REACH_STAGES, else RTX_PAIRED_REACH in all."""
+    c = portable_config
+    reaches = c.PAIRED_REACH_STAGES or (c.PAIRED_REACH,) * len(TRAINING_STAGES)
+    assert len(reaches) == len(TRAINING_STAGES), f"RTX_PAIRED_REACH_STAGES needs {len(TRAINING_STAGES)} values"
+    return reaches
+
+
+def paired_val_reach() -> int:
+    """The paired layers' reach at validation: RTX_PAIRED_REACH_VAL, else the last training stage's."""
+    val = portable_config.PAIRED_REACH_VAL
+    return paired_stage_reaches()[-1] if val is None else val
+
+
+def stage_index(stage) -> int:
+    """Position of a TrainingStage (as schedule.lookup returns it: the TRAINING_STAGES object itself)."""
+    return next(i for i, s in enumerate(TRAINING_STAGES) if s is stage)
+
+
+def reach_active() -> bool:
+    return bool(any(paired_stage_reaches()) or paired_val_reach() or portable_config.SHORT_REACH)
+
+
+def reach_proof_line() -> str:
+    """The startup line of a capped run: reach in tokens per training stage (stage order) and at validation (the
+    short window there is the last stage's), for the paired layers (window // 2) and the normal short layers."""
+    c = portable_config
+    ws = [stage.window_sizes[0] * WINDOW_BLOCK for stage in TRAINING_STAGES]
+    paired = [paired_window(w, r) // 2 for w, r in zip(ws, paired_stage_reaches())]
+    short = [short_window(w, c.SHORT_REACH) for w in ws]
+    j = lambda xs: ",".join(map(str, xs))  # noqa: E731
+    return (f"RTX_REACH paired={j(paired)} paired_val={paired_window(ws[-1], paired_val_reach()) // 2} "
+            f"short={j(short)} short_val={short_window(ws[-1], c.SHORT_REACH)} "
+            f"record_paired={j(w // 2 for w in ws)} record_short={j(ws)} yarn=record")
 
 
 def paired_conv_proof_line() -> str:
@@ -121,12 +155,14 @@ def paired_conv_proof_line() -> str:
 
 @torch.no_grad()
 def build_window_masks(seqlens: Tensor, num_tokens: int, ws_short: int, ws_long: int,
-                       paired_reach: int | None = None) -> tuple[BlockMask, ...]:
+                       paired_reach: int | None = None, short_reach: int | None = None) -> tuple[BlockMask, ...]:
     """(normal short, normal long, paired short): every mask one forward needs. Eager, outside compile.
-    Windows are in tokens. paired_reach: RTX_PAIRED_REACH (None = the environment's; see paired_window)."""
+    Windows are in tokens. paired_reach: see paired_window (None = RTX_PAIRED_REACH; the trainer passes the
+    stage's or the validation's); short_reach: see short_window (None = RTX_SHORT_REACH)."""
     reach = portable_config.PAIRED_REACH if paired_reach is None else paired_reach
+    short = portable_config.SHORT_REACH if short_reach is None else short_reach
     document_ids = document_ids_from_seqlens(seqlens, num_tokens)
-    normal_short = _build_document_block_mask(document_ids, ws_short)
+    normal_short = _build_document_block_mask(document_ids, short_window(ws_short, short))
     normal_long = _build_document_block_mask(document_ids, ws_long)
     paired_short = _build_document_block_mask(document_ids.repeat_interleave(2), paired_window(ws_short, reach))
     return normal_short, normal_long, paired_short

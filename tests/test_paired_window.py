@@ -163,18 +163,91 @@ class PairedWindowTest(unittest.TestCase):
             oldest = int(torch.nonzero(dense[q])[0, 0])
             self.assertEqual(900 - oldest // 2, reach)
 
+    def knobs(self, reach=0, stages=(), val=None, short=0):
+        c = attention.portable_config
+        return patch.multiple(c, PAIRED_REACH=reach, PAIRED_REACH_STAGES=stages, PAIRED_REACH_VAL=val, SHORT_REACH=short)
+
     def test_proof_line(self):
-        line = attention.paired_reach_proof_line(128)
-        self.assertEqual(line, "RTX_PAIRED_REACH=128 paired_reach stages=64,128,128,128,128 val=128 "
-                               "record=64,192,320,320,384 layers=paired yarn=record")
-        self.assertIn("stages=64,64,64,64,64 val=64", attention.paired_reach_proof_line(64))
+        with self.knobs(reach=128):
+            self.assertTrue(attention.reach_active())
+            self.assertEqual(attention.reach_proof_line(),
+                             "RTX_REACH paired=64,128,128,128,128 paired_val=128 short=128,384,640,640,768 "
+                             "short_val=768 record_paired=64,192,320,320,384 record_short=128,384,640,640,768 yarn=record")
+        with self.knobs(reach=64, val=0):
+            self.assertIn("paired=64,64,64,64,64 paired_val=384 ", attention.reach_proof_line())
+        with self.knobs(stages=(64, 64, 64, 128, 128)):
+            self.assertIn("paired=64,64,64,128,128 paired_val=128 ", attention.reach_proof_line())
+        with self.knobs(short=384):
+            self.assertIn("paired=64,192,320,320,384 paired_val=384 short=128,384,384,384,384 short_val=384 ",
+                          attention.reach_proof_line())
+        with self.knobs():
+            self.assertFalse(attention.reach_active())
+
+    def test_stage_and_val_reaches(self):
+        with self.knobs(reach=128):
+            self.assertEqual(attention.paired_stage_reaches(), (128,) * 5)
+            self.assertEqual(attention.paired_val_reach(), 128)
+        with self.knobs(reach=64, val=0):
+            self.assertEqual(attention.paired_stage_reaches(), (64,) * 5)
+            self.assertEqual(attention.paired_val_reach(), 0)
+        with self.knobs(stages=(64, 64, 64, 128, 128)):
+            self.assertEqual(attention.paired_val_reach(), 128)
+        with self.knobs(stages=(64, 128)), self.assertRaises(AssertionError):
+            attention.paired_stage_reaches()
+
+    def test_stage_index_follows_the_schedule(self):
+        # schedule.lookup must hand back the TRAINING_STAGES objects themselves (stage_index matches by identity)
+        from track_1_short.config import LR_COOLDOWN_FRAC, SPLIT_EMBED_STAGE
+        from track_1_short.schedule import TrainingSchedule
+        sched = TrainingSchedule(TRAINING_STAGES, 1000, 40, device=torch.device("cpu"), cooldown_frac=LR_COOLDOWN_FRAC,
+                                 split_embed_stage=SPLIT_EMBED_STAGE, ws_post_yarn_ext=WS_POST_YARN_EXT)
+        seen = [attention.stage_index(sched.lookup(step)[0]) for step in range(sched.total_steps)]
+        self.assertEqual(seen, sorted(seen))
+        self.assertEqual(sorted(set(seen)), list(range(len(TRAINING_STAGES))))
+        for i, (start, end) in enumerate(sched.boundaries):
+            self.assertEqual({attention.stage_index(sched.lookup(t)[0]) for t in range(start, end)}, {i})
+
+    def test_short_cap_changes_only_the_short_mask(self):
+        for reach in (128, 384):
+            for table in TABLES:
+                for ws_short, ws_long in ALL_WINDOWS:
+                    new = attention.build_window_masks(table, NUM_TOKENS, ws_short, ws_long, paired_reach=0,
+                                                       short_reach=reach)
+                    old = self.base.build_window_masks(table, NUM_TOKENS, ws_short, ws_long)
+                    self.assert_same_mask(new[1], old[1])
+                    self.assert_same_mask(new[2], old[2])
+                    doc = attention.document_ids_from_seqlens(table, NUM_TOKENS)
+                    got = token_mask(new[0], NUM_TOKENS)
+                    self.assertTrue(torch.equal(got, reference(doc, min(ws_short, reach))), (reach, ws_short))
+                    self.assertFalse((got & ~token_mask(old[0], NUM_TOKENS)).any())
+        with self.knobs(short=0):
+            for ws_short, ws_long in ALL_WINDOWS:
+                new = attention.build_window_masks(TABLES[2], NUM_TOKENS, ws_short, ws_long, paired_reach=0)
+                old = self.base.build_window_masks(TABLES[2], NUM_TOKENS, ws_short, ws_long)
+                for a, b in zip(new, old):
+                    self.assert_same_mask(a, b)
+
+    def test_trainer_wiring(self):
+        # train_gpt_rtx.py: training masks take the stage's paired reach, every validation forward the val reach
+        src = (ROOT / "train_gpt_rtx.py").read_text(encoding="utf-8")
+        self.assertEqual(src.count("build_window_masks("), 3)
+        self.assertIn("paired_reach = paired_stage_reaches()[stage_index(stage)]", src)
+        self.assertIn("windows.ws_short, windows.ws_long, paired_reach)", src)
+        self.assertEqual(src.count("cfg.ws_short, cfg.ws_long, paired_val_reach())"), 2)
+        self.assertEqual(src.count("trainer.train_step(step, batches, "), 2)
+        self.assertIn("trainer.train_step(step, batches, warmup_tables, stage)", src)
+        self.assertIn("trainer.train_step(step, batches, tables, stage)", src)
 
     def test_bad_values_fail_at_import(self):
-        for value in ("100", "-64", "abc"):
-            env = dict(os.environ, RTX_PAIRED_REACH=value, PYTHONPATH=str(ROOT))
+        bad = [dict(RTX_PAIRED_REACH=v) for v in ("100", "-64", "abc")] + [
+            dict(RTX_PAIRED_REACH_STAGES="64,64,100,128,128"), dict(RTX_PAIRED_REACH_VAL="100"),
+            dict(RTX_SHORT_REACH="-128"), dict(RTX_SHORT_REACH="200"),
+            dict(RTX_PAIRED_REACH="64", RTX_PAIRED_REACH_STAGES="64,64,64,128,128")]
+        for extra in bad:
+            env = dict(os.environ, PYTHONPATH=str(ROOT), **extra)
             r = subprocess.run([sys.executable, "-c", "import track_1_short.portable.config"], cwd=ROOT, env=env,
                                capture_output=True, text=True)
-            self.assertNotEqual(r.returncode, 0, value)
+            self.assertNotEqual(r.returncode, 0, extra)
         env = dict(os.environ, RTX_PAIRED_REACH="128", PYTHONPATH=str(ROOT))
         r = subprocess.run([sys.executable, "-c", "import track_1_short.portable.config as c; print(c.PAIRED_REACH)"],
                            cwd=ROOT, env=env, capture_output=True, text=True)
@@ -184,9 +257,12 @@ class PairedWindowTest(unittest.TestCase):
         sys.path.insert(0, str(ROOT / "tests"))
         import check_rtx5090
         args = SimpleNamespace(seed=999, val_seq_len=65536)
-        with patch.dict(os.environ, {"RTX_PAIRED_REACH": "128", "RTX_STALE_DEBUG": "1"}, clear=False):
+        knobs = {"RTX_PAIRED_REACH": "128", "RTX_PAIRED_REACH_STAGES": "64,64,64,128,128", "RTX_PAIRED_REACH_VAL": "0",
+                 "RTX_SHORT_REACH": "384"}
+        with patch.dict(os.environ, {**knobs, "RTX_STALE_DEBUG": "1"}, clear=False):
             self.assertEqual(check_rtx5090.configure(args), 128)
-            self.assertEqual(os.environ["RTX_PAIRED_REACH"], "128")
+            for k, v in knobs.items():
+                self.assertEqual(os.environ[k], v)
             self.assertNotIn("RTX_STALE_DEBUG", os.environ)
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("RTX_PAIRED_REACH", None)

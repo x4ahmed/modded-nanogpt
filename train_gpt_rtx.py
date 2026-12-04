@@ -52,7 +52,8 @@ from track_1_short.optim.anvil import anvil_bank_update
 from track_1_short.perf.kernels.mlp import mlp_block_n, prime_stage_cache
 from track_1_short.perf.pinned_batches import PinnedBatchStaging
 from track_1_short.portable import config as rtx
-from track_1_short.portable.attention import build_window_masks, paired_conv_proof_line, paired_reach_proof_line
+from track_1_short.portable.attention import (build_window_masks, paired_conv_proof_line, paired_stage_reaches,
+                                              paired_val_reach, reach_active, reach_proof_line, stage_index)
 from track_1_short.portable.data import MicrobatchLoader, microbatch_cu_seqlens_rows, validation_batches
 from track_1_short.portable.grads import GradAccumulator
 from track_1_short.portable.memory import MemoryReport, gib
@@ -91,16 +92,17 @@ class Trainer:
         self.grads = grads
         self.device = device
 
-    def train_step(self, step: int, batches, tables: LocalTables) -> torch.Tensor:
+    def train_step(self, step: int, batches, tables: LocalTables, stage) -> torch.Tensor:
         """One optimizer step over the step's microbatches; returns the summed training loss (device).
         `tables` decides whether this step is an update event of the n-gram table and value_embeds."""
         tm, model = self.training_manager, self.model
         do_adam = tm.is_adam_step(step)
         windows = tm.get_forward_args()
         loss_sum = torch.zeros((), dtype=torch.float32, device=self.device)
+        paired_reach = paired_stage_reaches()[stage_index(stage)]  # RTX_PAIRED_REACH(_STAGES); 0 = the record's
         for batch in batches:
             tokens = batch.inputs.numel()
-            masks = build_window_masks(batch.cum_seqlens, tokens, windows.ws_short, windows.ws_long)
+            masks = build_window_masks(batch.cum_seqlens, tokens, windows.ws_short, windows.ws_long, paired_reach)
             # After the last fp8 refresh (end of the previous step), so the gathered rows are current.
             sampled_loss = self.sampled.prepare(step, batch.targets_cpu, self.uncompiled.lm_head_f8_col)
             sink = self.ngram.grad_sink(tokens)
@@ -152,8 +154,8 @@ def main():
            f"record's), validation {val_seq}-token forwards, MLP tile 128x{mlp_block_n()}, eval CE slab "
            f"{rtx.EVAL_CE_SLAB_ROWS} rows, steps {total_steps}/{schedule.total_steps}"
            f"{' (PREFLIGHT)' if PREFLIGHT else ''}", console=True)
-    if rtx.PAIRED_REACH:
-        print0(paired_reach_proof_line(rtx.PAIRED_REACH), console=True)
+    if reach_active():
+        print0(reach_proof_line(), console=True)
     if rtx.PAIRED_CONV_LAYERS:
         print0(paired_conv_proof_line(), console=True)
     flush_log()
@@ -211,7 +213,7 @@ def main():
         training_manager.advance_schedule(step)
         stage, _ = schedule.lookup(step)
         batches = warmup_loader.next_step(rtx.WARMUP_MICROBATCHES, stage.train_max_seq_len)
-        trainer.train_step(step, batches, warmup_tables)
+        trainer.train_step(step, batches, warmup_tables, stage)
         if position == 0:
             memory.mark("after_first_warmup_step")
     torch.cuda.synchronize()
@@ -226,7 +228,7 @@ def main():
         batch = next(validation_batches(args.val_files, args.val_tokens, val_seq, staging))
         cfg = training_manager.get_forward_args()
         with torch.no_grad():
-            masks = build_window_masks(batch.cum_seqlens, val_seq, cfg.ws_short, cfg.ws_long)
+            masks = build_window_masks(batch.cum_seqlens, val_seq, cfg.ws_short, cfg.ws_long, paired_val_reach())
             loss = model(batch.inputs, batch.targets, batch.cum_seqlens, batch.ngram_ids, cfg, window_masks=masks).mean()
         print0(f"PREFLIGHT validation forward: {val_seq} tokens, loss {loss.item():.4f} (after warmup updates)", console=True)
         memory.mark("after_validation_forward")
@@ -290,7 +292,7 @@ def main():
             val_loss = torch.zeros((), dtype=torch.float32, device=device)
             with torch.no_grad():
                 for batch in val_batches:
-                    masks = build_window_masks(batch.cum_seqlens, val_seq, cfg.ws_short, cfg.ws_long)
+                    masks = build_window_masks(batch.cum_seqlens, val_seq, cfg.ws_short, cfg.ws_long, paired_val_reach())
                     val_loss += model(batch.inputs, batch.targets, batch.cum_seqlens, batch.ngram_ids, cfg,
                                       window_masks=masks).mean()
             val_loss /= len(val_batches)
@@ -307,7 +309,7 @@ def main():
 
         stage, _ = schedule.lookup(step)
         batches = loader.next_step(stage.batch_size // mb_tokens, stage.train_max_seq_len)
-        loss_window += trainer.train_step(step, batches, tables)
+        loss_window += trainer.train_step(step, batches, tables, stage)
         tokens_window += stage.batch_size
         if full_run:
             tail_averages.tick(step)
