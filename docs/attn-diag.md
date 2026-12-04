@@ -45,4 +45,6 @@ measure at other windows, e.g. the training end windows.
   Canon layers / dynamic short convs help. None assigns different score functions per layer by measured role.
 
 ## Result
-Not run yet.
+2026-12-04: final.snap of run 41067c14 no longer exists on the cluster (no final.snap anywhere under ~/speed-run).
+New model: a seed-999 frozen-settings run from this worktree with RTX_SNAPSHOT_STEPS=1180 (smallest setting that
+saves final.snap; step-1180 and final-preavg deleted right after), then the diagnostic on its final.snap. Not run yet.
