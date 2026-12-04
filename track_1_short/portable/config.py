@@ -17,6 +17,12 @@ under PORTABLE and default to values sized for one 32 GB RTX 5090:
                          layers' (0, 2, 5) attention reach at R tokens (their mask window, in doubled positions,
                          becomes min(ws_short, 2R)), every stage and the final validation. A multiple of 64.
                          Masks only (portable/attention.py build_window_masks).
+  RTX_PAIRED_CONV_LAYERS experiment/paired-window: empty (default) = off; a comma list of paired layers (subset
+                         of 0,2,5) that get a causal, document-local depthwise convolution over their values
+                         (model/attention.py causal_doc_conv; new Adam parameter paired_conv).
+  RTX_PAIRED_CONV_MODE   replace (default): the convolution replaces the layer's attention; add: attention
+                         (with RTX_PAIRED_REACH if set) plus the convolution, which starts at zero.
+  RTX_PAIRED_CONV_KERNEL taps of the convolution (default 8: the token itself and 7 before it), 2..64.
 """
 import os
 
@@ -33,6 +39,10 @@ EVAL_CE_SLAB_ROWS = int(os.environ.get("RTX_EVAL_CE_SLAB_ROWS", "4096"))
 WARMUP_MICROBATCHES = int(os.environ.get("RTX_WARMUP_MICROBATCHES", "2"))
 MAX_STEPS = int(os.environ["RTX_MAX_STEPS"]) if os.environ.get("RTX_MAX_STEPS") else None
 PAIRED_REACH = int(os.environ.get("RTX_PAIRED_REACH") or "0")
+PAIRED_CONV_CHOICES = (0, 2, 5)  # model/gpt.py PAIRED_HEAD_LAYERS (tests/test_paired_conv.py checks they agree)
+PAIRED_CONV_LAYERS = tuple(int(x) for x in (os.environ.get("RTX_PAIRED_CONV_LAYERS") or "").split(",") if x.strip())
+PAIRED_CONV_MODE = os.environ.get("RTX_PAIRED_CONV_MODE") or "replace"
+PAIRED_CONV_KERNEL = int(os.environ.get("RTX_PAIRED_CONV_KERNEL") or "8")
 
 assert MICROBATCH_TOKENS % 2048 == 0, "microbatches are whole 2048-token units"
 assert NGRAM_DIVISOR >= 1 and NGRAM_DIVISOR & (NGRAM_DIVISOR - 1) == 0 and NGRAM_DIVISOR <= 2048
@@ -40,3 +50,8 @@ assert VAL_SEQ_LEN % 128 == 0, "validation forwards are whole attention blocks"
 assert EVAL_CE_SLAB_ROWS > 0 and WARMUP_MICROBATCHES >= 1
 assert MAX_STEPS is None or MAX_STEPS >= 1
 assert PAIRED_REACH >= 0 and PAIRED_REACH % 64 == 0, f"RTX_PAIRED_REACH={PAIRED_REACH}: 0 or a positive multiple of 64"
+assert set(PAIRED_CONV_LAYERS) <= set(PAIRED_CONV_CHOICES) and len(set(PAIRED_CONV_LAYERS)) == len(PAIRED_CONV_LAYERS), \
+    f"RTX_PAIRED_CONV_LAYERS={PAIRED_CONV_LAYERS}: distinct layers from {PAIRED_CONV_CHOICES}"
+PAIRED_CONV_LAYERS = tuple(sorted(PAIRED_CONV_LAYERS))
+assert PAIRED_CONV_MODE in ("replace", "add"), f"RTX_PAIRED_CONV_MODE={PAIRED_CONV_MODE!r}: replace or add"
+assert 2 <= PAIRED_CONV_KERNEL <= 64, f"RTX_PAIRED_CONV_KERNEL={PAIRED_CONV_KERNEL}: 2..64"

@@ -141,6 +141,32 @@ class AttnArgs:
     o_gain: torch.Tensor | None = None
     # PORTABLE only: this layer's FlexAttention BlockMask (portable/attention.py build_window_masks).
     block_mask: object | None = None
+    # experiment/paired-window (RTX_PAIRED_CONV_*): this layer's convolution taps [kernel, H * v_dim] (fp32),
+    # whether it replaces the attention, and each token's position inside its document. None = the record.
+    conv_w: torch.Tensor | None = None
+    conv_replace: bool = False
+    doc_pos: torch.Tensor | None = None
+
+
+def doc_positions(seqlens: Tensor, num_tokens: int) -> Tensor:
+    """[num_tokens] int32: each token's position inside its document segment, from the packed cu_seqlens table
+    (0, the segment ends, then num_tokens padding; nondecreasing)."""
+    t = torch.arange(num_tokens, device=seqlens.device, dtype=torch.int32)
+    starts = seqlens.to(torch.int32)
+    idx = torch.searchsorted(starts, t, right=True) - 1
+    return t - starts[idx]
+
+
+def causal_doc_conv(v: Tensor, w: Tensor, doc_pos: Tensor) -> Tensor:
+    """experiment/paired-window: y_t = sum_{j < k} w_j * v_{t-j}, per channel, over earlier tokens of the same
+    document only. v [B, T, H, d]; w [k, H * d] fp32; doc_pos [T]. Accumulates in fp32, returns v's dtype."""
+    B, T, H, d = v.shape
+    x = v.reshape(B, T, H * d).float()
+    y = w[0] * x
+    for j in range(1, w.shape[0]):
+        shifted = F.pad(x[:, :T - j], (0, 0, j, 0))
+        y = y + (w[j] * shifted) * (doc_pos >= j).view(1, T, 1)
+    return y.type_as(v).view(B, T, H, d)
 
 
 class CausalSelfAttention(nn.Module):
@@ -212,6 +238,32 @@ class CausalSelfAttention(nn.Module):
         # width and dropping the rest.
         if aux_v is not None:
             aux_v = aux_v.view(B, T, H, self.head_dim)[..., :self.v_dim]
+        conv_y = None
+        if attn_args.conv_w is not None:
+            conv_y = causal_doc_conv(v if aux_v is None else v + aux_v, attn_args.conv_w, attn_args.doc_pos)
+        if attn_args.conv_replace:
+            assert conv_y is not None and self.paired and attn_args.xsa_alpha is None
+            y = conv_y
+        else:
+            y, v = self._attend(q, k, v, aux_v, seqlens, max_len, bm_size, yarn, attn_args.block_mask, B, T, H)
+            if conv_y is not None:
+                y = y + conv_y
+        if attn_args.xsa_alpha is not None and not self.paired:
+            # Gated XSA (arXiv:2603.09078) with learnable strength: subtract per-head fraction tanh(α)
+            # of y aligned with v̂. Non-paired only (v shape doesn't line up for paired layers).
+            dot = (y * v).sum(-1, keepdim=True)
+            denom = v.square().sum(-1, keepdim=True).clamp_min(1e-8)
+            alpha = torch.tanh(attn_args.xsa_alpha).type_as(y).view(B, T, H, 1)
+            y = y - alpha * (dot / denom) * v
+        if attn_gate_w is not None:
+            y = y * attn_gate_w.type_as(y).view(B, T, H, 1)
+        y = y.contiguous().view(B, T, H * self.v_dim) # re-assemble all head outputs side by side
+        # The output scale rounds to bf16 in the one product with O, with or without o_gain.
+        o_scale = sa_lambdas[1] if attn_args.o_gain is None else sa_lambdas[1] * attn_args.o_gain
+        return F.linear(y, o_scale * o_w.type_as(y))
+
+    def _attend(self, q, k, v, aux_v, seqlens, max_len, bm_size, yarn, block_mask, B, T, H):
+        """The record's attention, unchanged: (y [B, T, H, v_dim], the V it attended over, aux_v added)."""
         if not self.paired:
             if aux_v is not None:
                 v = v + aux_v
@@ -227,27 +279,14 @@ class CausalSelfAttention(nn.Module):
 
         if PORTABLE:
             # The same document-causal window as FA3's varlen call below, as a prebuilt BlockMask.
-            assert attn_args.block_mask is not None, "PORTABLE attention needs a prebuilt block mask"
+            assert block_mask is not None, "PORTABLE attention needs a prebuilt block mask"
             y = flex_attention(
                 q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
-                block_mask=attn_args.block_mask, scale=yarn.attn_scale, kernel_options=FLEX_KERNEL_OPTIONS,
+                block_mask=block_mask, scale=yarn.attn_scale, kernel_options=FLEX_KERNEL_OPTIONS,
             ).transpose(1, 2)[0].contiguous()
         else:
             # use flash_attn over flex_attn @varunneal. flash_attn_varlen suggested by @YouJiacheng
             y = flash_attn_interface.flash_attn_varlen_func(q[0], k[0], v[0], cu_seqlens_q=seqlens, cu_seqlens_k=seqlens,
                                                             max_seqlen_q=max_len, max_seqlen_k=max_len,
                                                             causal=True, softmax_scale=yarn.attn_scale, window_size=(bm_size, 0))
-        y = y.view(B, T, H, self.v_dim)
-        # Gated XSA (arXiv:2603.09078) with learnable strength: subtract per-head fraction tanh(α)
-        # of y aligned with v̂. Non-paired only (v shape doesn't line up for paired layers).
-        if attn_args.xsa_alpha is not None and not self.paired:
-            dot = (y * v).sum(-1, keepdim=True)
-            denom = v.square().sum(-1, keepdim=True).clamp_min(1e-8)
-            alpha = torch.tanh(attn_args.xsa_alpha).type_as(y).view(B, T, H, 1)
-            y = y - alpha * (dot / denom) * v
-        if attn_gate_w is not None:
-            y = y * attn_gate_w.type_as(y).view(B, T, H, 1)
-        y = y.contiguous().view(B, T, H * self.v_dim) # re-assemble all head outputs side by side
-        # The output scale rounds to bf16 in the one product with O, with or without o_gain.
-        o_scale = sa_lambdas[1] if attn_args.o_gain is None else sa_lambdas[1] * attn_args.o_gain
-        return F.linear(y, o_scale * o_w.type_as(y))
+        return y.view(B, T, H, self.v_dim), v

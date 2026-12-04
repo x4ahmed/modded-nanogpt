@@ -193,7 +193,10 @@ class PairedWindowTest(unittest.TestCase):
             self.assertEqual(check_rtx5090.configure(args), 0)
 
     def test_untouched_files(self):
-        untouched = ["track_1_short/model", "track_1_short/schedule.py", "track_1_short/config.py",
+        # model/attention.py and model/gpt.py carry the convolution knob (tests/test_paired_conv.py checks
+        # that its off path is the baseline's module bit for bit).
+        untouched = ["track_1_short/model/layers.py", "track_1_short/model/prefix_prediction.py",
+                     "track_1_short/schedule.py", "track_1_short/config.py",
                      "track_1_short/data.py", "track_1_short/portable/data.py", "track_1_short/perf"]
         r = subprocess.run(["git", "diff", "--name-only", BASELINE_COMMIT, "--", *untouched], cwd=ROOT,
                            capture_output=True, text=True, check=True)

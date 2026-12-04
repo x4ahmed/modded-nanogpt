@@ -52,7 +52,7 @@ from track_1_short.optim.anvil import anvil_bank_update
 from track_1_short.perf.kernels.mlp import mlp_block_n, prime_stage_cache
 from track_1_short.perf.pinned_batches import PinnedBatchStaging
 from track_1_short.portable import config as rtx
-from track_1_short.portable.attention import build_window_masks, paired_reach_proof_line
+from track_1_short.portable.attention import build_window_masks, paired_conv_proof_line, paired_reach_proof_line
 from track_1_short.portable.data import MicrobatchLoader, microbatch_cu_seqlens_rows, validation_batches
 from track_1_short.portable.grads import GradAccumulator
 from track_1_short.portable.memory import MemoryReport, gib
@@ -154,6 +154,8 @@ def main():
            f"{' (PREFLIGHT)' if PREFLIGHT else ''}", console=True)
     if rtx.PAIRED_REACH:
         print0(paired_reach_proof_line(rtx.PAIRED_REACH), console=True)
+    if rtx.PAIRED_CONV_LAYERS:
+        print0(paired_conv_proof_line(), console=True)
     flush_log()
 
     ########################################

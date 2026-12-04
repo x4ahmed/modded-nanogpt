@@ -7,6 +7,7 @@ import torch
 from track_1_short.config import BLOCK_SIZE, VIRTUAL_SEQ_CAP
 from track_1_short.model.gpt import ForwardScheduleConfig
 from track_1_short.ngram_table import NGRAM_ADAM_PERIOD4_START
+from track_1_short.portable import config as portable_config
 from track_1_short.optim.anvil import RAIL_ENGAGE_STEP, RAIL_FAST_BETA, RAIL_FAST_WEIGHT, AnvilAndAdam, AnvilBank
 from track_1_short.perf.row_prefetch import RowPrefetch
 from track_1_short.sampled_softmax import SampledLoss
@@ -80,6 +81,12 @@ class TrainingManager():
             "_mudd_gate_scale": {"optim": "adam", "comms": "replicated", "adam_betas": [0.9, 0.99], "lr_mul": 0.1, "wd_mul": 0.0},
         })
 
+        # experiment/paired-window: the convolution taps (RTX_PAIRED_CONV_LAYERS), only when the knob is on.
+        conv_labels = ["paired_conv"] if portable_config.PAIRED_CONV_LAYERS else []
+        if conv_labels:
+            self.param_table["paired_conv"] = {"optim": "adam", "comms": "replicated", "adam_betas": [0.9, 0.99],
+                                               "lr_mul": 1.0, "wd_mul": 0.0}
+
         # NCCL runs one stream in enqueue order and future.wait() is a stream wait, so scatter_order is
         # the comms schedule (record #360). The replicated params are all-reduced as one flat buffer ahead
         # of all of these (perf/replicated_adam.py); their entries here only name them.
@@ -87,7 +94,7 @@ class TrainingManager():
             "qk_bank", "vo_bank", "mlp_bank",
             "value_embeds",  # the row-sparse gradient exchanges of both tables (optim/anvil.py SparseUpdate)
             "lm_head", "embed",
-            "scalars", "smear_gate", "ve_gate_bank", "post_lambdas", "resid_lambdas",
+            "scalars", "smear_gate", "ve_gate_bank", *conv_labels, "post_lambdas", "resid_lambdas",
             "mudd_w1", "mudd_w2", "mudd_w2g", "mudd_b2", "mudd_gate_w1", "mudd_gate_w2", "mudd_gate_b2",
             "_mudd_gate_scale",
         ]
@@ -101,7 +108,7 @@ class TrainingManager():
         #   gather, last
         self.work_order = [
             "qk_bank", "vo_bank", "lm_head", "embed", "value_embeds",
-            "scalars", "smear_gate", "ve_gate_bank", "mudd_b2", "mudd_gate_b2", "_mudd_gate_scale",
+            "scalars", "smear_gate", "ve_gate_bank", *conv_labels, "mudd_b2", "mudd_gate_b2", "_mudd_gate_scale",
             "post_lambdas", "resid_lambdas", "mudd_w2", "mudd_w2g", "mudd_gate_w2", "mudd_w1", "mudd_gate_w1",
             "mlp_bank",
         ]

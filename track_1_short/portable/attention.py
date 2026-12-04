@@ -110,6 +110,15 @@ def paired_reach_proof_line(reach: int) -> str:
             f"record={','.join(map(str, record))} layers=paired yarn=record")
 
 
+def paired_conv_proof_line() -> str:
+    """The startup line of a convolution run (RTX_PAIRED_CONV_*, model/gpt.py init_paired_conv), with the
+    paired layers' reach (RTX_PAIRED_REACH; 0 = the record's)."""
+    c = portable_config
+    return (f"RTX_PAIRED_CONV layers={','.join(map(str, c.PAIRED_CONV_LAYERS))} mode={c.PAIRED_CONV_MODE} "
+            f"kernel={c.PAIRED_CONV_KERNEL} init={'mean' if c.PAIRED_CONV_MODE == 'replace' else 'zero'} "
+            f"doc_local=1 paired_reach={c.PAIRED_REACH}")
+
+
 @torch.no_grad()
 def build_window_masks(seqlens: Tensor, num_tokens: int, ws_short: int, ws_long: int,
                        paired_reach: int | None = None) -> tuple[BlockMask, ...]:

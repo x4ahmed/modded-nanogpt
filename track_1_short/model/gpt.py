@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from track_1_short.model.attention import AttnArgs, CausalSelfAttention, Yarn
+from track_1_short.model.attention import AttnArgs, CausalSelfAttention, Yarn, doc_positions
 from track_1_short.model.layers import CastedLinearT, next_multiple_of_n, norm
 from track_1_short.ngram_table import NGRAM_SIGN_POOL_ROWS
 from track_1_short.perf.kernels.cross_entropy import (
@@ -193,6 +193,7 @@ class GPT(nn.Module):
         self.init_misc(model_dim, num_layers)
         self.init_mudd(num_layers, model_dim)
         self.init_mudd_gate(model_dim)
+        self.init_paired_conv()
 
         # Auto-label parameters
         for name, param in self.named_parameters():
@@ -368,6 +369,19 @@ class GPT(nn.Module):
                 ]
             )
         )
+
+    def init_paired_conv(self):
+        """experiment/paired-window (RTX_PAIRED_CONV_*): one causal depthwise convolution per listed paired layer,
+        [layers, kernel, H * head_dim] fp32 taps (Adam label paired_conv). replace starts as the mean of the
+        last `kernel` values of the document (taps 1/kernel); add starts at zero (the layer starts as the
+        record's). No parameter when the knob is off."""
+        layers = portable_config.PAIRED_CONV_LAYERS
+        if not layers:
+            return
+        assert set(layers) <= set(PAIRED_HEAD_LAYERS) and not set(layers) & set(HALF_V_LAYERS)
+        k = portable_config.PAIRED_CONV_KERNEL
+        fill = 1.0 / k if portable_config.PAIRED_CONV_MODE == "replace" else 0.0
+        self.paired_conv = nn.Parameter(torch.full((len(layers), k, self.num_heads * self.head_dim), fill))
 
     def init_mudd(self, num_layers: int, model_dim: int):
         """
@@ -565,6 +579,9 @@ class GPT(nn.Module):
         ws_short, ws_long = schedule_cfg.ws_short, schedule_cfg.ws_long
         # sliding-window sizes and key shift: the long windows get the partial key offset
         bm_sizes = [ws_long if i in LONG_WINDOW_LAYERS else ws_short for i in range(self.num_layers)]
+        # experiment/paired-window: the convolution layers and each token's position in its document.
+        conv_layers = portable_config.PAIRED_CONV_LAYERS
+        doc_pos = doc_positions(seqlens, input_seq.numel()) if conv_layers else None
         key_offset = [i in LONG_WINDOW_LAYERS for i in range(self.num_layers)]
         if portable_config.PORTABLE:
             assert window_masks is not None, "PORTABLE forward needs prebuilt block masks"
@@ -726,6 +743,10 @@ class GPT(nn.Module):
                     o_gain=post_lambdas_attn[i] if mu is None else None,
                     block_mask=block_masks[i],
                 )
+                if i in conv_layers:
+                    attn_args.conv_w = self.paired_conv[conv_layers.index(i)]
+                    attn_args.conv_replace = portable_config.PAIRED_CONV_MODE == "replace"
+                    attn_args.doc_pos = doc_pos
                 qk_w, v_w, o_w = attn_weights[i]
                 attn_out = self.attn[str(i)](attn_in_normed, attn_args, qk_w, v_w, o_w, qkv_fp8)
 
