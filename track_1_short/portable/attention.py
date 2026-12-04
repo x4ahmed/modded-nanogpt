@@ -20,6 +20,10 @@ read their window from a device scalar (ShortWindow), which the trainer narrows 
 loss.backward(); a block counts as full only if it lies wholly inside the narrower window, so mask_mod runs wherever
 the two windows differ. Validation and the stages without truncation keep the plain masks.
 
+RTX_PAIRED_REACH (experiment/pr-paired-window, portable/config.py) narrows the paired-head layers' masks (paired_window),
+forward and backward: their truncated backward keeps its own window only where it is narrower than the capped one. The
+rotary tables, attn_scale, bm_size and the window schedule still follow the record's ws_short.
+
 Carried over from rtx-local-v1 (portable_attention.py), where it ran on an RTX 5090.
 """
 from __future__ import annotations
@@ -27,6 +31,9 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 from torch.nn.attention.flex_attention import BlockMask
+
+from track_1_short.config import BLOCK_SIZE as WINDOW_BLOCK, TRAINING_STAGES
+from track_1_short.portable import config as portable_config
 
 BLOCK_SIZE = 128
 
@@ -123,31 +130,71 @@ def document_ids_from_seqlens(seqlens: Tensor, num_tokens: int) -> Tensor:
     return document_starts.cumsum(0)[:num_tokens].to(torch.int32)
 
 
+def paired_window(ws_short: int, reach: int) -> int:
+    """RTX_PAIRED_REACH: the paired-head layers' mask window, in the doubled positions they attend over (their
+    reach is window // 2 tokens). reach 0 = the record: ws_short. reach R > 0: min(ws_short, 2R)."""
+    if reach < 0:
+        raise ValueError(f"RTX_PAIRED_REACH={reach}: must be >= 0")
+    return ws_short if reach == 0 else min(ws_short, 2 * reach)
+
+
+def paired_reach_proof_line(reach: int) -> str:
+    """The startup line of a capped run: the paired layers' reach in tokens (window // 2) in every training
+    stage, in stage order, and at the final validation (the short window there is the last stage's)."""
+    stages = [paired_window(stage.window_sizes[0] * WINDOW_BLOCK, reach) // 2 for stage in TRAINING_STAGES]
+    val = paired_window(TRAINING_STAGES[-1].window_sizes[0] * WINDOW_BLOCK, reach) // 2
+    record = [stage.window_sizes[0] * WINDOW_BLOCK // 2 for stage in TRAINING_STAGES]
+    return (f"RTX_PAIRED_REACH={reach} paired_reach stages={','.join(map(str, stages))} val={val} "
+            f"record={','.join(map(str, record))} layers=paired yarn=record ssmax_cap=capped")
+
+
+class ShortWindows:
+    """Several ShortWindows narrowed together (the normal and the paired short masks when both truncate)."""
+
+    def __init__(self, *windows: ShortWindow):
+        self.windows = windows
+
+    def enter_backward(self):
+        for window in self.windows:
+            window.enter_backward()
+
+
 @torch.no_grad()
-def build_window_masks(seqlens: Tensor, num_tokens: int, ws_short: int, ws_long: int) -> tuple[BlockMask, ...]:
+def build_window_masks(seqlens: Tensor, num_tokens: int, ws_short: int, ws_long: int,
+                       paired_reach: int | None = None) -> tuple[BlockMask, ...]:
     """(normal short, normal long, paired short): every mask one forward needs. Eager, outside compile.
-    Windows are in tokens."""
+    Windows are in tokens. paired_reach: RTX_PAIRED_REACH (None = the environment's; see paired_window)."""
+    reach = portable_config.PAIRED_REACH if paired_reach is None else paired_reach
     document_ids = document_ids_from_seqlens(seqlens, num_tokens)
     normal_short = _build_document_block_mask(document_ids, ws_short)
     normal_long = _build_document_block_mask(document_ids, ws_long)
-    paired_short = _build_document_block_mask(document_ids.repeat_interleave(2), ws_short)
+    paired_short = _build_document_block_mask(document_ids.repeat_interleave(2), paired_window(ws_short, reach))
     return normal_short, normal_long, paired_short
 
 
 @torch.no_grad()
 def build_training_window_masks(seqlens: Tensor, num_tokens: int, ws_short: int, ws_long: int,
-                                 ws_short_bwd: int) -> tuple[tuple[BlockMask, ...], ShortWindow | None]:
+                                 ws_short_bwd: int, paired_reach: int | None = None
+                                 ) -> tuple[tuple[BlockMask, ...], ShortWindow | ShortWindows | None]:
     """build_window_masks for a training microbatch: with ws_short_bwd < ws_short (the record's truncated backward,
     config.TrainingStage.bwd_window_short) the short masks carry a ShortWindow, returned for enter_backward();
-    otherwise the plain masks and None."""
+    otherwise the plain masks and None. With RTX_PAIRED_REACH the paired mask's forward window is
+    paired_window(ws_short, reach); it truncates its backward only if ws_short_bwd is narrower than that."""
+    reach = portable_config.PAIRED_REACH if paired_reach is None else paired_reach
     if ws_short_bwd >= ws_short:
-        return build_window_masks(seqlens, num_tokens, ws_short, ws_long), None
+        return build_window_masks(seqlens, num_tokens, ws_short, ws_long, reach), None
     window = ShortWindow(ws_short, ws_short_bwd, seqlens.device)
     document_ids = document_ids_from_seqlens(seqlens, num_tokens)
     normal_short = _build_document_block_mask(document_ids, ws_short, window)
     normal_long = _build_document_block_mask(document_ids, ws_long)
-    paired_short = _build_document_block_mask(document_ids.repeat_interleave(2), ws_short, window)
-    return (normal_short, normal_long, paired_short), window
+    paired = paired_window(ws_short, reach)
+    if ws_short_bwd >= paired:  # the cap is at least as narrow as the truncated backward: exact paired backward
+        paired_short = _build_document_block_mask(document_ids.repeat_interleave(2), paired)
+        return (normal_short, normal_long, paired_short), window
+    paired_scalar = window if paired == ws_short else ShortWindow(paired, ws_short_bwd, seqlens.device)
+    paired_short = _build_document_block_mask(document_ids.repeat_interleave(2), paired, paired_scalar)
+    return (normal_short, normal_long, paired_short), (window if paired_scalar is window
+                                                       else ShortWindows(window, paired_scalar))
 
 
 def truncated_reference(q: Tensor, k: Tensor, v: Tensor, doc: Tensor, window: int, window_bwd: int, scale: float,

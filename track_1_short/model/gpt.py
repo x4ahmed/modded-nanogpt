@@ -430,7 +430,10 @@ class GPT(MoEMixin, nn.Module):
     def update_ssmax_window(self, ws_short_tok: int, ws_long_tok: int):
         """Update SSMax window caps in-place (address-stable for sealed CUDA graphs)."""
         ws_s, ws_l = float(ws_short_tok), float(ws_long_tok)
-        self._ssmax_cap.copy_(torch.tensor((ws_s, ws_s, ws_l), dtype=torch.float32))
+        # RTX_PAIRED_REACH (experiment/pr-paired-window): the paired layers' visible keys follow their capped window.
+        ws_p = float(ws_short_tok if not portable_config.PAIRED_REACH
+                     else min(ws_short_tok, 2 * portable_config.PAIRED_REACH))
+        self._ssmax_cap.copy_(torch.tensor((ws_s, ws_p, ws_l), dtype=torch.float32))
 
     def init_mudd(self, num_layers: int, model_dim: int):
         """

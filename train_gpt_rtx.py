@@ -68,7 +68,8 @@ from track_1_short.perf.kernels.moe_mlp import prime_grouped_stage_cache
 from track_1_short.perf.kernels.sampled_cross_entropy import SAMPLED_CE_KERNELS, SAMPLED_CE_LUT_KERNELS
 from track_1_short.perf.pinned_batches import PinnedBatchStaging
 from track_1_short.portable import config as rtx
-from track_1_short.portable.attention import build_training_window_masks, build_window_masks, check_truncated_backward
+from track_1_short.portable.attention import (build_training_window_masks, build_window_masks, check_truncated_backward,
+                                              paired_reach_proof_line)
 from track_1_short.portable.data import MicrobatchLoader, microbatch_cu_seqlens_rows, validation_batches
 from track_1_short.portable.grads import GradAccumulator
 from track_1_short.portable.kernel_checks import check_cplm_lut_matches_plain, check_moe_kernels
@@ -178,6 +179,8 @@ def main():
            f"record's), validation {val_seq}-token forwards, MLP tile 128x{mlp_block_n()}, eval CE slab "
            f"{rtx.EVAL_CE_SLAB_ROWS} rows, steps {total_steps}/{schedule.total_steps}"
            f"{' (PREFLIGHT)' if PREFLIGHT else ''}", console=True)
+    if rtx.PAIRED_REACH:
+        print0(paired_reach_proof_line(rtx.PAIRED_REACH), console=True)
     flush_log()
 
     ########################################

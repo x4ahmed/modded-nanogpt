@@ -34,7 +34,9 @@ class Tee:
 
 
 def configure(args):
-    # Stale debug flags must not turn this into a different execution path.
+    # Stale debug flags must not turn this into a different execution path. This branch's knob stays:
+    # RTX_PAIRED_REACH (experiment/pr-paired-window) checks the capped masks (tools/run_pair.py passes it here).
+    keep = {k: v for k, v in os.environ.items() if k == "RTX_PAIRED_REACH"}
     for key in list(os.environ):
         if key.startswith("RTX_"):
             del os.environ[key]
@@ -48,10 +50,12 @@ def configure(args):
     # the trainer, so it sets it here (callers import torch only after configure). Without it the gate
     # measures ~4 GiB of block-splitting slack that the training run (run_rtx.sh) does not have.
     os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+    os.environ.update(keep)
+    return int(os.environ.get("RTX_PAIRED_REACH") or "0")
 
 
 def run_check(args):
-    configure(args)
+    paired_reach = configure(args)
     import torch
 
     if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
@@ -76,7 +80,9 @@ def run_check(args):
     finally:
         sys.argv[0] = entry_path
 
-    state = {"reset": False, "updates": 0, "final_loss": None, "memory": False}
+    state = {"reset": False, "updates": 0, "final_loss": None, "memory": False, "reach_proof": False}
+    from track_1_short.portable.attention import paired_reach_proof_line
+    reach_proof = paired_reach_proof_line(paired_reach) if paired_reach else None
 
     def finite(label, tensor):
         if tensor is None or not tensor.is_floating_point() or tensor.numel() == 0:
@@ -96,6 +102,8 @@ def run_check(args):
             print0(message, console=console)
             if message == "Resetting model":
                 state["reset"] = True
+            if reach_proof is not None and message == reach_proof:
+                state["reach_proof"] = True
             if message.startswith(("step:", "final_val_loss=")):
                 match = re.search(r"(?:val_loss:|final_val_loss=)(\S+)", message)
                 if match:
@@ -182,6 +190,8 @@ def run_check(args):
     trainer.main()
     if state["updates"] != 2 or state["final_loss"] is None or not state["memory"]:
         raise RuntimeError(f"Incomplete verification: {state}")
+    if reach_proof is not None and not state["reach_proof"]:
+        raise RuntimeError(f"RTX_PAIRED_REACH={paired_reach} not verified: no proof line {reach_proof!r}")
     print(f"RTX5090_CHECK status=pass updates=2 final_val_loss={state['final_loss']:.6f}")
 
 
