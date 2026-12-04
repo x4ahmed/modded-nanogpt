@@ -93,7 +93,7 @@ Never pull new commits into a checkout while a pair runs there (run_pair switche
   ~1-2 mnat of noise. Replacing attention with the convolution costs far more loss than it saves time, even on
   layer 0 alone; adding it buys ~0.4 mnat for +1.9% time. The reach cap is the only live branch.
   NEXT (pre-registered): seeds 1000-1003 at REACH=64 and REACH=128.
-- 2026-12-05 seeds 1000-1003 (mnat; time on the 5090; mean +- SE over 4 seeds):
+- 2026-12-04 seeds 1000-1003 (mnat; time on the 5090; mean +- SE over 4 seeds):
 
   | Reach | Loss delta per seed | Mean loss | Mean time | Price (mnat/%) | Net (% time - loss/1.2) | Verdict |
   |---|---|---|---|---|---|---|
@@ -106,3 +106,4 @@ Never pull new commits into a checkout while a pair runs there (run_pair switche
   Both points pass the pre-registered rule. Their net value at the 1.2 mnat-per-1% bar is the same (~1.2%):
   going from 128 to 64 buys 1.0% more time for 1.2 mnat more loss, exactly the bar. 128 is loss-neutral within
   noise (t ~ 2); 64 has a clear loss cost that a record would have to buy back with steps.
+  User 2026-12-04: both points kept as 8xH100 candidates; first look for more time on top of them.
