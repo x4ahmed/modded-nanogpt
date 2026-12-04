@@ -268,6 +268,19 @@ class PairedWindowTest(unittest.TestCase):
             os.environ.pop("RTX_PAIRED_REACH", None)
             self.assertEqual(check_rtx5090.configure(args), 0)
 
+    def test_smoke_gate_wrapper_matches_train_step(self):
+        # tests/check_rtx5090.py replaces Trainer.train_step with checked_step; it must take every argument the
+        # trainer passes (the 2026-12-04 gate failed on the added `stage`: "takes 4 positional arguments but 5").
+        import ast
+        def args_of(path, name):
+            tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
+            return next(n.args for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == name)
+        step = args_of("train_gpt_rtx.py", "train_step")
+        wrapper = args_of("tests/check_rtx5090.py", "checked_step")
+        self.assertTrue(wrapper.vararg is not None or len(wrapper.args) >= len(step.args))
+        src = (ROOT / "tests/check_rtx5090.py").read_text(encoding="utf-8")
+        self.assertIn("original_step(instance, step, batches, tables, *rest)", src)
+
     def test_untouched_files(self):
         # model/attention.py and model/gpt.py carry the convolution knob (tests/test_paired_conv.py checks
         # that its off path is the baseline's module bit for bit).

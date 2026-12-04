@@ -149,7 +149,7 @@ def run_check(args):
     trainer.LocalNgramTable.accumulate_grad = checked_accumulate
     original_step = trainer.Trainer.train_step
 
-    def checked_step(instance, step, batches, tables):
+    def checked_step(instance, step, batches, tables, *rest):  # rest: the trainer's later arguments (stage)
         compiled_model = instance.model
         microbatch = 0
 
@@ -170,7 +170,7 @@ def run_check(args):
         instance.model = checked_forward
         instance.training_manager.step_optimizers = checked_update
         try:
-            loss = original_step(instance, step, batches, tables)
+            loss = original_step(instance, step, batches, tables, *rest)
         finally:
             instance.model = compiled_model
             instance.training_manager.step_optimizers = original_update
