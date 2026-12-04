@@ -77,3 +77,19 @@ Never pull new commits into a checkout while a pair runs there (run_pair switche
   during the pair"). Cause: the batch script ran from inside the checkout; `git switch baseline` deleted it while
   bash held it open, and on NFS that leaves an untracked `.nfs*` file. Fix: the batch scripts re-run themselves
   from a /tmp copy and stop if the checkout is not clean at start. Not a model or knob failure; rerun both batches.
+- 2026-12-04 rerun (commit 5680cba, seed-999 pairs; price = mnat per 1% time saved; go = loss <= +2, price <= 1.2,
+  saving >= 0.4%):
+
+  | Variant | Loss delta (mnat) | Time | Price | Verdict |
+  |---|---|---|---|---|
+  | REACH=128 | +0.41 | -1.40% (-11.7 s) | 0.29 | go |
+  | REACH=64 | +0.73 | -2.20% (-18.5 s) | 0.33 | go |
+  | conv replace 0,2,5 | +22.43 | -1.98% | 11.3 | no |
+  | conv replace 0,5 | +13.67 | -1.38% | 9.9 | no |
+  | conv replace 0 | +4.10 | -1.00% | 4.1 | no |
+  | conv add 0,2,5 + REACH=128 | -0.38 | +1.91% | slower | no |
+
+  Baseline arms (same seed, same code): 3.294265-3.296305 loss, 838.8-849.9 s, so one pair's loss delta is within
+  ~1-2 mnat of noise. Replacing attention with the convolution costs far more loss than it saves time, even on
+  layer 0 alone; adding it buys ~0.4 mnat for +1.9% time. The reach cap is the only live branch.
+  NEXT (pre-registered): seeds 1000-1003 at REACH=64 and REACH=128.
