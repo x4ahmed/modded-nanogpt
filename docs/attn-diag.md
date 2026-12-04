@@ -30,5 +30,18 @@ cat logs/attn-diag/41067c14-d23b-4fe5-b0f3-eab63419b1fc/summary.md
 Defaults: 4 batches x 4096 queries, final validation windows (from final.snap). `--ws-short/--ws-long` (tokens)
 measure at other windows, e.g. the training end windows.
 
+## Prior art (checked 2026-12-04; GitHub search API + web; upstream "attention" search read ~half of 114 hits)
+- Upstream, per-layer attention variants already in the record: paired heads (#191), mixed q/k widths (#344, #360),
+  learnable XSA per head (#264, #317), long vs short windows, layers 8/10 read cache[7] (#241), MUDD into V (#259).
+- Upstream, score function: #409 Centered Mask-Aware SSMax (per-head log-visibility slope on the logits; open,
+  -0.48 s on #360's base; inside #413/#414 = the frontier we port). No upstream PR on sigmoid/ReLU scores,
+  differential attention, stick-breaking, linear attention, Mamba/DeltaNet or short convs replacing attention.
+- Upstream, negatives: #393 removed the 3/10 output gate (val-neutral, faster) and reports MoE in attention and
+  sigmoid gates worse; #166 found folding sa_lambda into W_O hurt; #49 GQA no net gain.
+- Papers: hybrid stacks mix layer types (local/global 3:1-5:1 in Gemma-style models, SWAN, RATTENTION; linear +
+  full in Kimi Linear; parallel attention + SSM heads in Hymba); gated attention (NeurIPS 2025) best of 30 variants;
+  stick-breaking beats softmax at 1-3B; SSMax beats softmax on length; sigmoid attention worse as a dense LM;
+  Canon layers / dynamic short convs help. None assigns different score functions per layer by measured role.
+
 ## Result
 Not run yet.
