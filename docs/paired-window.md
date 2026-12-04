@@ -42,5 +42,7 @@ grep -h "PAIR_COMPLETE" logs/pair-paired-window-*.console.txt
 ```
 Smoke passes with `RTX5090_CHECK status=pass` and the proof line above.
 
+Overnight, the same in one script (stops at the first failure): `bash tools/paired_window_batch.sh 2>&1 | tee logs/paired-window-batch.console.txt`.
+
 ## Results
 Not run yet.
