@@ -13,6 +13,10 @@ under PORTABLE and default to values sized for one 32 GB RTX 5090:
   RTX_WARMUP_MICROBATCHES  microbatches per warmup step (default 2: compiles every graph and exercises
                          the accumulation path; the warmup is untimed and its state is discarded).
   RTX_MAX_STEPS          stop after this many optimizer steps (smoke tests); the run then validates.
+  RTX_PAIRED_REACH       experiment/paired-window: 0 (default) = the record's masks; R > 0 caps the paired-head
+                         layers' (0, 2, 5) attention reach at R tokens (their mask window, in doubled positions,
+                         becomes min(ws_short, 2R)), every stage and the final validation. A multiple of 64.
+                         Masks only (portable/attention.py build_window_masks).
 """
 import os
 
@@ -28,9 +32,11 @@ VAL_SEQ_LEN = int(os.environ.get("RTX_VAL_SEQ_LEN", "262144"))
 EVAL_CE_SLAB_ROWS = int(os.environ.get("RTX_EVAL_CE_SLAB_ROWS", "4096"))
 WARMUP_MICROBATCHES = int(os.environ.get("RTX_WARMUP_MICROBATCHES", "2"))
 MAX_STEPS = int(os.environ["RTX_MAX_STEPS"]) if os.environ.get("RTX_MAX_STEPS") else None
+PAIRED_REACH = int(os.environ.get("RTX_PAIRED_REACH") or "0")
 
 assert MICROBATCH_TOKENS % 2048 == 0, "microbatches are whole 2048-token units"
 assert NGRAM_DIVISOR >= 1 and NGRAM_DIVISOR & (NGRAM_DIVISOR - 1) == 0 and NGRAM_DIVISOR <= 2048
 assert VAL_SEQ_LEN % 128 == 0, "validation forwards are whole attention blocks"
 assert EVAL_CE_SLAB_ROWS > 0 and WARMUP_MICROBATCHES >= 1
 assert MAX_STEPS is None or MAX_STEPS >= 1
+assert PAIRED_REACH >= 0 and PAIRED_REACH % 64 == 0, f"RTX_PAIRED_REACH={PAIRED_REACH}: 0 or a positive multiple of 64"
