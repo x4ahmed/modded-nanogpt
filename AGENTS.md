@@ -74,8 +74,7 @@
 - One RTX 5090 (SM120, 32 GB); PORTABLE=1.
 - RTX_MICROBATCH_TOKENS=16384; RTX_NGRAM_DIVISOR=32 (2,643,840 n-gram rows).
 - Stage accumulation counts 8/16/24/20/8; retain existing gradient scaling.
-- RTX_VAL_SEQ_LEN=65536; RTX_EVAL_CE_SLAB_ROWS=4096.
-- RTX_WARMUP_MICROBATCHES=2; RTX_MIN_HEADROOM_GIB=1.5.
+- RTX_VAL_SEQ_LEN=65536; RTX_EVAL_CE_SLAB_ROWS=4096. RTX_WARMUP_MICROBATCHES=2; RTX_MIN_HEADROOM_GIB=1.5.
 - Full schedule: 1194 optimizer updates. Unset RTX_MAX_STEPS, RTX_PREFLIGHT and NUM_SCHEDULED_ITERATIONS. Short tests truncate, never rescale schedules.
 - Keep local validation packing fixed; do not claim upstream metric parity.
 
