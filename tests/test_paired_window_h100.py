@@ -147,7 +147,7 @@ class PairedReachH100(unittest.TestCase):
         node = (KIT / "node.sh").read_text()
         self.assertIn("here=records/track_1_short/2026-12-06_PairedWindow128On414", node)
         self.assertIn('python "$here/gpu_check.py"', node)
-        for path in KIT.glob("*"):
+        for path in (p for p in KIT.glob("*") if p.is_file()):
             self.assertNotRegex(path.read_text(), re.compile("stratif", re.I), path.name)
 
 

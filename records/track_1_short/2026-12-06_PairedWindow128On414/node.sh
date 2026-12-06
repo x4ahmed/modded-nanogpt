@@ -2,6 +2,7 @@
 # Everything that runs inside the record's Docker image on the 8xH100 node, from the repository root.
 #
 #   node.sh smoke                     setup, the FA3 window check (gpu_check.py), one candidate run
+#   node.sh profile [args]            setup, FA3 time per layer and stage, record vs caps (fa3_profile.py)
 #   node.sh pool <candidate> <base>   setup, the interleaved pool (run_pool.sh: this branch, PAIRED_REACH=128 by
 #                                     default, vs PR #414 at 5df6c16), the statistics (planned: pool 24 12)
 #
@@ -48,6 +49,9 @@ case $mode in
     smoke)
         python "$here/gpu_check.py"
         bash run.sh
+        ;;
+    profile)
+        python "$here/fa3_profile.py" "${@:2}"
         ;;
     pool)
         bash "$here/run_pool.sh" "${2:?candidate runs}" "${3:?baseline runs}"

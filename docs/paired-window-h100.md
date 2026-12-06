@@ -34,3 +34,15 @@ inherited PAIRED_REACH.
 - Forecast: time -0.3 to -0.6 s (the 5090's -1.9% if the paired layers' attention share is similar on H100; less
   if FA3's attention is a smaller share there); loss +0 to +0.8 mnat.
 - Go: rule 2 passes and the candidate is faster (Welch p < 0.01) -> record PR on #414.
+
+## Pool 1 pulse and the FA3 profile (2026-12-06)
+- First 6 legs (4 + 2): capped 29.544 s (spread 0.008 s), #414 29.674 s on this node: -0.130 s (-0.44%), loss
+  -0.55 mnat (noise). The saving is about a quarter of the 5090's -1.91%: FA3 on H100 is a smaller share of the step.
+  The user stopped the pool after these legs to run pool 4 and the profile; resume with `node.sh pool <24-n> <12-m>`
+  (every finished log counts).
+- `records/.../fa3_profile.py` (`node.sh profile`, one GPU, ~5 min): FA3 forward + backward per attention layer
+  and stage at the real shapes, windows (incl. PR #371's truncated backward) and packed batches, times steps per
+  stage = FA3 seconds per run; scenarios record, paired128, paired64, p128+short256/128 (layers 1, 8),
+  p128+long1024; `--scenario name:paired=R,short=W,long=W` for others. Purpose: the ceiling of each further cut
+  before any 5090 test. CPU tests/test_fa3_profile.py 5 (windows equal gpt.py's, shapes, steps 1049, scenarios,
+  batches equal the loader's packing); suite 14/14.
