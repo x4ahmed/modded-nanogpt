@@ -729,8 +729,9 @@ class GPT(MoEMixin, nn.Module):
                 assert post_skip_gate is not None
                 skip_gate_out = torch.sigmoid(skip_lambda) * post_skip_gate
                 x = x + skip_gate_out * cache[3]
-            elif i in NO_ATTN_LAYERS:
+            elif i in NO_ATTN_LAYERS or i in portable_config.DROP_ATTN_LAYERS:
                 # No attention sublayer: keep the residual scaling and the x0 / bigram injections.
+                # RTX_DROP_ATTN_LAYERS (experiment/pr-layer0-attn) sends attention layers down this path too.
                 x = self._inject(i, scale(resid_lambdas_attn[i], x), x0, x0_bigram, x0_gates, bigram_gates)
             else:
                 ve_gate_head = None  # norm(attn input)[..., :VALUE_EMBED_GATE_CHANNELS], on VALUE_EMBED_GATE_LAYERS

@@ -34,7 +34,9 @@ class Tee:
 
 
 def configure(args):
-    # Stale debug flags must not turn this into a different execution path.
+    # Stale debug flags must not turn this into a different execution path. This branch's knob stays:
+    # RTX_DROP_ATTN_LAYERS (experiment/pr-layer0-attn; tools/run_pair.py passes it here).
+    keep = {k: v for k, v in os.environ.items() if k == "RTX_DROP_ATTN_LAYERS"}
     for key in list(os.environ):
         if key.startswith("RTX_"):
             del os.environ[key]
@@ -48,10 +50,12 @@ def configure(args):
     # the trainer, so it sets it here (callers import torch only after configure). Without it the gate
     # measures ~4 GiB of block-splitting slack that the training run (run_rtx.sh) does not have.
     os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+    os.environ.update(keep)
+    return keep.get("RTX_DROP_ATTN_LAYERS", "")
 
 
 def run_check(args):
-    configure(args)
+    dropped = configure(args)
     import torch
 
     if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
@@ -76,7 +80,9 @@ def run_check(args):
     finally:
         sys.argv[0] = entry_path
 
-    state = {"reset": False, "updates": 0, "final_loss": None, "memory": False}
+    state = {"reset": False, "updates": 0, "final_loss": None, "memory": False, "drop_proof": False}
+    from track_1_short.portable.config import drop_attn_proof_line
+    drop_proof = drop_attn_proof_line(tuple(int(x) for x in dropped.split(","))) if dropped else None
 
     def finite(label, tensor):
         if tensor is None or not tensor.is_floating_point() or tensor.numel() == 0:
@@ -96,6 +102,8 @@ def run_check(args):
             print0(message, console=console)
             if message == "Resetting model":
                 state["reset"] = True
+            if drop_proof is not None and message == drop_proof:
+                state["drop_proof"] = True
             if message.startswith(("step:", "final_val_loss=")):
                 match = re.search(r"(?:val_loss:|final_val_loss=)(\S+)", message)
                 if match:
@@ -182,6 +190,8 @@ def run_check(args):
     trainer.main()
     if state["updates"] != 2 or state["final_loss"] is None or not state["memory"]:
         raise RuntimeError(f"Incomplete verification: {state}")
+    if drop_proof is not None and not state["drop_proof"]:
+        raise RuntimeError(f"RTX_DROP_ATTN_LAYERS={dropped} not verified: no proof line {drop_proof!r}")
     print(f"RTX5090_CHECK status=pass updates=2 final_val_loss={state['final_loss']:.6f}")
 
 

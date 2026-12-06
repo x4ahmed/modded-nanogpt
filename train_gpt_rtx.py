@@ -178,6 +178,8 @@ def main():
            f"record's), validation {val_seq}-token forwards, MLP tile 128x{mlp_block_n()}, eval CE slab "
            f"{rtx.EVAL_CE_SLAB_ROWS} rows, steps {total_steps}/{schedule.total_steps}"
            f"{' (PREFLIGHT)' if PREFLIGHT else ''}", console=True)
+    if rtx.DROP_ATTN_LAYERS:
+        print0(rtx.drop_attn_proof_line(), console=True)
     flush_log()
 
     ########################################
