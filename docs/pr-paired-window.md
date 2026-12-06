@@ -52,3 +52,25 @@ over the other baselines). The two clean 128 pairs agree: -2.84%, -2.73% (-20 s)
   drifted between the two batches, and each pair runs baseline then candidate, so pair-level drift lands in the
   delta. Neither time is trustworthy alone.
 NEXT (proposed): rerun both points interleaved by seed (128 then 64 at each seed) so drift hits both alike.
+
+### Interleaved rerun (2026-12-06, labels pr-paired-window-128-r2 / -64-r2; order per seed: 128 pair, then 64 pair)
+
+| Seed | 128: loss / base s / cand s / time | 64: loss / base s / cand s / time |
+|---|---|---|
+| 1000 | +0.89 / 726.0 / 699.4 / -3.66% | +0.88 / 729.0 / 701.2 / -3.81% |
+| 1001 | +0.77 / 700.1 / 695.1 / -0.72% | +1.13 / 719.3 / 691.7 / -3.85% |
+| 1002 | -0.29 / 705.5 / 697.5 / -1.13% | -0.00 / 699.5 / 694.5 / -0.73% |
+| 1003 | +0.40 / 704.2 / 699.2 / -0.71% | +0.32 / 700.0 / 688.7 / -1.61% |
+| mean | +0.44 +- 0.27, -1.56% +- 0.71 (-11.1 s) | +0.58 +- 0.26, -2.50% +- 0.79 (-18.0 s) |
+
+Pooled with the first batch (8 pairs each, mean +- SE):
+- REACH=128: +0.40 +- 0.18 mnat, -1.91% +- 1.23 (median -1.93%, -14.4 s); price 0.21; net 1.58%. Go, both batches.
+  Without the two disturbed arms (6 pairs): -1.97% +- 0.52.
+- REACH=64: +0.90 +- 0.23 mnat, -1.60% +- 0.61 (-11.5 s); price 0.56; net 0.85%. Go, but the batches disagree
+  (-0.69% first, -2.50% rerun).
+- Noise is in the baseline arms: in the rerun they ran 700-729 s (SD 12 s), the candidates 689-701 s (SD 2-5 s);
+  the slow baselines came early in the batch. Within the same hours the 64 candidates ran 3.8 s faster than the 128
+  candidates, as expected.
+- Versus the #92 port: 128 saves about the same seconds (14 s vs 12.5 s), as forecast; 64 costs less loss here
+  (+0.90 vs +1.53 mnat), maybe because SSMax counts the capped window. The first batch's -2.8% for 128 was optimistic.
+NEXT (user decides): the 64-then-128 schedule on this port, or an 8xH100 interleaved pool of REACH=128.
