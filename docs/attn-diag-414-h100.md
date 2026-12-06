@@ -59,7 +59,7 @@ restore, rank sum, stage-end steps, train_gpt wiring), tests/test_fa3_profile.py
 - Recompute error 2e-3 relative (bf16) at every point.
 
 ### How the model adapts to reach 128 (attn_reach128 vs attn_reach0)
-- Paired layers get more local: within 64 rises to 0.89 / 0.96 / 0.94 (layers 0 / 2 / 5); only 1-2% sits at 128 and
+- Paired layers get more local: within 64 rises to 0.89 / 0.96 / 0.94 (layers 0 / 2 / 5); the edge bucket (>= 128 tokens) holds <= 0.1%, so
   nothing piles up at the edge.
 - Layers 1 and 8 take over mid-range context: mass >= 128 rises 0.16 -> 0.20 (both). Layer 3 turns more local
   (within 8: 0.32 -> 0.42; >= 64: 0.45 -> 0.37). Layer 10 is unchanged.
