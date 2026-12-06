@@ -28,3 +28,40 @@ times are not comparable (extra validations and the recorder run off the clock b
 ## Tests
 tests/test_attn_diag_414.py 7 (recompute = reference attention on plain and paired layers, window 0, recorder swap and
 restore, rank sum, stage-end steps, train_gpt wiring), tests/test_fa3_profile.py 6 (+ per-stage scenarios, sweep).
+
+## Results (Nebius 8xH100, 2026-12-06; logs ../h100-logs/attn-diag-414, complete)
+
+### FA3 time (fa3_profile.txt)
+- FA3 is 3.705 s per GPU = 12.5% of #414's 29.66 s. Paired layers 0/2/5: 0.499 s each (1.50 s); short 1/8: 0.424
+  each; long 3/10: 0.679 each.
+- Predicted saving vs #414 (s per run): paired 128 0.115 (pool 1 measured 0.131, so the profile is ~12% low);
+  schedule 64/128 0.227; paired 64 0.240; + short 256 +0.038; + short 128 +0.085; long 1024 +0.046.
+- Floor: at the smallest window the paired layers still cost 84% of their #414 time (stage 3: 0.530 vs 0.672 ms
+  fwd+bwd). The backward is ~80% of it (stage 3 window 128: fwd 0.110, bwd 0.420 ms) and barely shrinks with the
+  window: #414's truncated backward (PR #371: 256 in stage 2, 384 in stage 3) already took the window-dependent part.
+  The extension stage costs the same at any window. Most paired-layer FA3 time is per-token work, not window work.
+- Ceiling for any paired-window change on #414: ~0.24-0.27 s (0.8-0.9%).
+
+### Where attention lands (#414 windows, final validation; table per stage in the logs)
+| Layer | within 64 | >=128 | >=256 | >=640 | write RMS |
+| --- | --- | --- | --- | --- | --- |
+| 0 paired | 0.82 | 0.10 | 0.03 | 0 | 3.8 |
+| 2 paired | 0.92 | 0.04 | 0.02 | 0 | 15.7 |
+| 5 paired | 0.88 | 0.06 | 0.02 | 0 | 25.2 |
+| 1 short | 0.78 | 0.16 | 0.10 | 0.02 | 12.4 |
+| 8 short | 0.73 | 0.18 | 0.09 | 0.02 | 13.5 |
+| 3 long | 0.55 | 0.34 | 0.24 | 0.12 | 16.3 |
+| 10 long | 0.38 | 0.46 | 0.31 | 0.15 | 14.3 |
+- Same picture as the #92 port (paired 85-89% within 64). Layer 0 is the least local paired layer and writes 4-7x
+  less than the others; layers 2 and 5 are the most local.
+- Paired layers use both copies equally (cross-copy mass 0.51-0.54).
+- Stage 1: paired layers already reach only 64 (100% within 64).
+- Recompute error 2e-3 relative (bf16) at every point.
+
+### How the model adapts to reach 128 (attn_reach128 vs attn_reach0)
+- Paired layers get more local: within 64 rises to 0.89 / 0.96 / 0.94 (layers 0 / 2 / 5); only 1-2% sits at 128 and
+  nothing piles up at the edge.
+- Layers 1 and 8 take over mid-range context: mass >= 128 rises 0.16 -> 0.20 (both). Layer 3 turns more local
+  (within 8: 0.32 -> 0.42; >= 64: 0.45 -> 0.37). Layer 10 is unchanged.
+- So cutting layers 1/8 together with the paired layers would remove the context they now carry.
+- Single diagnostic runs: val 3.2781 (reach 0) / 3.2764 (reach 128); times not comparable (reach 0 ran first, cold).
