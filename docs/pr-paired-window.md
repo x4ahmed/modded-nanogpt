@@ -99,3 +99,22 @@ Pre-registered (seeds 1000-1003 pairs, baseline = pr-baseline; same go rule):
 ```bash
 python -u tools/run_pair.py --seeds 1000 1001 1002 1003 --label pr-paired-window-stages --candidate-env RTX_PAIRED_REACH_STAGES=64,64,64,128,128 2>&1 | tee logs/pair-pr-paired-window-stages.console.txt
 ```
+
+### Stage schedule results (2026-12-06, commit daf1856, node antemurale; 4 smoke gates passed)
+
+| Seed | Loss delta (mnat) | Baseline s | Candidate s | Seconds | Time |
+|---|---|---|---|---|---|
+| 1000 | +0.93 | 708.0 | 698.4 | -9.7 | -1.36% |
+| 1001 | +1.43 | 707.6 | 697.2 | -10.4 | -1.47% |
+| 1002 | +1.82 | 709.6 | 694.4 | -15.2 | -2.14% |
+| 1003 | +1.00 | 709.3 | 694.8 | -14.4 | -2.04% |
+| mean +- SE | +1.30 +- 0.21 | | | -12.4 | -1.75% +- 0.20 |
+
+- Go rule: loss +1.30 <= 2; price 0.74 mnat per 1% <= 1.2; saving 1.75% >= 0.4. **Go**, net 0.67%.
+- Loss misses the forecast (+0.3 to +0.5): it lands with REACH=64 (+0.90 +- 0.23), not REACH=128 (+0.40 +- 0.18).
+  On this port the late 128 stages do not buy the loss back (on the #92 port they did: +0.27 vs +1.53).
+- Time is the cleanest batch on this port: baselines 707.6-709.6 s, candidates 694.4-698.4 s. -1.75% sits between
+  the 128 (-1.91%) and 64 (-1.60%) pooled means, as forecast.
+- Ranking by net: REACH=128 1.58% > REACH=64 0.85% > schedule 0.67%. The schedule costs 3x the loss of 128 for the
+  same saving, so it adds nothing over 128.
+NEXT (user decides): 8xH100 interleaved pool of REACH=128 (with or without 64) against pr-baseline; schedule dropped.
