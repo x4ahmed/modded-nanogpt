@@ -23,6 +23,7 @@ the two windows differ. Validation and the stages without truncation keep the pl
 RTX_PAIRED_REACH (experiment/pr-paired-window, portable/config.py) narrows the paired-head layers' masks (paired_window),
 forward and backward: their truncated backward keeps its own window only where it is narrower than the capped one. The
 rotary tables, attn_scale, bm_size and the window schedule still follow the record's ws_short.
+RTX_PAIRED_REACH_STAGES sets that reach per training stage (stage_paired_reach); validation uses the last stage's.
 
 Carried over from rtx-local-v1 (portable_attention.py), where it ran on an RTX 5090.
 """
@@ -138,14 +139,46 @@ def paired_window(ws_short: int, reach: int) -> int:
     return ws_short if reach == 0 else min(ws_short, 2 * reach)
 
 
-def paired_reach_proof_line(reach: int) -> str:
+def paired_stage_reaches() -> tuple[int, ...]:
+    """The paired layers' reach in every training stage: RTX_PAIRED_REACH_STAGES, else RTX_PAIRED_REACH in all."""
+    c = portable_config
+    reaches = c.PAIRED_REACH_STAGES or (c.PAIRED_REACH,) * len(TRAINING_STAGES)
+    assert len(reaches) == len(TRAINING_STAGES), f"RTX_PAIRED_REACH_STAGES needs {len(TRAINING_STAGES)} values"
+    return reaches
+
+
+def paired_val_reach() -> int:
+    """The paired layers' reach at the final validation: the last training stage's."""
+    return paired_stage_reaches()[-1]
+
+
+def stage_index(stage) -> int:
+    """Position of a TrainingStage (as schedule.lookup returns it: the TRAINING_STAGES object itself)."""
+    return next(i for i, s in enumerate(TRAINING_STAGES) if s is stage)
+
+
+def stage_paired_reach(stage) -> int:
+    """The paired layers' reach in this training stage (training.py tracks it; masks and SSMax cap follow)."""
+    return paired_stage_reaches()[stage_index(stage)]
+
+
+def reach_active() -> bool:
+    return any(paired_stage_reaches())
+
+
+def paired_reach_proof_line(reach: int | None = None) -> str:
     """The startup line of a capped run: the paired layers' reach in tokens (window // 2) in every training
-    stage, in stage order, and at the final validation (the short window there is the last stage's)."""
-    stages = [paired_window(stage.window_sizes[0] * WINDOW_BLOCK, reach) // 2 for stage in TRAINING_STAGES]
-    val = paired_window(TRAINING_STAGES[-1].window_sizes[0] * WINDOW_BLOCK, reach) // 2
-    record = [stage.window_sizes[0] * WINDOW_BLOCK // 2 for stage in TRAINING_STAGES]
-    return (f"RTX_PAIRED_REACH={reach} paired_reach stages={','.join(map(str, stages))} val={val} "
-            f"record={','.join(map(str, record))} layers=paired yarn=record ssmax_cap=capped")
+    stage, in stage order, and at the final validation (the short window there is the last stage's).
+    reach None = the environment's (RTX_PAIRED_REACH or RTX_PAIRED_REACH_STAGES)."""
+    reaches = paired_stage_reaches() if reach is None else (reach,) * len(TRAINING_STAGES)
+    j = lambda xs: ",".join(map(str, xs))  # noqa: E731
+    label = (f"RTX_PAIRED_REACH_STAGES={j(reaches)}" if reach is None and portable_config.PAIRED_REACH_STAGES
+             else f"RTX_PAIRED_REACH={reaches[0]}")
+    ws = [stage.window_sizes[0] * WINDOW_BLOCK for stage in TRAINING_STAGES]
+    stages = [paired_window(w, r) // 2 for w, r in zip(ws, reaches)]
+    val = paired_window(ws[-1], reaches[-1]) // 2
+    return (f"{label} paired_reach stages={j(stages)} val={val} record={j(w // 2 for w in ws)} "
+            f"layers=paired yarn=record ssmax_cap=capped")
 
 
 class ShortWindows:

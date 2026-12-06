@@ -10,6 +10,7 @@ from track_1_short.model.gpt import ForwardScheduleConfig
 from track_1_short.ngram_table import NGRAM_ADAM_PERIOD4_START
 from track_1_short.optim.anvil import RAIL_ENGAGE_STEP, RAIL_FAST_BETA, RAIL_FAST_WEIGHT, AnvilAndAdam, AnvilBank
 from track_1_short.perf.row_prefetch import RowPrefetch
+from track_1_short.portable.attention import paired_val_reach, stage_paired_reach
 from track_1_short.sampled_softmax import SampledLoss
 from track_1_short.schedule import TrainingSchedule, get_rail_beta
 
@@ -162,7 +163,8 @@ class TrainingManager():
 
     def apply_final_ws_ext(self):
         self.ws_long = self.schedule.ws_post_yarn_ext
-        self.model.update_ssmax_window(self.ws_short * BLOCK_SIZE, self.ws_long * BLOCK_SIZE)
+        self.paired_reach = paired_val_reach()
+        self.model.update_ssmax_window(self.ws_short * BLOCK_SIZE, self.ws_long * BLOCK_SIZE, self.paired_reach)
 
     def get_forward_args(self, sampled_loss: SampledLoss | None = None):
         return ForwardScheduleConfig(
@@ -193,8 +195,11 @@ class TrainingManager():
             self.model.yarn_wide.apply(self.ws_long * BLOCK_SIZE, new_ws_long * BLOCK_SIZE)
             for yarn in (self.model.yarn, self.model.yarn_paired_head):
                 yarn.apply(old_ws_short * BLOCK_SIZE, self.ws_short * BLOCK_SIZE)
-        if new_ws_long != self.ws_long or self.ws_short != old_ws_short:
-            self.model.update_ssmax_window(self.ws_short * BLOCK_SIZE, new_ws_long * BLOCK_SIZE)
+        # RTX_PAIRED_REACH_STAGES (experiment/pr-paired-window): the paired reach may change where the windows do not.
+        new_reach = stage_paired_reach(stage)
+        if new_ws_long != self.ws_long or self.ws_short != old_ws_short or new_reach != self.paired_reach:
+            self.model.update_ssmax_window(self.ws_short * BLOCK_SIZE, new_ws_long * BLOCK_SIZE, new_reach)
+        self.paired_reach = new_reach
 
         self.train_max_seq_len = stage.train_max_seq_len
         self.ws_long = new_ws_long
@@ -247,7 +252,8 @@ class TrainingManager():
         self.train_max_seq_len = stage.train_max_seq_len
         for yarn in (self.model.yarn, self.model.yarn_paired_head, self.model.yarn_wide):
             yarn.reset()
-        self.model.update_ssmax_window(self.ws_short * BLOCK_SIZE, self.ws_long * BLOCK_SIZE)
+        self.paired_reach = stage_paired_reach(stage)
+        self.model.update_ssmax_window(self.ws_short * BLOCK_SIZE, self.ws_long * BLOCK_SIZE, self.paired_reach)
 
     def get_state(self):
         return copy.deepcopy(self.optimizer.state_dict())

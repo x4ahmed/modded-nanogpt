@@ -69,7 +69,7 @@ from track_1_short.perf.kernels.sampled_cross_entropy import SAMPLED_CE_KERNELS,
 from track_1_short.perf.pinned_batches import PinnedBatchStaging
 from track_1_short.portable import config as rtx
 from track_1_short.portable.attention import (build_training_window_masks, build_window_masks, check_truncated_backward,
-                                              paired_reach_proof_line)
+                                              paired_reach_proof_line, paired_val_reach, reach_active)
 from track_1_short.portable.data import MicrobatchLoader, microbatch_cu_seqlens_rows, validation_batches
 from track_1_short.portable.grads import GradAccumulator
 from track_1_short.portable.kernel_checks import check_cplm_lut_matches_plain, check_moe_kernels
@@ -123,7 +123,7 @@ class Trainer:
         for batch in batches:
             tokens = batch.inputs.numel()
             masks, short_window = build_training_window_masks(batch.cum_seqlens, tokens, windows.ws_short,
-                                                              windows.ws_long, windows.ws_short_bwd)
+                                                              windows.ws_long, windows.ws_short_bwd, tm.paired_reach)
             # After the last fp8 refresh (end of the previous step), so the gathered rows are current.
             sampled_loss = self.sampled.prepare(step, batch.targets_cpu, self.uncompiled.lm_head_f8_col)
             sink = self.ngram.grad_sink(tokens)
@@ -179,8 +179,8 @@ def main():
            f"record's), validation {val_seq}-token forwards, MLP tile 128x{mlp_block_n()}, eval CE slab "
            f"{rtx.EVAL_CE_SLAB_ROWS} rows, steps {total_steps}/{schedule.total_steps}"
            f"{' (PREFLIGHT)' if PREFLIGHT else ''}", console=True)
-    if rtx.PAIRED_REACH:
-        print0(paired_reach_proof_line(rtx.PAIRED_REACH), console=True)
+    if reach_active():
+        print0(paired_reach_proof_line(), console=True)
     flush_log()
 
     ########################################
@@ -297,7 +297,7 @@ def main():
         batch = next(validation_batches(args.val_files, args.val_tokens, val_seq, staging))
         cfg = training_manager.get_forward_args()
         with torch.no_grad():
-            masks = build_window_masks(batch.cum_seqlens, val_seq, cfg.ws_short, cfg.ws_long)
+            masks = build_window_masks(batch.cum_seqlens, val_seq, cfg.ws_short, cfg.ws_long, paired_val_reach())
             loss = model(batch.inputs, batch.targets, batch.cum_seqlens, batch.ngram_ids, cfg, window_masks=masks).mean()
         print0(f"PREFLIGHT validation forward: {val_seq} tokens, loss {loss.item():.4f} (after warmup updates)", console=True)
         memory.mark("after_validation_forward")
@@ -371,7 +371,7 @@ def main():
             uncompiled.cplm_diag.zero_()
             with torch.no_grad():
                 for batch in val_batches:
-                    masks = build_window_masks(batch.cum_seqlens, val_seq, cfg.ws_short, cfg.ws_long)
+                    masks = build_window_masks(batch.cum_seqlens, val_seq, cfg.ws_short, cfg.ws_long, paired_val_reach())
                     val_loss += model(batch.inputs, batch.targets, batch.cum_seqlens, batch.ngram_ids, cfg,
                                       window_masks=masks).mean()
             val_loss /= len(val_batches)

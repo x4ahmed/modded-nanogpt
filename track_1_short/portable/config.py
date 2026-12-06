@@ -18,6 +18,10 @@ under PORTABLE and default to values sized for one 32 GB RTX 5090:
                          becomes min(ws_short, 2R)), every stage and the final validation, forward and backward; the
                          SSMax visible-key cap of those layers follows (model/gpt.py update_ssmax_window). A multiple
                          of 64. Masks and that cap only (portable/attention.py paired_window).
+  RTX_PAIRED_REACH_STAGES experiment/pr-paired-window: a comma list, one paired reach per training stage (5; 0 = the
+                         record's window in that stage), in place of RTX_PAIRED_REACH (not both). The final validation
+                         uses the last stage's reach. Masks and SSMax paired cap follow the stage
+                         (portable/attention.py stage_paired_reach; training.py advance_schedule).
 """
 import os
 
@@ -34,6 +38,7 @@ EVAL_CE_SLAB_ROWS = int(os.environ.get("RTX_EVAL_CE_SLAB_ROWS", "4096"))
 WARMUP_MICROBATCHES = int(os.environ.get("RTX_WARMUP_MICROBATCHES", "2"))
 MAX_STEPS = int(os.environ["RTX_MAX_STEPS"]) if os.environ.get("RTX_MAX_STEPS") else None
 PAIRED_REACH = int(os.environ.get("RTX_PAIRED_REACH") or "0")
+PAIRED_REACH_STAGES = tuple(int(x) for x in (os.environ.get("RTX_PAIRED_REACH_STAGES") or "").split(",") if x.strip())
 
 assert MICROBATCH_TOKENS % 2048 == 0, "microbatches are whole 2048-token units"
 assert NGRAM_DIVISOR >= 1 and NGRAM_DIVISOR & (NGRAM_DIVISOR - 1) == 0 and NGRAM_DIVISOR <= 2048
@@ -41,3 +46,6 @@ assert VAL_SEQ_LEN % 128 == 0, "validation forwards are whole attention blocks"
 assert EVAL_CE_SLAB_ROWS > 0 and WARMUP_MICROBATCHES >= 1
 assert MAX_STEPS is None or MAX_STEPS >= 1
 assert PAIRED_REACH >= 0 and PAIRED_REACH % 64 == 0, f"RTX_PAIRED_REACH={PAIRED_REACH}: 0 or a positive multiple of 64"
+for _reach in PAIRED_REACH_STAGES:
+    assert _reach >= 0 and _reach % 64 == 0, f"RTX_PAIRED_REACH_STAGES value {_reach}: 0 or a positive multiple of 64"
+assert not (PAIRED_REACH and PAIRED_REACH_STAGES), "set RTX_PAIRED_REACH or RTX_PAIRED_REACH_STAGES, not both"

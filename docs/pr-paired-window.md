@@ -74,3 +74,28 @@ Pooled with the first batch (8 pairs each, mean +- SE):
 - Versus the #92 port: 128 saves about the same seconds (14 s vs 12.5 s), as forecast; 64 costs less loss here
   (+0.90 vs +1.53 mnat), maybe because SSMax counts the capped window. The first batch's -2.8% for 128 was optimistic.
 NEXT (user decides): the 64-then-128 schedule on this port, or an 8xH100 interleaved pool of REACH=128.
+
+## Stage schedule on the #414 port (user 2026-12-06: "build schedule first")
+The best #92 point (experiment/paired-window, REACH_STAGES=64,64,64,128,128: +0.27 mnat, -1.80%, net 1.58%) on this base.
+- Knob `RTX_PAIRED_REACH_STAGES` (portable/config.py): one paired reach per training stage (5 values; 0 = the record's
+  window there), in place of RTX_PAIRED_REACH (not both). The final validation uses the last stage's reach.
+- The training manager tracks the stage's reach (training.py `paired_reach`, set in reset / advance_schedule /
+  apply_final_ws_ext); the trainer builds the training masks with it and the validation masks with the last
+  stage's (portable/attention.py stage_paired_reach / paired_val_reach). The SSMax paired cap follows it too,
+  including at the taper start, where the reach changes (64 -> 128) but the record's windows do not.
+- #414 stages: 280, 315, 375, 59, 20 steps (1049), so 128 covers the last 79 steps. Paired backward stays exact
+  (caps 128/256 doubled positions <= the truncation windows 256/384).
+- Proof line: `RTX_PAIRED_REACH_STAGES=64,64,64,128,128 paired_reach stages=64,64,64,128,128 val=128
+  record=64,192,320,320,384 layers=paired yarn=record ssmax_cap=capped`.
+- CPU tests (tests/test_pr_paired_window.py, 16): resolution, stage lookup by the real schedule, proof line, every
+  stage's mask at its reach = reference with exact backward, the manager's SSMax calls on every transition (taper
+  included) run from training.py's own source, trainer wiring, bad values, smoke gate keeps the knob. Suite 67/67.
+
+Pre-registered (seeds 1000-1003 pairs, baseline = pr-baseline; same go rule):
+- Forecast: loss like REACH=128 (+0.3 to +0.5 mnat); time between REACH=128 and REACH=64, about -1.5 to -2.5%.
+- It joins the 8xH100 pool (with REACH=128 and 64) if it passes; the pool, not this batch, decides between them
+  (5090 batches here differ by up to ~1% from baseline-arm noise).
+
+```bash
+python -u tools/run_pair.py --seeds 1000 1001 1002 1003 --label pr-paired-window-stages --candidate-env RTX_PAIRED_REACH_STAGES=64,64,64,128,128 2>&1 | tee logs/pair-pr-paired-window-stages.console.txt
+```

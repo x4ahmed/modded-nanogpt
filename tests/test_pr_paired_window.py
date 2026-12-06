@@ -7,8 +7,10 @@ every stage's windows, truncated backward included; with a cap the normal short 
 pr-baseline's bit for bit and the paired mask equals the reference "same document, causal, q - k <= min(ws_short,
 2R)" in doubled positions, in the forward and, after enter_backward(), in the backward (its own truncation only
 where the record's backward window is narrower than the cap); the SSMax paired cap follows the window; the proof
-line; bad values fail at import; the smoke gate keeps the knob; only the expected files changed. GPU integration:
-tests/check_rtx5090.py with RTX_PAIRED_REACH set (tools/run_pair.py runs it as the gate).
+line; bad values fail at import; the smoke gate keeps the knob; only the expected files changed.
+RTX_PAIRED_REACH_STAGES (one reach per stage): resolution, stage lookup by schedule, proof line, the training manager's
+SSMax update where only the reach changes (taper), the trainer's mask wiring. GPU integration:
+tests/check_rtx5090.py with the knob set (tools/run_pair.py runs it as the gate).
 """
 import ast
 import importlib.util
@@ -217,6 +219,11 @@ class PrPairedWindowTest(unittest.TestCase):
             model = SimpleNamespace(_ssmax_cap=torch.zeros(3))
             scope["update_ssmax_window"](model, 640, 1408)
             self.assertEqual(tuple(model._ssmax_cap.tolist()), expected, reach)
+            # an explicit stage reach (RTX_PAIRED_REACH_STAGES) wins over the environment's
+            scope["update_ssmax_window"](model, 640, 1408, 64)
+            self.assertEqual(tuple(model._ssmax_cap.tolist()), (640.0, 128.0, 1408.0), reach)
+            scope["update_ssmax_window"](model, 640, 1408, 0)
+            self.assertEqual(tuple(model._ssmax_cap.tolist()), (640.0, 640.0, 1408.0), reach)
 
     def test_proof_line(self):
         line = attention.paired_reach_proof_line(128)
@@ -230,6 +237,13 @@ class PrPairedWindowTest(unittest.TestCase):
             r = subprocess.run([sys.executable, "-c", "import track_1_short.portable.config"], cwd=ROOT, env=env,
                                capture_output=True, text=True)
             self.assertNotEqual(r.returncode, 0, value)
+        for extra in (dict(RTX_PAIRED_REACH_STAGES="64,64,100,128,128"), dict(RTX_PAIRED_REACH_STAGES="64,-64"),
+                      dict(RTX_PAIRED_REACH="64", RTX_PAIRED_REACH_STAGES="64,64,64,128,128")):
+            env = dict(os.environ, PYTHONPATH=str(ROOT), **extra)
+            env.pop("RTX_PAIRED_REACH", None) if "RTX_PAIRED_REACH" not in extra else None
+            r = subprocess.run([sys.executable, "-c", "import track_1_short.portable.config"], cwd=ROOT, env=env,
+                               capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0, extra)
         env = dict(os.environ, RTX_PAIRED_REACH="128", PYTHONPATH=str(ROOT))
         r = subprocess.run([sys.executable, "-c", "import track_1_short.portable.config as c; print(c.PAIRED_REACH)"],
                            cwd=ROOT, env=env, capture_output=True, text=True)
@@ -243,8 +257,13 @@ class PrPairedWindowTest(unittest.TestCase):
             self.assertEqual(check_rtx5090.configure(args), 128)
             self.assertEqual(os.environ["RTX_PAIRED_REACH"], "128")
             self.assertNotIn("RTX_STALE_DEBUG", os.environ)
+        with patch.dict(os.environ, {"RTX_PAIRED_REACH_STAGES": "64,64,64,128,128"}, clear=False):
+            os.environ.pop("RTX_PAIRED_REACH", None)
+            self.assertEqual(check_rtx5090.configure(args), 0)
+            self.assertEqual(os.environ["RTX_PAIRED_REACH_STAGES"], "64,64,64,128,128")
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("RTX_PAIRED_REACH", None)
+            os.environ.pop("RTX_PAIRED_REACH_STAGES", None)
             self.assertEqual(check_rtx5090.configure(args), 0)
 
     def test_only_expected_files_changed(self):
@@ -252,8 +271,101 @@ class PrPairedWindowTest(unittest.TestCase):
                            check=True)
         allowed = {"tools/run_pair.py", "tests/check_rtx5090.py", "tests/test_pr_paired_window.py", "train_gpt_rtx.py",
                    "track_1_short/model/gpt.py", "track_1_short/portable/attention.py",
-                   "track_1_short/portable/config.py", "docs/pr-paired-window.md"}
+                   "track_1_short/portable/config.py", "track_1_short/training.py", "docs/pr-paired-window.md"}
         self.assertLessEqual(set(r.stdout.split()), allowed)
+
+    # ---- RTX_PAIRED_REACH_STAGES ----
+    SCHEDULE = (64, 64, 64, 128, 128)
+
+    def config(self, reach=0, stages=()):
+        return patch.multiple(attention.portable_config, PAIRED_REACH=reach, PAIRED_REACH_STAGES=stages)
+
+    def test_stage_reaches_resolution(self):
+        with self.config():
+            self.assertEqual(attention.paired_stage_reaches(), (0,) * 5)
+            self.assertFalse(attention.reach_active())
+        with self.config(reach=128):
+            self.assertEqual(attention.paired_stage_reaches(), (128,) * 5)
+            self.assertEqual(attention.paired_val_reach(), 128)
+        with self.config(stages=self.SCHEDULE):
+            self.assertEqual(attention.paired_stage_reaches(), self.SCHEDULE)
+            self.assertEqual(attention.paired_val_reach(), 128)
+            self.assertEqual([attention.stage_paired_reach(s) for s in TRAINING_STAGES], list(self.SCHEDULE))
+            self.assertTrue(attention.reach_active())
+        with self.config(stages=(64, 128)), self.assertRaises(AssertionError):
+            attention.paired_stage_reaches()
+
+    def test_stage_index_follows_the_schedule(self):
+        # schedule.lookup must hand back the TRAINING_STAGES objects themselves (stage_index matches by identity)
+        from track_1_short.config import LR_COOLDOWN_FRAC, SPLIT_EMBED_STAGE
+        from track_1_short.schedule import TrainingSchedule
+        sched = TrainingSchedule(TRAINING_STAGES, 981, 20, device=torch.device("cpu"), cooldown_frac=LR_COOLDOWN_FRAC,
+                                 split_embed_stage=SPLIT_EMBED_STAGE, ws_post_yarn_ext=WS_POST_YARN_EXT)
+        self.assertEqual(sched.total_steps, 1049)
+        for i, (start, end) in enumerate(sched.boundaries):
+            self.assertEqual({attention.stage_index(sched.lookup(t)[0]) for t in range(start, end)}, {i})
+
+    def test_stages_proof_line(self):
+        with self.config(stages=self.SCHEDULE):
+            self.assertEqual(attention.paired_reach_proof_line(),
+                             "RTX_PAIRED_REACH_STAGES=64,64,64,128,128 paired_reach stages=64,64,64,128,128 val=128 "
+                             "record=64,192,320,320,384 layers=paired yarn=record ssmax_cap=capped")
+        with self.config(reach=128):  # the single-reach line is unchanged
+            self.assertEqual(attention.paired_reach_proof_line(), attention.paired_reach_proof_line(128))
+
+    def test_schedule_masks_and_exact_paired_backward(self):
+        # every stage's training masks at its scheduled reach: paired mask = reference, never truncated
+        for (ws_short, ws_long, bwd), reach in zip(STAGE_WINDOWS, self.SCHEDULE):
+            for table in TABLES:
+                masks, window = attention.build_training_window_masks(table, NUM_TOKENS, ws_short, ws_long, bwd,
+                                                                      paired_reach=reach)
+                self.assertLessEqual(len(scalars(window)), 1)
+                doc = attention.document_ids_from_seqlens(table, NUM_TOKENS).repeat_interleave(2)
+                self.assertTrue(torch.equal(token_mask(masks[2], 2 * NUM_TOKENS), reference(doc, min(ws_short, 2 * reach))))
+
+    def manager_methods(self):
+        """training.py's advance_schedule / reset / apply_final_ws_ext, run against stubs (it needs triton to import)."""
+        tree = ast.parse((ROOT / "track_1_short/training.py").read_text(encoding="utf-8"))
+        cls = next(n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and
+                   any(isinstance(f, ast.FunctionDef) and f.name == "advance_schedule" for f in n.body))
+        fns = [f for f in cls.body if isinstance(f, ast.FunctionDef) and f.name in ("advance_schedule", "apply_final_ws_ext")]
+        scope = {"BLOCK_SIZE": BLOCK_SIZE, "short_bwd_window_tokens": short_bwd_window_tokens,
+                 "stage_paired_reach": attention.stage_paired_reach, "paired_val_reach": attention.paired_val_reach}
+        exec(compile(ast.Module(body=fns, type_ignores=[]), "training.py", "exec"), scope)
+        return scope
+
+    def test_manager_updates_ssmax_where_only_the_reach_changes(self):
+        calls = []
+        yarn = SimpleNamespace(apply=lambda *a: None)
+        model = SimpleNamespace(yarn=yarn, yarn_paired_head=yarn, yarn_wide=yarn,
+                                update_ssmax_window=lambda s, l, r=None: calls.append((s, l, r)))
+        sched = SimpleNamespace(lookup=lambda step: (TRAINING_STAGES[step], None), mtp_weights={i: 0 for i in range(5)},
+                                prefix_weights={i: 0 for i in range(5)}, ws_post_yarn_ext=WS_POST_YARN_EXT)
+        with self.config(stages=self.SCHEDULE):
+            scope = self.manager_methods()
+            first = TRAINING_STAGES[0]
+            tm = SimpleNamespace(model=model, schedule=sched, ws_short=first.window_sizes[0], ws_long=first.window_sizes[1],
+                                 paired_reach=64)
+            for step in range(1, 5):  # stage transitions 0->1 .. 3->4 (the taper start keeps the windows)
+                scope["advance_schedule"](tm, step)
+                self.assertEqual(tm.paired_reach, self.SCHEDULE[step])
+            scope["apply_final_ws_ext"](tm)
+        w = [s.window_sizes for s in TRAINING_STAGES]
+        self.assertEqual(calls, [(w[1][0] * 128, w[1][1] * 128, 64), (w[2][0] * 128, w[2][1] * 128, 64),
+                                 (w[3][0] * 128, w[3][1] * 128, 128),  # stage 2 -> 3: same windows, new reach
+                                 (w[4][0] * 128, w[4][1] * 128, 128),
+                                 (w[4][0] * 128, WS_POST_YARN_EXT * 128, 128)])
+
+    def test_manager_reset_and_trainer_wiring(self):
+        src = (ROOT / "track_1_short/training.py").read_text(encoding="utf-8")
+        self.assertIn("self.paired_reach = stage_paired_reach(stage)\n        self.model.update_ssmax_window("
+                      "self.ws_short * BLOCK_SIZE, self.ws_long * BLOCK_SIZE, self.paired_reach)", src)
+        trainer = (ROOT / "train_gpt_rtx.py").read_text(encoding="utf-8")
+        self.assertIn("windows.ws_long, windows.ws_short_bwd, tm.paired_reach)", trainer)
+        self.assertEqual(trainer.count("cfg.ws_short, cfg.ws_long, paired_val_reach())"), 2)
+        self.assertEqual(trainer.count("build_window_masks("), 2)  # preflight + validation
+        self.assertEqual(trainer.count("build_training_window_masks(batch"), 1)
+        self.assertIn("if reach_active():\n        print0(paired_reach_proof_line(), console=True)", trainer)
 
 
 if __name__ == "__main__":
