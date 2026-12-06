@@ -62,6 +62,26 @@ class Fa3Profile(unittest.TestCase):
         with self.assertRaises(AssertionError):
             prof.parse_scenario("x:short=100")
 
+    def test_per_stage_scenario_and_sweep(self):
+        sched = prof.parse_scenario("s:paired=64/64/64/128/128")
+        self.assertEqual(sched.caps, {"paired": (64, 64, 64, 128, 128)})
+        self.assertEqual([prof.windows(s, 0, sched)[0] for s in TRAINING_STAGES], [128, 128, 128, 256, 256])
+        self.assertEqual(prof.windows(TRAINING_STAGES[2], 0, sched), (128, 128))  # stage 3 vs taper differ
+        self.assertEqual(prof.windows(TRAINING_STAGES[3], 0, sched), (256, 256))
+        off = prof.parse_scenario("o:short=0/256/256/0/0")
+        self.assertEqual(prof.windows(TRAINING_STAGES[0], 1, off), prof.windows(TRAINING_STAGES[0], 1, prof.Scenario("r")))
+        self.assertEqual(prof.windows(TRAINING_STAGES[1], 1, off), (256, 256))
+        with self.assertRaises(AssertionError):
+            prof.parse_scenario("x:paired=64/128")
+        self.assertIn("sched64-128", [s.name for s in prof.DEFAULT_SCENARIOS])
+        for stage in TRAINING_STAGES:
+            for group, layer, step in prof.SWEEP_GROUPS:
+                sweep = prof.sweep_windows(stage, group, step)
+                record = prof.windows(stage, layer, prof.Scenario("record"))
+                self.assertEqual(sweep[-1], record)  # ends at the record's window
+                self.assertTrue(all(b <= f for f, b in sweep))
+                self.assertEqual(sweep, sorted(sweep))
+
     def test_batches_like_loader(self):
         gen = torch.Generator().manual_seed(0)
         lengths = torch.randint(50, 5000, (3000,), generator=gen)

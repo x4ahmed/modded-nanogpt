@@ -51,6 +51,7 @@ import torch.distributed as dist
 from torch import nn
 
 # torch._inductor.config.coordinate_descent_tuning = True # we have banned this flag for new records because it causes compilation to take 30min
+from track_1_short import attn_diag
 from track_1_short.canonical_mask import BackgroundCanonicalMask
 from track_1_short.config import (
     LR_COOLDOWN_FRAC,
@@ -401,6 +402,12 @@ def main():
     # upload the mask after the last intermediate validation
     canon_upload_from = max((s for s in range(training_schedule.total_steps) if s % args.val_loss_every == 0),
                             default=0) if args.val_loss_every > 0 else 0
+    # ATTN_DIAG (analysis/attn-diag-414-h100): validate (and record attention) at every stage's last step too.
+    diag_steps = set(attn_diag.diag_steps(training_schedule.boundaries)) if attn_diag.ATTN_DIAG else set()
+    if diag_steps:
+        canon_upload_from = max(canon_upload_from, max(diag_steps))
+        print0(f"ATTN_DIAG on: stage-end validations at steps {sorted(diag_steps)} and the final one, "
+               f"{attn_diag.QUERIES} sampled queries per rank and layer", console=True)
 
     # the final validation's batches, prepared on the host from mid-run
     val_prefetch = ValPrefetch(args.val_files, args.val_batch_size, args.val_tokens, env.device)
@@ -441,7 +448,7 @@ def main():
         last_step = (step == training_schedule.total_steps)
         training_manager.advance_schedule(step)
         # --------------- VALIDATION SECTION -----------------
-        if last_step or (args.val_loss_every > 0 and step % args.val_loss_every == 0):
+        if last_step or (args.val_loss_every > 0 and step % args.val_loss_every == 0) or step in diag_steps:
             # The deferred gathers land first: validation reads the banks and, at the last step, ships
             # into them.
             if last_step:
@@ -486,6 +493,22 @@ def main():
             if last_step:
                 canon_mask_builder.release(model.canon_mask)
             model.eval()
+            if attn_diag.ATTN_DIAG:
+                # Off the clock: one eager forward of the first validation batch with the FA3 recorder in place.
+                try:
+                    ngram_table.land(val_pulls[0])
+                    with torch.no_grad(), attn_diag.recording(uncompiled_model) as recorder:
+                        uncompiled_model(val_batches[0].inputs, val_batches[0].targets, val_batches[0].cum_seqlens,
+                                         ngram_table.slots(val_pulls[0], val_batches[0].ngram_ids),
+                                         training_manager.get_forward_args())
+                    summary = attn_diag.summarize(recorder, all_reduce=dist.all_reduce)
+                    stage_label = "final validation" if last_step else "end of stage " + str(1 + next(
+                        n for n, (a, b) in enumerate(training_schedule.boundaries) if a <= step < b))
+                    for line in attn_diag.report_lines(step, stage_label, summary):
+                        print0(line, console=not line.startswith("ATTN_DIAG_JSON"))
+                except Exception as error:  # the diagnostic must not end the run
+                    import traceback
+                    print0(f"ATTN_DIAG failed at step {step}: {error!r} " + traceback.format_exc(), console=True)
             val_loss = 0
             uncompiled_model.cplm_diag.zero_()
             with torch.no_grad():

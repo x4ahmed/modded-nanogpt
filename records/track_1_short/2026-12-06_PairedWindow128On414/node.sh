@@ -3,6 +3,7 @@
 #
 #   node.sh smoke                     setup, the FA3 window check (gpu_check.py), one candidate run
 #   node.sh profile [args]            setup, FA3 time per layer and stage, record vs caps (fa3_profile.py)
+#   node.sh diag [args]               setup, the FA3 profile, then two ATTN_DIAG runs (reach 0 and 128): diag/
 #   node.sh pool <candidate> <base>   setup, the interleaved pool (run_pool.sh: this branch, PAIRED_REACH=128 by
 #                                     default, vs PR #414 at 5df6c16), the statistics (planned: pool 24 12)
 #
@@ -52,6 +53,20 @@ case $mode in
         ;;
     profile)
         python "$here/fa3_profile.py" "${@:2}"
+        ;;
+    diag)
+        # analysis/attn-diag-414-h100: the FA3 profile (with the window sweep), then one diagnostic run each of
+        # PR #414's windows (PAIRED_REACH=0) and window 128: ATTN_DIAG=1 records every layer's attention at the end
+        # of each stage and at the final validation (track_1_short/attn_diag.py). Everything lands in $here/diag/.
+        mkdir -p "$here/diag"
+        python "$here/fa3_profile.py" "${@:2}" 2>&1 | tee "$here/diag/fa3_profile.txt"
+        for reach in 0 128; do
+            before=$(ls logs 2>/dev/null | sort || true)
+            ATTN_DIAG=1 PAIRED_REACH=$reach torchrun --standalone --nproc_per_node=8 train_gpt.py
+            log=$(comm -13 <(echo "$before") <(ls logs | sort) | grep '\.txt$')
+            cp "logs/$log" "$here/diag/attn_reach${reach}_$log"
+            grep -c "^ATTN_DIAG_JSON" "$here/diag/attn_reach${reach}_$log" | sed "s/^/reach $reach: diagnostic points recorded: /"
+        done
         ;;
     pool)
         bash "$here/run_pool.sh" "${2:?candidate runs}" "${3:?baseline runs}"
