@@ -37,4 +37,18 @@ grep -h "PAIR_COMPLETE" logs/pair-pr-paired-window-*.console.txt
 ```
 
 ## Results
-Not run yet.
+2026-12-05, seeds 1000-1003 (commit 1aacb53, node antemurale; mnat; mean +- SE over 4 seeds):
+
+| Reach | Loss delta per seed | Mean loss | Baseline / candidate s per seed | Mean time | Median time | Verdict |
+|---|---|---|---|---|---|---|
+| 128 | +0.15, +0.91, -0.36, +0.70 | +0.35 +- 0.28 | 731.6/710.8, 733.5/766.2*, 786.0*/723.5, 730.5/710.5 | -2.27% +- 2.55 | -2.79% | go on the median; 2 arms disturbed |
+| 64 | +0.27, +1.61, +1.14, +1.82 | +1.21 +- 0.34 | 708.1/715.3, 721.9/705.4, 710.2/711.1, 714.5/703.0 | -0.69% +- 0.76 | -0.74% | no on these numbers (price 1.75) |
+
+*Disturbed arms: seed 1001's candidate (+33 s over the other 128 candidates) and seed 1002's baseline (+53 s
+over the other baselines). The two clean 128 pairs agree: -2.84%, -2.73% (-20 s).
+- Loss: as on the #92 port (+0.35 vs +0.32; +1.21 vs +1.53). SSMax with the capped visible-key count costs nothing.
+- Time does not add up: REACH=64 removes more work than 128 yet saved 0.7% vs 2.8%. The 128 pairs' baselines
+  ran ~731 s, the 64 pairs' (run hours later) ~714 s; the candidates ran 703-723 s in both. The node's speed
+  drifted between the two batches, and each pair runs baseline then candidate, so pair-level drift lands in the
+  delta. Neither time is trustworthy alone.
+NEXT (proposed): rerun both points interleaved by seed (128 then 64 at each seed) so drift hits both alike.
