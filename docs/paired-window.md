@@ -129,3 +129,19 @@ A point beats both candidates if its net (% time saved - loss/1.2) > ~1.2%.
   going from 128 to 64 buys 1.0% more time for 1.2 mnat more loss, exactly the bar. 128 is loss-neutral within
   noise (t ~ 2); 64 has a clear loss cost that a record would have to buy back with steps.
   User 2026-12-04: both points kept as 8xH100 candidates; first look for more time on top of them.
+- 2026-12-05 exploit knobs, seeds 1000-1003 (commit 6c0cd50, node antemurale; baseline arms 822-839 s, faster than
+  the 856-864 s of the REACH rows above, so compare % not seconds; mean +- SE over 4 seeds):
+
+  | Label | Loss delta per seed (mnat) | Mean loss | Mean time | Price (mnat/%) | Net | Verdict |
+  |---|---|---|---|---|---|---|
+  | paired-window-64-valwide | +132.7, +90.8, +111.2, +96.1 | +107.7 +- 9.4 | -1.80% (-14.9 s) | 60 | - | no |
+  | paired-window-stages | +0.77, +0.81, -0.90, +0.38 | +0.27 +- 0.40 | -1.80% +- 0.23 (-15.1 s) | 0.15 | 1.58% | go, best #92 point |
+  | short-window-384 | +0.22, +0.22, +1.18, +0.12 | +0.44 +- 0.25 | +0.03% +- 0.09 | - | - | no (saves nothing) |
+
+  - Val wide: the layers trained at 64 tokens cannot use 384 at validation (+108 mnat on every seed): train and
+    validation reach must match. Its time is REACH=64's minus noise (validation is off the clock).
+  - Stages (64, 64, 64, 128, 128; val 128): REACH=128's loss with more of REACH=64's time; net 1.58% beats both
+    candidates (~1.2%), as pre-registered. Time below the -2.3% forecast (another node; SE 0.23).
+  - Short 384 on layers 1/8: stage 2 is already 384 and stages 3-5 lose only 256 of 640-768 tokens on two
+    one-copy layers, so the work removed is too small to show; no-go (saving < 0.4%).
+  NEXT: stages on the PR #414 port (experiment/pr-paired-window) if the user wants it; 8xH100 check of the best point.
