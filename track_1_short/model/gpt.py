@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from track_1_short.config import COPY_TOKEN_ID
+from track_1_short.config import COPY_TOKEN_ID, paired_window_tokens
 from track_1_short.exact_levers import MLP_GRAD_IN_PLACE
 from track_1_short.model.attention import AttnArgs, CausalSelfAttention, Yarn
 from track_1_short.model.layers import CastedLinearT, next_multiple_of_n, norm
@@ -420,13 +420,15 @@ class GPT(MoEMixin, nn.Module):
         )
         # Centered mask-aware SSMax (PR #409): 1 learned fp32 slope per attention head (+42 scalars).
         self.ssmax_scale = nn.Parameter(torch.zeros(len(ATTN_LAYERS), self.num_heads))
-        # Address-stable [ws_short, ws_short, ws_long] window cap buffer updated in-place across schedule stages.
+        # Address-stable [ws_short, ws_paired, ws_long] window cap buffer updated in-place across schedule stages.
         self.register_buffer("_ssmax_cap", torch.full((3,), 1e9, device=self.device), persistent=False)
 
     def update_ssmax_window(self, ws_short_tok: int, ws_long_tok: int):
         """Update SSMax window caps in-place (address-stable for sealed CUDA graphs)."""
         ws_s, ws_l = float(ws_short_tok), float(ws_long_tok)
-        self._ssmax_cap.copy_(torch.tensor((ws_s, ws_s, ws_l), dtype=torch.float32))
+        # PAIRED_REACH: the paired layers' visible keys follow their capped window (doubled positions).
+        ws_p = float(paired_window_tokens(ws_short_tok))
+        self._ssmax_cap.copy_(torch.tensor((ws_s, ws_p, ws_l), dtype=torch.float32))
 
     def init_mudd(self, num_layers: int, model_dim: int):
         """
@@ -621,6 +623,12 @@ class GPT(MoEMixin, nn.Module):
         # truncated attention backward on the short layers
         ws_short_bwd = schedule_cfg.ws_short_bwd if self.training else ws_short
         bm_sizes_bwd = [ws_long if i in LONG_WINDOW_LAYERS else ws_short_bwd for i in range(self.num_layers)]
+        # PAIRED_REACH (experiment/paired-window-h100): the paired-head layers' window (doubled positions) is capped;
+        # their backward stays truncated only where the record's truncation is narrower than the cap.
+        ws_paired = paired_window_tokens(ws_short)
+        for i in PAIRED_HEAD_LAYERS:
+            bm_sizes[i] = ws_paired
+            bm_sizes_bwd[i] = min(ws_short_bwd, ws_paired)
         key_offset = [i in LONG_WINDOW_LAYERS for i in range(self.num_layers)]
 
         # FP8 is training-only; validation runs the bf16 path.

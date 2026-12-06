@@ -56,6 +56,7 @@ from track_1_short.config import (
     LR_COOLDOWN_FRAC,
     SPLIT_EMBED_STAGE,
     TRAINING_STAGES,
+    paired_reach_proof_line,
     WS_POST_YARN_EXT,
     Hyperparameters,
 )
@@ -229,6 +230,7 @@ def main():
     print0(f"[config] steps {args.num_scheduled_iterations} scheduled + {growth_steps} growth + "
            f"{args.num_extension_iterations} extension = {training_schedule.total_steps}; "
            f"seed {'random' if args.train_seed is None else args.train_seed}; train files {args.train_files}", console=True)
+    print0(paired_reach_proof_line(), console=True)
     print0(f"[config] MoE {MOE_EXPERTS} experts x h{MOE_HIDDEN}, top-{MOE_TOPK}, layers {MOE_LAYERS}, aux {MOE_AUX}; "
            f"ANVIL {len(ANVIL_MAPS)}-map cascade, expert-bank margin {MOE_ANVIL_MARGIN} (dense banks {FROBENIUS_MARGIN}); "
            f"skipped layers {sorted(NO_MLP_LAYERS)}, attention-less layers {sorted(NO_ATTN_LAYERS)}, no attention output gate; "
