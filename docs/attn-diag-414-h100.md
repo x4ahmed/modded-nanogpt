@@ -65,3 +65,18 @@ restore, rank sum, stage-end steps, train_gpt wiring), tests/test_fa3_profile.py
   (within 8: 0.32 -> 0.42; >= 64: 0.45 -> 0.37). Layer 10 is unchanged.
 - So cutting layers 1/8 together with the paired layers would remove the context they now carry.
 - Single diagnostic runs: val 3.2781 (reach 0) / 3.2764 (reach 128); times not comparable (reach 0 ran first, cold).
+
+### Step time and loss by stage (2026-12-09, from the diag and pool-1 logs)
+| Stage | Steps | Tokens/rank | ms/step | s per run | share | Val at stage end (reach 128 run) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 280 | 16,384 | 15.2 | 4.3 | 15% | 4.460 |
+| 2 | 315 | 32,768 | 25.9 | 8.2 | 28% | 3.693 |
+| 3 | 375 | 49,152 | 38.4 | 14.4 | 49% | 3.332 |
+| taper | 59 | 40,960 | 36.6-38.3 | 2.3 | 8% | 3.294 |
+| extension | 20 | 16,384 | ~21.5 | 0.45 | 2% | 3.276 (final) |
+- A line through stages 1-3 gives ~0.65-0.71 us per token plus ~3.6-4.5 ms per step that does not depend on the
+  batch (optimizer, unhidden communication, launches): ~4 s of the run, ~14%. Fewer, larger steps amortize it.
+- The taper costs as much per step as stage 3 with 17% fewer tokens (~0.94 vs 0.78 us/token, ~0.3 s): not attention
+  (FA3 per call is cheaper there); likely its full-vocabulary loss head.
+- The copy pointer (CPLM) is worth 87 mnat at the final validation (lm_nll 3.363 vs nll 3.276; copy share 6.3%).
+- The last 21 steps (extension) take 17 mnat in 0.45 s; the end of the schedule is very loss-sensitive.
