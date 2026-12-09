@@ -32,3 +32,9 @@ path, smoke gate keeps the knob, trainer prints the line, only expected files ch
 - Stop early (user watching): two seeds both above +5 mnat.
 - If it fails narrowly (+2.4 to +5): next is a local-window layer 0 (8 or 32 tokens), the case for a custom
   small-window kernel; not built.
+
+## Result
+2026-12-09, seed 1000 (ac98e2b, logs/pairs/20261209T002543Z on Sarmata): baseline 3.296034 / 708.9 s, candidate
+3.307695 / 686.5 s = **+11.66 mnat**, -3.16% (-22.4 s). About 10 pair SDs of loss: far over the +2.4 go bar and the
++5 stop line after one seed; price 3.7 mnat per 1% (bar 1.2). Layer 0's attention matters much more than its small
+write suggests (the #92-port conv kept part of it: +4.1). Verdict: NO; recommended stopping the remaining seeds.
