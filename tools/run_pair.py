@@ -5,8 +5,8 @@ is the pinned pr422-moe-baseline commit, the full run is 981 + 48 + 20 = 1049 up
 
 Start on a clean checkout of a branch that descends from the pinned pr422-moe-baseline. For each
 seed, the baseline commit trains first, then the candidate, with the same frozen settings; time and
-loss are compared only within that pair. Gate first: the candidate's GPU smoke check, outside both
-timers. The program loads before switching branches and imports only the standard library; it restores
+loss are compared only within that pair. Smoke checks run outside both timers. With --check-baseline the pinned
+control is checked first, followed by the usual candidate check. The program loads before switching branches and imports only the standard library; it restores
 the candidate checkout even if a run fails. Commits, results and console logs are kept in
 logs/pairs/<UTC>/seed-<seed>.json. No jobs are submitted.
 
@@ -37,7 +37,7 @@ BASELINE_COMMIT = "f369135afcb9e1f794864d23b57ec15376379075"  # pr422-moe-baseli
 FULL_UPDATES = 1049
 FULL_SCHEDULED = 981  # NUM_SCHEDULED_ITERATIONS of the full run; the other 68 updates do not scale
 SCHEDULED = "NUM_SCHEDULED_ITERATIONS"
-# Gates on the candidate checkout before any training; "{seed}" becomes the first seed.
+# Gates before any training; "{seed}" becomes the first seed.
 GATES = (("tests/check_rtx5090.py", "--seed", "{seed}"),)
 UPLOADER = "tools/upload_wandb.py"
 LABEL = re.compile(r"[a-z0-9][a-z0-9.-]*")
@@ -100,12 +100,27 @@ def read_result(log, updates=FULL_UPDATES):
     return result
 
 
-def run_arm(branch, commit, seed, env):
-    if git("status", "--porcelain"):
-        raise RuntimeError("Checkout changed during the pair; refusing to switch branches.")
+def require_clean():
+    changes = git("status", "--porcelain")
+    if changes:
+        raise RuntimeError(f"Checkout has changes. Stopping before training or switching branches.\n{changes}")
+
+
+def switch_to(branch, commit):
+    require_clean()
     git("switch", branch)
     if git("rev-parse", "HEAD") != commit:
         raise RuntimeError(f"{branch} changed after pair preparation")
+
+
+def smoke(seed, env):
+    for gate in GATES:
+        command = [part.format(seed=seed) for part in gate]
+        subprocess.run([sys.executable, "-u", *command], cwd=ROOT, env=env, check=True)
+
+
+def run_arm(branch, commit, seed, env):
+    switch_to(branch, commit)
     before = set((ROOT / "logs").glob("*.console.txt"))
     print(f"\nPAIR arm={branch} seed={seed} commit={commit}", flush=True)
     subprocess.run(["bash", "run_rtx.sh"], cwd=ROOT, env=env, check=True)
@@ -129,6 +144,7 @@ def paired_deltas(baseline, candidate):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-baseline", action="store_true", help="Smoke-test the pinned control first.")
     parser.add_argument("--seeds", nargs="+", type=int, default=[999])
     parser.add_argument("--label", help="W&B experiment label; default: branch name without experiment/.")
     parser.add_argument("--candidate-env", action="append", default=[], metavar="KEY=VALUE",
@@ -144,8 +160,9 @@ def main():
     if len(set(args.seeds)) != len(args.seeds) or any(seed < 0 for seed in args.seeds):
         parser.error("seeds must be distinct nonnegative integers")
     experiment = git("branch", "--show-current")
-    if not experiment or experiment == BASELINE or git("status", "--porcelain"):
-        raise RuntimeError("Start on a clean experiment-branch checkout (not baseline, not detached).")
+    if not experiment or experiment == BASELINE:
+        raise RuntimeError(f"Expected an experiment branch. Current checkout: {experiment or 'detached HEAD'}")
+    require_clean()
     label = args.label or experiment.removeprefix("experiment/")
     if not LABEL.fullmatch(label) or label.startswith("baseline"):
         raise RuntimeError(f"Invalid W&B label {label!r}: lowercase letters, digits, '.', '-'; not baseline*.")
@@ -154,10 +171,16 @@ def main():
     candidate_commit = git("rev-parse", "HEAD")
     if candidate_commit == BASELINE_COMMIT or git("merge-base", BASELINE, "HEAD") != BASELINE_COMMIT:
         raise RuntimeError("Candidate must be a new commit descending from the frozen baseline.")
-    env = run_env(args.seeds[0]) | candidate_env
-    for gate in GATES:
-        command = [part.format(seed=args.seeds[0]) for part in gate]
-        subprocess.run([sys.executable, "-u", *command], cwd=ROOT, env=env, check=True)
+    if args.check_baseline:
+        try:
+            switch_to(BASELINE, BASELINE_COMMIT)
+            smoke(args.seeds[0], run_env(args.seeds[0]))
+        finally:
+            git("switch", experiment)
+        if git("rev-parse", "HEAD") != candidate_commit:
+            raise RuntimeError("Candidate changed during the baseline smoke test")
+        require_clean()
+    smoke(args.seeds[0], run_env(args.seeds[0]) | candidate_env)
     folder = ROOT / "logs" / "pairs" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     folder.mkdir(parents=True, exist_ok=False)
     for seed in args.seeds:

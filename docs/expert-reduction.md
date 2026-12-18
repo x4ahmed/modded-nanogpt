@@ -30,3 +30,19 @@ The pair runner checks the 768 branch before timing either arm. Both checks must
 The runner verifies the actual widths from the startup messages and writes them alongside the
 loss and time differences in `logs/pairs/<UTC>/seed-999.json`. Look for `PAIR_COMPLETE`.
 Review both deltas and GPU fallback messages before deciding on more seeds.
+
+## Resume after the control smoke check
+
+The original wrapper kept a candidate-only script open during the switch to the baseline.
+A shared filesystem can keep that file visible until Bash exits. The checkout was clean
+after exit on the first attempt, so the exact transient path is unknown. The launcher
+now replaces Bash with the pair runner before switching. The runner reports dirty paths.
+
+If the pinned baseline passed its two-update smoke check and neither full arm started,
+resume from the clean candidate checkout in the same allocation. This still checks the
+768 candidate and runs both full arms. If Git lists changes, inspect them before continuing.
+
+```bash
+set -o pipefail
+python -u tools/run_pair.py --seeds 999 --label moe768 --candidate-env RTX_MOE_HIDDEN=768 2>&1 | tee logs/phase4-moe768-resume.console.txt
+```

@@ -21,7 +21,7 @@ def fake_git(state):
         if args[0] == "branch":
             return state["branch"]
         if args[0] == "status":
-            return ""
+            return state.get("status", "")
         if args[0] == "switch":
             state["branch"] = args[1]
             return ""
@@ -34,6 +34,37 @@ def fake_git(state):
 
 
 class PairedRunTests(unittest.TestCase):
+    def test_launcher_hands_off_before_any_checkout(self):
+        wrapper = (ROOT / "tools/run_expert_reduction.sh").read_text()
+        self.assertNotIn("git switch", wrapper)
+        self.assertIn("exec python -u tools/run_pair.py --check-baseline", wrapper)
+
+    def test_dirty_checkout_prints_path_and_stops_before_gate(self):
+        state = {"branch": EXPERIMENT, "status": "?? tools/.nfs123"}
+        with patch.object(pair, "git", fake_git(state)), patch.object(pair.subprocess, "run") as run, \
+                patch.object(sys, "argv", ["pair"]):
+            with self.assertRaisesRegex(RuntimeError, r"tools/\.nfs123"):
+                pair.main()
+            run.assert_not_called()
+
+    def test_control_gate_restores_branch_and_isolates_candidate_env(self):
+        for fail_control in (True, False):
+            state = {"branch": EXPERIMENT}
+            checks = []
+
+            def gate(cmd, **kwargs):
+                self.assertEqual(cmd[2:], ["tests/check_rtx5090.py", "--seed", "999"])
+                checks.append((state["branch"], kwargs["env"].get("RTX_MOE_HIDDEN")))
+                if fail_control or state["branch"] == EXPERIMENT:
+                    raise subprocess.CalledProcessError(1, cmd)
+
+            with patch.object(pair, "git", fake_git(state)), patch.object(pair.subprocess, "run", gate), \
+                    patch.object(sys, "argv", ["pair", "--check-baseline", "--candidate-env", "RTX_MOE_HIDDEN=768"]):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    pair.main()
+            self.assertEqual(checks, [(pair.BASELINE, None)] + ([] if fail_control else [(EXPERIMENT, "768")]))
+            self.assertEqual(state["branch"], EXPERIMENT)
+
     def exercise_pair(self, fail_candidate=False, fail_upload=False, argv=("--seeds", "999")):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
