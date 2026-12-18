@@ -1,6 +1,6 @@
 # Phase 4, idea 3 • Decay the MoE load-balancing loss
 
-**Status (2026-12-18)** — Built, CPU tests pass, not run on the GPU yet.
+**Status (2026-12-18)** — Seed 999 completed on the RTX 5090. Loss improved by 0.001558, short of the 0.002 threshold. Timing remains uncertain.
 
 Branch `experiment/moe-aux-decay` from the RTX control `pr422-moe-baseline` f369135 (PR #414 port + #422 MoE kernels).
 One knob, `RTX_MOE_AUX_END=e` (unset = the control, bit for bit: the Python constant 0.01, no buffer).
@@ -34,7 +34,7 @@ CPU: `tests/test_moe_aux.py` (5) and the proof lines in `tests/test_pair_runner.
 
 - Loss: -1.56 mnat, better but inside the 2 mnat bar (same-seed pair noise on this port ~0.5-1.4 mnat SD).
   By the pre-registered rule, no seeds 1000-1003; the user decides.
-- Time: not judged. The knob adds one 4-byte fill per step and the dropless grouped GEMMs cost the same for any
-  balance (at most 7 extra 128-row pad tiles per layer), so no real saving is expected. The control arm was ~20 s
-  slower than the idea 1 control (745.7 vs 725.5 s), as baseline arms have drifted on this node before (700-731 s).
+- The control was the slowest of the four seed-999 controls (720.966 to 745.713 s). The schedule keeps
+  the expert count and width fixed. Review per-step timings and stalls before attributing the 39.562 s
+  difference to auxiliary decay.
 - From the user's PAIR_COMPLETE line only; the console log (logs/phase4-moe-aux-decay0.console.txt) was not reviewed.
