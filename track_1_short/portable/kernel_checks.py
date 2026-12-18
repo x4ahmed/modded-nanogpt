@@ -67,7 +67,7 @@ def _rel(got, want) -> float:
     return float((got - want).norm() / want.norm().clamp_min(1e-30))
 
 
-def moe_kernel_report(experts: int = 8, hidden: int | None = None, dim: int = 768, tokens: int = 4096, seed: int = 7,
+def moe_kernel_report(experts: int | None = None, hidden: int | None = None, dim: int = 768, tokens: int = 4096, seed: int = 7,
                       device: str = "cuda"):
     """{kernel: (ok, detail)} for every kernel of one routed MoE forward + backward on random data. References are fp32
     torch on the kernels' own fp8 inputs, so only accumulation order and the output rounding separate them."""
@@ -75,6 +75,9 @@ def moe_kernel_report(experts: int = 8, hidden: int | None = None, dim: int = 76
     if hidden is None:
         from track_1_short.model.moe import MOE_HIDDEN
         hidden = MOE_HIDDEN
+    if experts is None:   # the run's own count (RTX_MOE_EXPERTS), so the fused router is checked at its lanes
+        from track_1_short.model.moe import MOE_EXPERTS
+        experts = MOE_EXPERTS
     dev = torch.device(device)
     g = torch.Generator(device=dev)
     g.manual_seed(seed)

@@ -71,6 +71,7 @@ from track_1_short.portable import config as rtx
 from track_1_short.portable.attention import build_training_window_masks, build_window_masks, check_truncated_backward
 from track_1_short.portable.data import MicrobatchLoader, microbatch_cu_seqlens_rows, validation_batches
 from track_1_short.portable.grads import GradAccumulator
+from track_1_short.portable import moe_aux
 from track_1_short.portable.kernel_checks import check_cplm_lut_matches_plain, check_moe_kernels
 from track_1_short.portable.memory import MemoryReport, gib
 from track_1_short.portable.sampled import PortableSampledSoftmax
@@ -118,6 +119,9 @@ class Trainer:
         # The sampled lm_head dW follows the record's rows per rank on this step, not the microbatch's
         # (perf/kernels/sampled_head.py STEP_ROWS); the compiled graphs specialize on it.
         sampled_head.STEP_ROWS = tm.schedule.lookup(step)[0].batch_size // rtx.VIRTUAL_WORLD
+        if moe_aux.MOE_AUX_END is not None:
+            # This step's load-balancing weight (an async H2D fill, ahead of the step's forwards).
+            self.uncompiled._moe_aux_weight.fill_(moe_aux.aux_weight(step, tm.schedule.total_steps))
         loss_sum = torch.zeros((), dtype=torch.float32, device=self.device)
         for batch in batches:
             tokens = batch.inputs.numel()
@@ -204,6 +208,8 @@ def main():
     # Every MoE kernel against torch on this card (a failing grouped GEMM moves to cuBLAS), before anything trains on them.
     assert model.moe_bank.size(1) == MOE_HIDDEN
     print0(f"RTX_MOE pr=422 experts={MOE_EXPERTS} hidden={model.moe_bank.size(1)} topk={MOE_TOPK}", console=True)
+    if moe_aux.MOE_AUX_END is not None:
+        print0(moe_aux.proof_line(), console=True)
     problem = check_moe_kernels(print0)
     assert problem is None, f"[moe] {problem}"
     print0(f"[kernels] dense G3 (Gluon) {mlp_g3._g3_ok[0]} ({mlp_g3.G3_FALLBACK_REASON}), grouped MoE G3 {moe_mlp.MOE_G3} "

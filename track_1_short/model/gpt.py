@@ -19,6 +19,7 @@ from track_1_short.model.moe import (
     MoEMixin,
 )
 from track_1_short.ngram_norm_map import NORM_MAP
+from track_1_short.portable.moe_aux import MOE_AUX_END
 from track_1_short.ngram_table import NGRAM_SIGN_POOL_ROWS
 from track_1_short.perf.kernels.cplm import cplm_loss
 from track_1_short.perf.kernels.cross_entropy import lm_head_inverse_scale, quantize_lm_head_dual
@@ -868,7 +869,9 @@ class GPT(MoEMixin, nn.Module):
         if self.training:
             # The caller sums the per-token losses, so adding the load-balancing loss to every token weighs it like
             # MOE_AUX times itself next to the mean cross-entropy. Training only: validation is pure CE.
-            loss_per_token = loss_per_token + MOE_AUX * moe_aux
+            # RTX_MOE_AUX_END: the weight is this step's (portable/moe_aux.py); unset, the control's constant.
+            aux_w = MOE_AUX if MOE_AUX_END is None else self._moe_aux_weight
+            loss_per_token = loss_per_token + aux_w * moe_aux
         return loss_per_token
 
     def _loss(self, x, input_seq, target_seq, seqlens, mtp_weights, prefix_weight, sampled_loss):
