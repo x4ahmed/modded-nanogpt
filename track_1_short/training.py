@@ -10,6 +10,7 @@ from track_1_short.model.gpt import ForwardScheduleConfig
 from track_1_short.ngram_table import NGRAM_ADAM_PERIOD4_START
 from track_1_short.optim.anvil import RAIL_ENGAGE_STEP, RAIL_FAST_BETA, RAIL_FAST_WEIGHT, AnvilAndAdam, AnvilBank
 from track_1_short.perf.row_prefetch import RowPrefetch
+from track_1_short.portable.moe_shared import LABEL as SHARED_LABEL, MOE_SHARED
 from track_1_short.sampled_softmax import SampledLoss
 from track_1_short.schedule import TrainingSchedule, get_rail_beta
 
@@ -95,6 +96,11 @@ class TrainingManager():
             "ssmax_scale":  {"optim": "adam", "comms": "replicated", "adam_betas": [0.9, 0.99], "lr_mul": 0.5, "wd_mul": 0.0},
         })
 
+        # RTX_MOE_SHARED (portable/moe_shared.py): the shared experts' bank, an ANVIL bank like mlp_bank, updated right
+        # after the routed experts. Absent (the control), it is in none of the tables.
+        if MOE_SHARED:
+            self.param_table[SHARED_LABEL] = {"optim": "anvil", "comms": "sharded", "adam_betas": None}
+
         # NCCL runs one stream in enqueue order and future.wait() is a stream wait, so scatter_order is
         # the comms schedule (record #360). The replicated params are all-reduced as one flat buffer ahead
         # of all of these (perf/replicated_adam.py); their entries here only name them. The labels in
@@ -129,6 +135,9 @@ class TrainingManager():
             "post_lambdas", "resid_lambdas", "copy_qk_bank", "copy_k_sink", "copy_qk_gain", "mudd_w2", "mudd_w2g", "mudd_gate_w2", "mudd_w1", "mudd_gate_w1",
             "moe_router", "moe_bank", "mlp_bank",
         ]
+        if MOE_SHARED:
+            self.scatter_order.insert(self.scatter_order.index("moe_bank") + 1, SHARED_LABEL)
+            self.work_order.insert(self.work_order.index("moe_bank") + 1, SHARED_LABEL)
 
         self.adam_defaults = adam_defaults = dict(
             lr=0.008,

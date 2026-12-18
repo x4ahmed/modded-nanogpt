@@ -28,6 +28,7 @@ import torch.distributed as dist
 from track_1_short.exact_levers import TAIL_OPT
 from track_1_short.ngram_table import NGRAM_ADAM_PERIOD4_START
 from track_1_short.perf.kernels.lerp import lerp_upcast_
+from track_1_short.portable.moe_shared import LABEL as SHARED_LABEL, MOE_SHARED
 
 TAIL_EMA_WINDOW = 298
 TAIL_EMA_BLEND = 0.65
@@ -48,7 +49,9 @@ BANK_BLEND_RATE = 2.0 / (BANK_BLEND_WINDOW // BANK_BLEND_PERIOD + 1)
 BANK_BLEND = 0.55
 RICHARDSON_W = 0.2007
 
-DECONTRACTION_LABELS = ("embed", "lm_head", "mlp_bank", "qk_bank", "vo_bank", "moe_bank")
+# RTX_MOE_SHARED: the shared experts' bank is averaged, blended and norm-restored exactly as mlp_bank.
+_SHARED = (SHARED_LABEL,) if MOE_SHARED else ()
+DECONTRACTION_LABELS = ("embed", "lm_head", "mlp_bank", "qk_bank", "vo_bank", "moe_bank") + _SHARED
 
 
 @dataclass
@@ -91,14 +94,15 @@ class TailAverages:
         self.accumulators = [
             TailAccumulator("tail-ema", ("lm_head", "embed"), TAIL_EMA_WINDOW, tail_ema_rate,
                             {"lm_head": TAIL_EMA_BLEND, "embed": TAIL_EMA_BLEND}),
-            TailAccumulator("tail-avg", ("vo_bank", "mlp_bank", "moe_bank"), TAIL_AVG_WINDOW,
+            TailAccumulator("tail-avg", ("vo_bank", "mlp_bank", "moe_bank") + _SHARED, TAIL_AVG_WINDOW,
                             lambda s, n: TAIL_AVG_RATE if (n - 1 - s) % TAIL_AVG_PERIOD == 0 else None,
-                            {"vo_bank": None, "mlp_bank": None, "moe_bank": None}),
-            TailAccumulator("bank-blend", ("qk_bank", "vo_bank", "mlp_bank", "moe_bank"), BANK_BLEND_WINDOW,
+                            {"vo_bank": None, "mlp_bank": None, "moe_bank": None} | {s: None for s in _SHARED}),
+            TailAccumulator("bank-blend", ("qk_bank", "vo_bank", "mlp_bank", "moe_bank") + _SHARED, BANK_BLEND_WINDOW,
                             # every BANK_BLEND_PERIOD-th step, plus the final two so the last iterate is always in
                             lambda s, n: BANK_BLEND_RATE if s % BANK_BLEND_PERIOD == 1 or s >= n - 2 else None,
                             {"qk_bank": BANK_BLEND, "vo_bank": BANK_BLEND - RICHARDSON_W,
-                             "mlp_bank": BANK_BLEND - RICHARDSON_W, "moe_bank": BANK_BLEND - RICHARDSON_W}),
+                             "mlp_bank": BANK_BLEND - RICHARDSON_W, "moe_bank": BANK_BLEND - RICHARDSON_W}
+                            | {s: BANK_BLEND - RICHARDSON_W for s in _SHARED}),
             TailAccumulator("value-embed-avg", ("value_embeds",), VALUE_EMBED_AVG_WINDOW,
                             lambda s, n: VALUE_EMBED_AVG_RATE if value_embed_updates(s) else None,
                             {"value_embeds": None}),

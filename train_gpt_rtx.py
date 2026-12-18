@@ -71,6 +71,7 @@ from track_1_short.portable import config as rtx
 from track_1_short.portable.attention import build_training_window_masks, build_window_masks, check_truncated_backward
 from track_1_short.portable.data import MicrobatchLoader, microbatch_cu_seqlens_rows, validation_batches
 from track_1_short.portable.grads import GradAccumulator
+from track_1_short.portable import moe_shared
 from track_1_short.portable.kernel_checks import check_cplm_lut_matches_plain, check_moe_kernels
 from track_1_short.portable.memory import MemoryReport, gib
 from track_1_short.portable.sampled import PortableSampledSoftmax
@@ -204,6 +205,9 @@ def main():
     # Every MoE kernel against torch on this card (a failing grouped GEMM moves to cuBLAS), before anything trains on them.
     assert model.moe_bank.size(1) == MOE_HIDDEN
     print0(f"RTX_MOE pr=422 experts={MOE_EXPERTS} hidden={model.moe_bank.size(1)} topk={MOE_TOPK}", console=True)
+    if moe_shared.MOE_SHARED:
+        assert model.moe_shared.shape == (2 * len(moe_shared.SHARED_LAYERS), moe_shared.MOE_SHARED, 768)
+        print0(moe_shared.proof_line(), console=True)
     problem = check_moe_kernels(print0)
     assert problem is None, f"[moe] {problem}"
     print0(f"[kernels] dense G3 (Gluon) {mlp_g3._g3_ok[0]} ({mlp_g3.G3_FALLBACK_REASON}), grouped MoE G3 {moe_mlp.MOE_G3} "

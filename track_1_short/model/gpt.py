@@ -19,6 +19,7 @@ from track_1_short.model.moe import (
     MoEMixin,
 )
 from track_1_short.ngram_norm_map import NORM_MAP
+from track_1_short.portable.moe_shared import MOE_SHARED, SHARED_INDEX, SHARED_LAYERS, shared_mlp
 from track_1_short.ngram_table import NGRAM_SIGN_POOL_ROWS
 from track_1_short.perf.kernels.cplm import cplm_loss
 from track_1_short.perf.kernels.cross_entropy import lm_head_inverse_scale, quantize_lm_head_dual
@@ -668,6 +669,9 @@ class GPT(MoEMixin, nn.Module):
             self.moe_bank.view(len(MOE_LAYERS), 2, MOE_EXPERTS, MOE_HIDDEN, -1).unbind(0),
             self.moe_router.bfloat16().unbind(0))]
         moe_aux = 0.0   # the MoE layers' summed load-balancing loss
+        # RTX_MOE_SHARED: per shared layer (c_fc, c_proj) [width, dim] (portable/moe_shared.py)
+        shared_weights = (self.moe_shared.view(len(SHARED_LAYERS), 2, MOE_SHARED, -1).unbind(0) if MOE_SHARED
+                          else ())
 
         # ---- Embeddings and input preparation ----
         x = self.embed(input_seq) # embed is synced from lm_head during tied phase by optimizer
@@ -830,6 +834,12 @@ class GPT(MoEMixin, nn.Module):
                 # The routed output carries the folded post-lambda exactly when a dense MLP's would (fp8).
                 mlp_out, aux = self._moe(i, mlp_in, moe_weights, fold_p)
                 moe_aux = moe_aux + aux
+                if i in SHARED_INDEX:
+                    # The shared expert on every token, beside the routed one, under the layer's post-lambda: folded
+                    # into the routed output (fp8), so applied here; otherwise the residual update below applies it.
+                    c_fc, c_proj = shared_weights[SHARED_INDEX[i]].unbind(0)
+                    shared_out = shared_mlp(mlp_in, c_fc, c_proj)
+                    mlp_out = mlp_out + (scale(post_lambdas_mlp[i], shared_out) if fold_p is not None else shared_out)
             if mu is not None:
                 x = mu[12] * x + mu[13] * mlp_out
             elif fold_p is not None:
@@ -902,6 +912,8 @@ class GPT(MoEMixin, nn.Module):
                       self.mudd_w1, self.mudd_w2, self.mudd_w2g, self.mudd_b2,
                       self.mudd_gate_w1, self.mudd_gate_w2, self.mudd_gate_b2, self.copy_qk_bank):
             param.data = param.data.bfloat16()
+        if MOE_SHARED:
+            self.moe_shared.data = self.moe_shared.data.bfloat16()
 
     @property
     def yarns(self) -> tuple[Yarn, ...]:

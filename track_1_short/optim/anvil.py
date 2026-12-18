@@ -366,7 +366,7 @@ class AnvilAndAdam:
             # model marks as frozen (`param.frozen_matrices`: mlp_bank's padding slots) get LR 0, which also zeroes
             # their decay term: they do not move at all.
             per_matrix_lr_mul = None
-            if label in ("mlp_bank", "moe_bank"):
+            if label in ("mlp_bank", "moe_bank", "moe_shared"):   # moe_shared: RTX_MOE_SHARED, odd slots = c_proj
                 start_idx = self.rank * chunk_size
                 frozen = getattr(param, "frozen_matrices", frozenset())
                 c_proj = getattr(param, "c_proj_matrices", None)
