@@ -36,7 +36,7 @@ The runner verifies the actual widths from the startup messages and writes them 
 loss and time differences in `logs/pairs/<UTC>/seed-999.json`. Look for `PAIR_COMPLETE`.
 Review both deltas and GPU fallback messages before deciding on more seeds.
 
-### Result (2026-12-18, seed 999, control f369135)
+### Result (2026-12-18, seed 999, control f369135, candidate 27b24ed)
 
 | Run | Baseline loss / s | Candidate loss / s | Loss delta | Time delta |
 | --- | --- | --- | --- | --- |
@@ -44,12 +44,12 @@ Review both deltas and GPU fallback messages before deciding on more seeds.
 
 - One matched RTX 5090 pair. The loss increase exceeded the allowance by 0.003493.
   The observed cost was 4.56 millinats per 1% of training time saved. One pair cannot establish a typical speedup.
-- The user supplied the completed pair summary. The runner checks both width messages and final validation
-  at 1,049 updates. The summary omits the candidate hash and step timings. Commits fceadc3 and 27b24ed
-  have identical training code. The latter changed the launcher, tests and documentation.
-- A follow-up could keep 768 routed units and add a 256-unit shared path in layers 1, 3, 5 and 6.
-  Layer 8 already has a parallel dense path. Test against a fresh f369135 pair to see if the shared
-  path recovers quality without consuming the time saving.
+- The user supplied both arm commits and the completed pair summary. The runner checks both width
+  messages and final validation at 1,049 updates. Step timings were unavailable.
+- The [shared path](https://github.com/x4ahmed/modded-nanogpt/blob/experiment/moe-shared/docs/moe-shared.md)
+  had a smaller loss penalty (+0.001411) but cost 53.407 seconds against its own control.
+  [Twelve experts](https://github.com/x4ahmed/modded-nanogpt/blob/experiment/moe-12x768/docs/moe-12x768.md)
+  saved 9.137 seconds at +0.002137 loss in a separate pair.
 
 ## Resume after the control smoke check
 
