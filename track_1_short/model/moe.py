@@ -27,6 +27,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
+from track_1_short.portable.moe_aux import AUX_START, MOE_AUX_END
 from track_1_short.perf.kernels import moe_mlp
 from track_1_short.perf.kernels.mlp import quantize_mlp_weights_dual, quantize_weights_dual_ntiles
 from track_1_short.perf.kernels.moe_mlp import RoutedFP8MoE, transpose_copy_batched
@@ -37,6 +38,7 @@ MOE_HIDDEN = 1024
 # Weight of the load-balancing loss. Without expert parallelism (every GPU computes all the experts for its own tokens,
 # dropless) an imbalance costs no time: the loss is only a regularizer.
 MOE_AUX = 0.01
+assert MOE_AUX == AUX_START, "portable/moe_aux.py decays from the control's weight"
 MOE_TOPK = 1   # experts per token: top-1, the only routing the kernels are used with
 # Frobenius margin of moe_bank's cascade (the dense banks run FROBENIUS_MARGIN = 1.05; see the header).
 MOE_ANVIL_MARGIN = 1.1
@@ -68,6 +70,10 @@ class MoEMixin:
                 self.moe_bank[k * 2 * E + E:(k + 1) * 2 * E].zero_()
         # Router: small random init, so the top-1 choice starts spread instead of all on one expert.
         self.moe_router = nn.Parameter(0.01 * torch.randn(n, E, model_dim))
+        if MOE_AUX_END is not None:
+            # RTX_MOE_AUX_END: this step's load-balancing weight, written before each step (train_gpt_rtx.py), read by
+            # the compiled forward as a tensor so the decay never recompiles. No RNG draw.
+            self.register_buffer("_moe_aux_weight", torch.full((), MOE_AUX, dtype=torch.float32), persistent=False)
         L, h, d, dev = n * 2 * E, MOE_HIDDEN, model_dim, self.device
         nt = quantize_weights_dual_ntiles(h, d)
         f32 = torch.float32
