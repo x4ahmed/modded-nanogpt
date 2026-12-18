@@ -39,13 +39,35 @@ class MoePort(unittest.TestCase):
                           _launch_with_stage_retry=lambda key, depth, launch: launch(depth))
         def tensor(*shape):
             return torch.empty(*shape, device="meta")
-        for h in (768, 1024):
-            n, m = 16384, 16384 + 7 * 128
-            out = dot_dx(tensor(m, h), tensor(6144, h), tensor(m // 128), tensor(8), tensor(1),
-                         tensor(m), tensor(n, 8), tensor(8, 768), (128, 128, 128, 264, 2, 0, 0, 8, 3))
+        for e, h in ((8, 768), (8, 1024), (10, 896)):
+            n, m = 16384, 16384 + (e - 1) * 128
+            out = dot_dx(tensor(m, h), tensor(e * 768, h), tensor(m // 128), tensor(e), tensor(1),
+                         tensor(m), tensor(n, e), tensor(e, 768), (128, 128, 128, 264, 2, 0, 0, 8, 3))
             self.assertEqual(out.shape, (n, 768))
             self.assertEqual(kernel.__getitem__.return_value.call_args.args[11], h)
+            self.assertEqual(kernel.__getitem__.return_value.call_args.args[-1], e)
         self.assertIn("range(H // BK)", ast.unparse(MODULE))
+
+    def test_forward_and_backward_cover_seven_tiles(self):
+        kernel = Mock()
+        kernel.__getitem__ = Mock(return_value=Mock())
+        e4, e5 = torch.float8_e4m3fn, torch.float8_e5m2
+        launch = function("_grouped_lrs_triton", torch=torch, E4M3=e4, E5M2=e5,
+                          BLOCK_M=128, BLOCK_N=128, BLOCK_K=128, TensorDescriptor=Mock(),
+                          triton=Mock(cdiv=lambda a, b: (a + b - 1) // b), grouped_lrs_kernel=kernel,
+                          _pointer_io=lambda _: True, _check_scalars=Mock(),
+                          _launch_with_stage_retry=lambda key, depth, fn: fn(depth))
+        def t(*shape, dtype=torch.float32):
+            return torch.empty(*shape, dtype=dtype, device="meta")
+        for forward in (True, False):
+            with unittest.mock.patch.object(torch.cuda, "get_device_properties", return_value=Mock(multi_processor_count=170)):
+                y, yt = launch(t(128, 768, dtype=e4 if forward else e5), t(8960, 768, dtype=e4),
+                               t(1, dtype=torch.int32), t(10), t(1), 896, forward=forward,
+                               post_scale=t(1), amax=t(1), aux=None if forward else t(128, 896, dtype=e4),
+                               dpre_scale=t(1))
+            self.assertEqual((y.shape, yt.shape), ((128, 896), (896, 128)))
+            kernel.__getitem__.assert_called_with((7,))
+            self.assertEqual(kernel.__getitem__.return_value.call_args.kwargs["BLOCK_SIZE_N"], 128)
 
     def test_stage_retry_fits_device_and_reuses_choice(self):
         cache = {}

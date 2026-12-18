@@ -27,13 +27,14 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
+from track_1_short.portable.config import MOE_EXPERTS, MOE_HIDDEN
+from track_1_short.portable.expert_reduction import extra_expert_generator, init_expert_up_
 from track_1_short.perf.kernels import moe_mlp
 from track_1_short.perf.kernels.mlp import quantize_mlp_weights_dual, quantize_weights_dual_ntiles
 from track_1_short.perf.kernels.moe_mlp import RoutedFP8MoE, transpose_copy_batched
 
 MOE_LAYERS = (1, 3, 5, 6, 8)   # the MoE layers; the dense slots of mlp_bank are derived from them
-MOE_EXPERTS = 8
-MOE_HIDDEN = 1024
+BASE_EXPERTS = 8   # the control's count: experts past it (RTX_MOE_EXPERTS=10) draw from a side generator
 # Weight of the load-balancing loss. Without expert parallelism (every GPU computes all the experts for its own tokens,
 # dropless) an imbalance costs no time: the loss is only a regularizer.
 MOE_AUX = 0.01
@@ -41,8 +42,7 @@ MOE_TOPK = 1   # experts per token: top-1, the only routing the kernels are used
 # Frobenius margin of moe_bank's cascade (the dense banks run FROBENIUS_MARGIN = 1.05; see the header).
 MOE_ANVIL_MARGIN = 1.1
 MOE_INDEX = {layer: k for k, layer in enumerate(MOE_LAYERS)}
-assert MOE_HIDDEN % 256 == 0, "the FP8 MoE kernels tile MOE_HIDDEN by 256"
-assert len(MOE_LAYERS) * 2 * MOE_EXPERTS % 8 == 0, "moe_bank's matrices must shard evenly over the 8 GPUs"
+assert MOE_HIDDEN % moe_mlp.BLOCK_N == 0 and MOE_HIDDEN % moe_mlp.BLOCK_K == 0
 assert not (moe_mlp.GRAD_E4M3 or moe_mlp.DW_PROMOTE or moe_mlp.DX_PROMOTE), \
     "[moe] this trainer runs the experts' gradients in e5m2 without fp32 promotion: unset MOE_GRAD_FP8 / MOE_*_PROMOTE"
 
@@ -58,16 +58,27 @@ class MoEMixin:
         # MoE experts: [layer][c_fc, c_proj][expert] of [MOE_HIDDEN, dim], so a layer's c_fc (and c_proj) over its
         # experts is one contiguous [E, h, dim] block; initialized as mlp_bank (c_fc uniform, c_proj zero).
         n, E = len(MOE_LAYERS), MOE_EXPERTS
+        # The RTX port has one real rank. Virtual gradient accumulation does not shard the bank.
+        if (n * 2 * E) % self.world_size:
+            raise ValueError(f"{n * 2 * E} expert matrices cannot shard evenly across {self.world_size} ranks")
         self.moe_bank = nn.Parameter(torch.empty(n * 2 * E, MOE_HIDDEN, model_dim))
         self.moe_bank.reshape = (n * 2 * E, MOE_HIDDEN, model_dim)
         # c_proj takes twice the ANVIL lr, as in mlp_bank (_build_param_cfg reads this: the layout is not interleaved)
         self.moe_bank.c_proj_matrices = frozenset(k * 2 * E + E + e for k in range(n) for e in range(E))
         with torch.no_grad():
+            # The first BASE_EXPERTS experts and router rows take the control's draws in the control's order; the
+            # extra experts (RTX_MOE_EXPERTS=10) come from a generator of their own, so every later draw is unchanged.
+            side = extra_expert_generator() if E > BASE_EXPERTS else None
             for k in range(n):
-                self.moe_bank[k * 2 * E:k * 2 * E + E].uniform_(-bound, bound)
+                init_expert_up_(self.moe_bank[k * 2 * E:k * 2 * E + BASE_EXPERTS], bound)
+                if side is not None:
+                    init_expert_up_(self.moe_bank[k * 2 * E + BASE_EXPERTS:k * 2 * E + E], bound, generator=side)
                 self.moe_bank[k * 2 * E + E:(k + 1) * 2 * E].zero_()
         # Router: small random init, so the top-1 choice starts spread instead of all on one expert.
-        self.moe_router = nn.Parameter(0.01 * torch.randn(n, E, model_dim))
+        router = 0.01 * torch.randn(n, BASE_EXPERTS, model_dim)
+        if side is not None:
+            router = torch.cat([router, 0.01 * torch.randn(n, E - BASE_EXPERTS, model_dim, generator=side)], dim=1)
+        self.moe_router = nn.Parameter(router)
         L, h, d, dev = n * 2 * E, MOE_HIDDEN, model_dim, self.device
         nt = quantize_weights_dual_ntiles(h, d)
         f32 = torch.float32
