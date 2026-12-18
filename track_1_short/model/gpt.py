@@ -1008,7 +1008,8 @@ class GPT(MoEMixin, nn.Module):
         """MoE: this rank's expert matrices, from the shard its optimizer just updated in place. The exact-scale
         predicate is the MLP's own counter, read before the step's quantize_mlp_fp8 bumps it."""
         with torch.no_grad():
-            self._quantize_moe(self._moe_lo, self._moe_hi, exact=self.mlp_quantize_calls < FP8_EXACT_SCALE_CALLS)
+            self._quantize_moe(self._moe_lo, self._moe_hi, exact=self.mlp_quantize_calls < FP8_EXACT_SCALE_CALLS,
+                               write_col=False)
 
     def rearm_fp8_bootstrap(self):
         """After the post-warmup weight reset: restart the exact-scale calls and drop the warmup's delayed amaxes.

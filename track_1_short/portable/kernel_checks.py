@@ -67,11 +67,14 @@ def _rel(got, want) -> float:
     return float((got - want).norm() / want.norm().clamp_min(1e-30))
 
 
-def moe_kernel_report(experts: int = 8, hidden: int = 1024, dim: int = 768, tokens: int = 4096, seed: int = 7,
+def moe_kernel_report(experts: int = 8, hidden: int | None = None, dim: int = 768, tokens: int = 4096, seed: int = 7,
                       device: str = "cuda"):
     """{kernel: (ok, detail)} for every kernel of one routed MoE forward + backward on random data. References are fp32
     torch on the kernels' own fp8 inputs, so only accumulation order and the output rounding separate them."""
     from track_1_short.perf.kernels import moe_mlp as mm
+    if hidden is None:
+        from track_1_short.model.moe import MOE_HIDDEN
+        hidden = MOE_HIDDEN
     dev = torch.device(device)
     g = torch.Generator(device=dev)
     g.manual_seed(seed)
@@ -178,6 +181,23 @@ def moe_kernel_report(experts: int = 8, hidden: int = 1024, dim: int = 768, toke
     router = (torch.randn(E, D, device=dev, generator=g) * 0.01).bfloat16()
     dx = mm.dx_combine(dx_pad, dest, dlogits, router)
     check("dx_combine", dx, dx_pad.float()[dest.long()] + dlogits @ router.float(), 1e-2)
+    if dev.type == "cuda":
+        # At initialization W2 is zero. Exercise all three fused ops with nonzero
+        # gradients here, before warmup, in addition to #422's first-use checks.
+        probs, top, idx, *_ = mm._routefront(x, router, x_scale, -1)
+        p_ref = (x @ router.T).float().softmax(-1)
+        check("routefront", probs, p_ref, 1e-6)
+        post = torch.tensor(0.75, device=dev)
+        dp = torch.randn(T, E, device=dev, generator=g)
+        # Reuse the skewed dispatch to cover padding and an empty expert.
+        _, _, dl, dpost = mm._gate_vjp(grad, y, src, top * post, g_scale, dest, probs, idx, dp, post, top)
+        ds_token = ds_ref[dest.long()]
+        dgate = dp.scatter_add(1, idx[:, None], (ds_token * post)[:, None])
+        dl_ref = p_ref * (dgate - (p_ref * dgate).sum(-1, keepdim=True))
+        check("fused_gate", dl, dl_ref, 5e-3)
+        check("fused_post", dpost, (ds_token * top).sum(), 5e-3)
+        routed = mm._routed_op(dpre_f8, w1_cols, tile_expert, w1s, dpre_scale, src, dest, dl, router)
+        check("routed_dx", routed, dx_pad.float()[dest.long()] + dl.float() @ router.float(), 1e-2)
     return report
 
 

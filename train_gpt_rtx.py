@@ -52,7 +52,7 @@ from track_1_short.data import cu_seqlens_rows
 from track_1_short.distributed import setup_distributed
 from track_1_short.exact_levers import LEVERS as EXACT_LEVERS, MLP_GRAD_IN_PLACE
 from track_1_short.model.gpt import GPT
-from track_1_short.model.moe import MOE_EXPERTS, MOE_TOPK
+from track_1_short.model.moe import MOE_EXPERTS, MOE_HIDDEN, MOE_TOPK
 from track_1_short.model.prefix_prediction import build_prefix_table_bucket
 from track_1_short.ngram_table import NGRAM_DIM, NGRAM_VOCAB_SIZE, is_update_step
 from track_1_short.optim.anvil import anvil_bank_update
@@ -202,6 +202,8 @@ def main():
     prime_stage_cache()
     prime_grouped_stage_cache(MOE_EXPERTS, MOE_TOPK, g3_k=model.lm_head.in_features)
     # Every MoE kernel against torch on this card (a failing grouped GEMM moves to cuBLAS), before anything trains on them.
+    assert model.moe_bank.size(1) == MOE_HIDDEN
+    print0(f"RTX_MOE pr=422 experts={MOE_EXPERTS} hidden={model.moe_bank.size(1)} topk={MOE_TOPK}", console=True)
     problem = check_moe_kernels(print0)
     assert problem is None, f"[moe] {problem}"
     print0(f"[kernels] dense G3 (Gluon) {mlp_g3._g3_ok[0]} ({mlp_g3.G3_FALLBACK_REASON}), grouped MoE G3 {moe_mlp.MOE_G3} "
