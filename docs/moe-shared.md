@@ -43,8 +43,7 @@ optimizer and tail wiring); suite 85/85.
 | moe768 + shared256 | d7f8aba | 3.298764 | 782.430 s |
 | Delta | | +1.41 mnat | +53.407 s (+7.326%) |
 
-- Loss: the shared path recovers ~4.1 of moe768's +5.5 mnat, but still loses to the control.
-- Time: +53 s, not the -2..+2 s of the cost model. The extra bf16 MLP and its ANVIL bank cost ~62 s over moe768.
-- Fails both arms of the rule (loss not < -2 mnat; slower, so no price). Closed unless the shared path gets fp8 and
-  a cheaper optimizer path, and even then the loss does not beat the control.
+- The loss penalty was 4.082 millinats smaller than the 8×768 penalty in a separate pair.
+- The shared version took 53.407 seconds longer than its control. These summaries cannot isolate
+  the cost of the bf16 MLP or its optimizer updates. Both loss and time were worse than the control.
 - wandb: baseline-for-moe768-shared256-1gpu-seed-999, moe768-shared256-1gpu-seed-999.
