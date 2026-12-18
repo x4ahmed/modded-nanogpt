@@ -13,6 +13,8 @@ under PORTABLE and default to values sized for one 32 GB RTX 5090:
   RTX_WARMUP_MICROBATCHES  microbatches per warmup step (default 2: compiles every graph and exercises
                          the accumulation path; the warmup is untimed and its state is discarded).
   RTX_MAX_STEPS          stop after this many optimizer steps (smoke tests); the run then validates.
+  RTX_MOE_EXPERTS / RTX_MOE_HIDDEN / RTX_MOE_TOPK  the routed experts' shape (Phase 4 idea 6): 8 / 1024 / 1 (the
+                         control, #422's fused FP8 op) or 64 / 128 / 8 (fine-grained, bf16 path: portable/fine_moe.py).
 """
 import os
 
@@ -34,3 +36,10 @@ assert NGRAM_DIVISOR >= 1 and NGRAM_DIVISOR & (NGRAM_DIVISOR - 1) == 0 and NGRAM
 assert VAL_SEQ_LEN % 128 == 0, "validation forwards are whole attention blocks"
 assert EVAL_CE_SLAB_ROWS > 0 and WARMUP_MICROBATCHES >= 1
 assert MAX_STEPS is None or MAX_STEPS >= 1
+
+# The routed experts' shape. Outside the port (train_gpt.py, 8xH100) always the control's.
+MOE_EXPERTS = int(os.environ.get("RTX_MOE_EXPERTS", "8")) if PORTABLE else 8
+MOE_HIDDEN = int(os.environ.get("RTX_MOE_HIDDEN", "1024")) if PORTABLE else 1024
+MOE_TOPK = int(os.environ.get("RTX_MOE_TOPK", "1")) if PORTABLE else 1
+assert (MOE_EXPERTS, MOE_HIDDEN, MOE_TOPK) in ((8, 1024, 1), (64, 128, 8)), \
+    f"RTX_MOE_EXPERTS/HIDDEN/TOPK must be 8/1024/1 or 64/128/8, got {MOE_EXPERTS}/{MOE_HIDDEN}/{MOE_TOPK}"

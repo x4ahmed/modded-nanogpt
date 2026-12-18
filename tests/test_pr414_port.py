@@ -678,7 +678,7 @@ class TrainerWiringTests(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
 
     def test_setup_and_validation(self):
-        for text in ("inplace_grads = {uncompiled.moe_bank: uncompiled.moe_bank_grad}",
+        for text in ("inplace_grads = {} if fine_moe.FINE else {uncompiled.moe_bank: uncompiled.moe_bank_grad}",
                      "inplace_grads[uncompiled.mlp_bank] = uncompiled.mlp_bank_grad",
                      "moe_publish=publish_moe", "uncompiled.quantize_moe_local()", "return uncompiled.gather_moe_f8()",
                      "prime_grouped_stage_cache(MOE_EXPERTS, MOE_TOPK", "sampled_head.init(device, 0)",

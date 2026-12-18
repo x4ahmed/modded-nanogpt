@@ -27,21 +27,23 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
+from track_1_short.portable import fine_moe
+from track_1_short.portable.config import MOE_EXPERTS, MOE_HIDDEN, MOE_TOPK
 from track_1_short.perf.kernels import moe_mlp
 from track_1_short.perf.kernels.mlp import quantize_mlp_weights_dual, quantize_weights_dual_ntiles
 from track_1_short.perf.kernels.moe_mlp import RoutedFP8MoE, transpose_copy_batched
 
 MOE_LAYERS = (1, 3, 5, 6, 8)   # the MoE layers; the dense slots of mlp_bank are derived from them
-MOE_EXPERTS = 8
-MOE_HIDDEN = 1024
 # Weight of the load-balancing loss. Without expert parallelism (every GPU computes all the experts for its own tokens,
 # dropless) an imbalance costs no time: the loss is only a regularizer.
 MOE_AUX = 0.01
-MOE_TOPK = 1   # experts per token: top-1, the only routing the kernels are used with
+# Experts per token (MOE_TOPK, portable/config.py): top-1 runs #422's fused FP8 op; top-8 of 64 x 128 the bf16 path
+# (portable/fine_moe.py, Phase 4 idea 6).
+FINE_BASE_EXPERTS, FINE_SIDE_SEED = 8, 0x46494E45   # the control's router rows; the side stream of the other 56
 # Frobenius margin of moe_bank's cascade (the dense banks run FROBENIUS_MARGIN = 1.05; see the header).
 MOE_ANVIL_MARGIN = 1.1
 MOE_INDEX = {layer: k for k, layer in enumerate(MOE_LAYERS)}
-assert MOE_HIDDEN % 256 == 0, "the FP8 MoE kernels tile MOE_HIDDEN by 256"
+assert fine_moe.FINE or MOE_HIDDEN % 256 == 0, "the FP8 MoE kernels tile MOE_HIDDEN by 256"
 assert len(MOE_LAYERS) * 2 * MOE_EXPERTS % 8 == 0, "moe_bank's matrices must shard evenly over the 8 GPUs"
 assert not (moe_mlp.GRAD_E4M3 or moe_mlp.DW_PROMOTE or moe_mlp.DX_PROMOTE), \
     "[moe] this trainer runs the experts' gradients in e5m2 without fp32 promotion: unset MOE_GRAD_FP8 / MOE_*_PROMOTE"
@@ -63,11 +65,17 @@ class MoEMixin:
         # c_proj takes twice the ANVIL lr, as in mlp_bank (_build_param_cfg reads this: the layout is not interleaved)
         self.moe_bank.c_proj_matrices = frozenset(k * 2 * E + E + e for k in range(n) for e in range(E))
         with torch.no_grad():
+            # 64 x 128: a layer's c_fc block is the control's [8, 1024, d] draw read as [64, 128, d] (every 1024-wide
+            # expert split into eight 128-wide ones), the same uniform_ call on the same numel.
             for k in range(n):
                 self.moe_bank[k * 2 * E:k * 2 * E + E].uniform_(-bound, bound)
                 self.moe_bank[k * 2 * E + E:(k + 1) * 2 * E].zero_()
         # Router: small random init, so the top-1 choice starts spread instead of all on one expert.
-        self.moe_router = nn.Parameter(0.01 * torch.randn(n, E, model_dim))
+        router = 0.01 * torch.randn(n, min(E, FINE_BASE_EXPERTS), model_dim)
+        if E > FINE_BASE_EXPERTS:   # the extra rows from a side generator: every later draw stays the control's
+            side = torch.Generator().manual_seed(torch.initial_seed() + FINE_SIDE_SEED)
+            router = torch.cat([router, 0.01 * torch.randn(n, E - FINE_BASE_EXPERTS, model_dim, generator=side)], dim=1)
+        self.moe_router = nn.Parameter(router)
         L, h, d, dev = n * 2 * E, MOE_HIDDEN, model_dim, self.device
         nt = quantize_weights_dual_ntiles(h, d)
         f32 = torch.float32
@@ -138,6 +146,11 @@ class MoEMixin:
         T = xin.size(0)
         k = MOE_INDEX[layer]
         w_fc, w_proj, router_w = moe_weights[k]                           # [E, h, d] x2, [E, d] bf16
+        if fine_moe.FINE:   # 64 x 128 top-8, bf16 (training and validation): autograd gives moe_bank its .grad
+            out, probs, counts = fine_moe.routed_bf16(xin, router_w, w_fc, w_proj, MOE_TOPK)
+            if post is not None:
+                out = out * post
+            return out.view(shape), fine_moe.switch_aux(probs, counts, MOE_TOPK)
         if self.training:
             up, down = slice(2 * k * E, (2 * k + 1) * E), slice((2 * k + 1) * E, (2 * k + 2) * E)
             d = w_fc.size(-1)

@@ -79,6 +79,9 @@ _GRAM_CFG = {
     ("XXT", 256): (64, 64, 128, 4, 3),
     ("baAA", 768): (64, 128, 128, 4, 3),
     ("baAA", 256): (64, 64, 64, 4, 4),
+    # Phase 4 idea 6 (RTX_MOE_HIDDEN=128): the 128-wide expert matrices take the 256 tiles (untuned)
+    ("XXT", 128): (64, 64, 128, 4, 3),
+    ("baAA", 128): (64, 64, 64, 4, 4),
 }
 
 

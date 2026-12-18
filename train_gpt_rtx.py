@@ -71,6 +71,7 @@ from track_1_short.portable import config as rtx
 from track_1_short.portable.attention import build_training_window_masks, build_window_masks, check_truncated_backward
 from track_1_short.portable.data import MicrobatchLoader, microbatch_cu_seqlens_rows, validation_batches
 from track_1_short.portable.grads import GradAccumulator
+from track_1_short.portable import fine_moe
 from track_1_short.portable.kernel_checks import check_cplm_lut_matches_plain, check_moe_kernels
 from track_1_short.portable.memory import MemoryReport, gib
 from track_1_short.portable.sampled import PortableSampledSoftmax
@@ -200,11 +201,18 @@ def main():
     # Pipeline depths by trial launch, before compile (the SM120 shared-memory fit), and the Gluon checks: the G3
     # kernels are Hopper wgmma code and fall back to the record's own Triton kernels here.
     prime_stage_cache()
-    prime_grouped_stage_cache(MOE_EXPERTS, MOE_TOPK, g3_k=model.lm_head.in_features)
+    if not fine_moe.FINE:   # the fused FP8 MoE op only (the 64 x 128 top-8 path is bf16 torch)
+        prime_grouped_stage_cache(MOE_EXPERTS, MOE_TOPK, g3_k=model.lm_head.in_features)
     # Every MoE kernel against torch on this card (a failing grouped GEMM moves to cuBLAS), before anything trains on them.
     assert model.moe_bank.size(1) == MOE_HIDDEN
     print0(f"RTX_MOE pr=422 experts={MOE_EXPERTS} hidden={model.moe_bank.size(1)} topk={MOE_TOPK}", console=True)
-    problem = check_moe_kernels(print0)
+    if fine_moe.FINE:
+        problem, detail = fine_moe.check_fine_moe(device)
+        print0(f"[fine-moe-check] rel errors vs fp32: {detail}", console=True)
+        print0(f"[fine-moe-check] {'FAIL' if problem else 'ok'}", console=True)
+        print0(fine_moe.proof_line(), console=True)
+    else:
+        problem = check_moe_kernels(print0)
     assert problem is None, f"[moe] {problem}"
     print0(f"[kernels] dense G3 (Gluon) {mlp_g3._g3_ok[0]} ({mlp_g3.G3_FALLBACK_REASON}), grouped MoE G3 {moe_mlp.MOE_G3} "
            f"({moe_mlp.MOE_G3_FALLBACK_REASON}), CPLM LUT cross-entropy {cplm.CPLM_LUT}; "
@@ -246,7 +254,8 @@ def main():
     optimizer = training_manager.optimizer
     value_embeds = LocalValueEmbeds(uncompiled.value_embeds, optimizer, device)
     # The experts' backward (and, with EXACT_LEVERS=bankinplace, the dense MLPs') writes the bank's gradient in place.
-    inplace_grads = {uncompiled.moe_bank: uncompiled.moe_bank_grad}
+    # The bf16 path (64 x 128 top-8) gives moe_bank an autograd .grad instead.
+    inplace_grads = {} if fine_moe.FINE else {uncompiled.moe_bank: uncompiled.moe_bank_grad}
     if MLP_GRAD_IN_PLACE:
         inplace_grads[uncompiled.mlp_bank] = uncompiled.mlp_bank_grad
     grads = GradAccumulator(optimizer.param_cfgs, inplace_grads)
