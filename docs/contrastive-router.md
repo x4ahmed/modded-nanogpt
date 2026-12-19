@@ -1,6 +1,8 @@
 # Contrastive routing on the RTX #422 control
 
-Hypothesis. Removing the typical token's contribution from each expert score can improve
+**Status (2026-12-19)** CoRM raised loss and training time on both paired seeds.
+
+Removing the typical token's contribution from each expert score can improve
 top-1 specialization and validation loss enough to justify the extra projection cost.
 The control is pr422-moe-baseline f369135, the RTX #414 port with the #422 MoE kernels.
 
@@ -43,3 +45,30 @@ Both deltas are candidate minus its own matched control. Each JSON and summary.j
 are kept together under logs/pairs/. Look for both loss deltas below zero and a mean
 below -0.002 before expanding. These two pairs are a screen. A wall-clock win at
 matched quality needs a separate shorter-schedule experiment if this version costs time.
+
+## RTX 5090 results (2026-12-19)
+
+We tested CoRM at 53d05c9 against fresh f369135 controls on the same allocation.
+The launcher alternated which arm ran first. Positive deltas mean worse loss or more time.
+
+```bash
+bash tools/run_phase4_pair.sh
+```
+
+| Seed | Baseline loss / s | CoRM loss / s | Loss change | Training time change |
+| --- | --- | --- | --- | --- |
+| 999, control first | Unreported | Unreported | ~+0.005059 | ~+69.698 s (+9.613%) |
+| 1000, CoRM first | 3.295323 / 726.694 | 3.305608 / 793.864 | +0.010285 | +67.170 s (+9.243%) |
+| Mean ± sample SD | | | +0.007672 ± 0.003695 | +68.434 ± 1.788 s (+9.428 ± 0.262 percentage points) |
+
+- Seed 999 deltas are estimates from twice the rounded mean minus seed 1000. The sample SDs are approximate. The run folder is `logs/pairs/20261219T091254759288Z`.
+- Both pairs lost on both metrics despite reversing run order. With two pairs we can assess this implementation only. The logs provided do not establish whether expert usage collapsed.
+- Dual routing previously lowered loss by 0.002092 on one seed at a 19.567% time cost. CoRM cost less extra time, but gave up quality. Prioritize the independent layer-8 threshold test.
+
+### Recover W&B imports
+
+The trainer printed `rtx-pr414: one GPU` while the importer required `rtx-local-v2: one GPU`. The two seed-1000 uploads were refused after training. The following command checks both reports and retries only failed arms with their original metadata. Add `--dry-run` to verify locally.
+
+```bash
+python tools/retry_pair_uploads.py logs/pairs/20261219T091254759288Z
+```
