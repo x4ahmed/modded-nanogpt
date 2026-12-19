@@ -8,6 +8,8 @@ from torch import Tensor, nn
 
 from track_1_short.config import COPY_TOKEN_ID
 from track_1_short.exact_levers import MLP_GRAD_IN_PLACE
+from track_1_short.portable.config import CANON_C
+from track_1_short.portable.canon import Canon, segment_ids
 from track_1_short.model.attention import AttnArgs, CausalSelfAttention, Yarn
 from track_1_short.model.layers import CastedLinearT, next_multiple_of_n, norm
 from track_1_short.model.moe import (
@@ -209,6 +211,12 @@ class GPT(MoEMixin, nn.Module):
         self.init_mudd(num_layers, model_dim)
         self.init_mudd_gate(model_dim)
         self.init_cplm(model_dim)
+
+        if CANON_C:
+            self.canon_c = nn.ParameterDict({
+                str(i): nn.Parameter(torch.zeros(4, model_dim))
+                for i in (6, 8, 10)
+            })
 
         # Auto-label parameters
         for name, param in self.named_parameters():
@@ -717,6 +725,8 @@ class GPT(MoEMixin, nn.Module):
         # (norm(cache[7]), its fp8 copy): every attention layer after layer 7 reads this same input,
         # so it is normed, and in fp8 quantized, once and shared. The post-loop mix reads it too.
         late_attn_in = None
+        if CANON_C:
+            segments = segment_ids(seqlens, input_seq.size(0))
         for i in range(self.num_layers):
             mu = None
 
@@ -815,6 +825,8 @@ class GPT(MoEMixin, nn.Module):
                     cache[i] = x
                 continue
             mlp_in = norm(x)
+            if CANON_C and str(i) in self.canon_c:
+                mlp_in = Canon.apply(mlp_in[0].contiguous(), self.canon_c[str(i)], segments)[None]
             # fp8 only: the post-lambda is folded into the down-projection scale, so the MLP output
             # already carries it. Not on the MUDD layer, whose post-lambda mu[13] is per-token.
             fold_p = post_lambdas_mlp[i] if use_fp8 and mu is None else None
