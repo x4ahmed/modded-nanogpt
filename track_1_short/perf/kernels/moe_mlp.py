@@ -1038,14 +1038,17 @@ def _(a, b, tile, scale, ds, src, dest, dl, r):
 
 
 @triton.jit
-def _finish(ds, t, valid, P, I, DP, POST, DLOG, DPART, B: tl.constexpr):
-    off = t[:, None] * 8 + tl.arange(0, 8)[None, :]
-    p = tl.load(P + off, valid[:, None], 0.0)
+def _finish(ds, t, valid, P, I, DP, POST, DLOG, DPART, B: tl.constexpr, E: tl.constexpr, EP: tl.constexpr):
+    # E experts in EP (a power of two >= E) lanes; lanes >= E load p = 0, so they add nothing and are never stored.
+    j = tl.arange(0, EP)
+    off = t[:, None] * E + j[None, :]
+    live = valid[:, None] & (j[None, :] < E)
+    p = tl.load(P + off, live, 0.0)
     i = tl.load(I + t, valid, 0)
-    mask = i[:, None] == tl.arange(0, 8)[None, :]
-    g = tl.load(DP + off, valid[:, None], 0.0) + tl.where(mask, (ds * tl.load(POST))[:, None], 0.0)
+    mask = i[:, None] == j[None, :]
+    g = tl.load(DP + off, live, 0.0) + tl.where(mask, (ds * tl.load(POST))[:, None], 0.0)
     dl = p * (g - tl.sum(p * g, 1)[:, None])
-    tl.store(DLOG + off, dl, valid[:, None])
+    tl.store(DLOG + off, dl, live)
     tl.store(DPART + t, ds * tl.sum(tl.where(mask, p, 0.0), 1), valid)
 
 
@@ -1072,6 +1075,8 @@ def _gather(
     S: tl.constexpr,
     ORDER: tl.constexpr,
     FUSE: tl.constexpr,
+    E: tl.constexpr,
+    EP: tl.constexpr,
 ):
     pid = tl.program_id(0)
     if ORDER & 1:
@@ -1098,19 +1103,20 @@ def _gather(
         if not (ORDER & 2):
             tl.store(ROW + ix, q)
     if FUSE:
-        _finish(ds, t, valid, P, I, DP, POST, DLOG, DPART, B)
+        _finish(ds, t, valid, P, I, DP, POST, DLOG, DPART, B, E, EP)
     else:
         tl.store(PART + part * M + row, ds)
 
 
 @triton.jit
-def _reduce(PART, DEST, P, I, DP, POST, DLOG, DPART, M, S: tl.constexpr, B: tl.constexpr):
+def _reduce(PART, DEST, P, I, DP, POST, DLOG, DPART, M, S: tl.constexpr, B: tl.constexpr, E: tl.constexpr,
+            EP: tl.constexpr):
     t = tl.program_id(0) * B + tl.arange(0, B)
     row = tl.load(DEST + t)
     ds = tl.full((B,), 0.0, tl.float32)
     for j in tl.static_range(S):
         ds += tl.load(PART + j * M + row)
-    _finish(ds, t, t >= 0, P, I, DP, POST, DLOG, DPART, B)
+    _finish(ds, t, t >= 0, P, I, DP, POST, DLOG, DPART, B, E, EP)
 
 
 def router(ds, dest, p, i, dp, post, gate):
@@ -1151,10 +1157,13 @@ def _compute_gate_vjp(args, c):
         split,
         order,
         not finish,
+        p.size(1),
+        _lanes(p.size(1)),
         num_warps=w,
     )
     if finish:
-        _reduce[(n // finish,)](part, dest, p, i, dp, post, dl, grad, size, split, finish, num_warps=4)
+        _reduce[(n // finish,)](part, dest, p, i, dp, post, dl, grad, size, split, finish, p.size(1), _lanes(p.size(1)),
+                                num_warps=4)
     return row, col, dl, grad.sum()
 
 
@@ -1207,7 +1216,7 @@ def _(g, y, src, gate, s, dest, p, i, dp, post, top):
 
 
 @triton.jit
-def _scores(X, W, S, L, Q, B: tl.constexpr, K: tl.constexpr, EARLY: tl.constexpr):
+def _scores(X, W, S, L, Q, B: tl.constexpr, K: tl.constexpr, EARLY: tl.constexpr, E: tl.constexpr):
     i = tl.program_id(0) * B + tl.arange(0, B)
     j = tl.arange(0, 16)
     inv = 1.0 / tl.load(S)
@@ -1216,13 +1225,13 @@ def _scores(X, W, S, L, Q, B: tl.constexpr, K: tl.constexpr, EARLY: tl.constexpr
         d = tl.arange(0, K) + k * K
         off = i[:, None] * 768 + d[None, :]
         x = tl.load(X + off)
-        w = tl.load(W + (j[:, None] % 8) * 768 + d[None, :])
+        w = tl.load(W + (j[:, None] % E) * 768 + d[None, :])
         if EARLY:
             tl.store(Q + off, tl.maximum(-448.0, tl.minimum(448.0, x.to(tl.float32) * inv)).to(tl.float8e4nv))
         acc = tl.dot(x, tl.trans(w), acc)
         if not EARLY:
             tl.store(Q + off, tl.maximum(-448.0, tl.minimum(448.0, x.to(tl.float32) * inv)).to(tl.float8e4nv))
-    tl.store(L + i[:, None] * 8 + j[None, :], acc, j[None, :] < 8)
+    tl.store(L + i[:, None] * E + j[None, :], acc, j[None, :] < E)
 
 
 @triton.jit
@@ -1236,36 +1245,45 @@ def _order(Q, SRC, Y, Z, N: tl.constexpr, M: tl.constexpr, B: tl.constexpr, D: t
 
 
 @triton.jit
-def _decide(X, P, G, I, BC, B: tl.constexpr):
+def _decide(X, P, G, I, BC, B: tl.constexpr, E: tl.constexpr, EP: tl.constexpr):
+    # E experts in EP lanes: lanes >= E read -inf (probability 0), are never chosen and count 0 in BC's EP columns.
     i = tl.program_id(0) * B + tl.arange(0, B)
-    j = tl.arange(0, 8)
-    pos = i[:, None] * 8 + j[None, :]
-    a = tl.load(X + pos).to(tl.float32)
+    j = tl.arange(0, EP)
+    pos = i[:, None] * E + j[None, :]
+    live = (i[:, None] >= 0) & (j[None, :] < E)
+    a = tl.load(X + pos, live, float("-inf")).to(tl.float32)
     e = libdevice.exp(a - tl.max(a, 1)[:, None])
     p = e / tl.sum(e, 1)[:, None]
     gate = tl.max(p, 1)
-    idx = tl.min(tl.where(p == gate[:, None], j[None, :], 8), 1)
-    tl.store(P + pos, p)
+    idx = tl.min(tl.where(p == gate[:, None], j[None, :], EP), 1)
+    tl.store(P + pos, p, live)
     tl.store(G + i, gate)
     tl.store(I + i, idx)
     count = tl.sum((idx[:, None] == j[None, :]).to(tl.int32), 0)
-    tl.store(BC + tl.program_id(0) * 8 + j, count)
+    tl.store(BC + tl.program_id(0) * EP + j, count)
+
+
+def _lanes(E):
+    """Power-of-two lane count for E experts (the dispatch's E_PAD)."""
+    return max(2, triton.next_power_of_2(E))
 
 
 def _front_fused(x, w, scale):
     n = x.shape[0]
-    assert 256 <= n <= 65536 and n % 128 == 0
-    size = padded_rows(n, 8)
+    E = w.shape[0]
+    EP = _lanes(E)
+    assert 256 <= n <= 65536 and n % 128 == 0 and 2 <= E <= 16   # _scores' dot has 16 lanes
+    size = padded_rows(n, E)
     nb = n // 128
     q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
-    scores = x.new_empty(n, 8)
-    p = scale.new_empty(n, 8)
+    scores = x.new_empty(n, E)
+    p = scale.new_empty(n, E)
     g = scale.new_empty(n)
-    _scores[(n // 64,)](x, w, scale, scores, q, 64, 64, 0, num_warps=4, num_stages=4)
+    _scores[(n // 64,)](x, w, scale, scores, q, 64, 64, 0, E, num_warps=4, num_stages=4)
     idx, bc, dest, src, offs, counts, tile = [
-        torch.empty(a, device=x.device, dtype=torch.int32) for a in [n, nb * 8, n, size, 8, 8, size // 128]
+        torch.empty(a, device=x.device, dtype=torch.int32) for a in [n, nb * EP, n, size, E, E, size // 128]
     ]
-    _decide[(nb,)](scores, p, g, idx, bc, 128, num_warps=8)
+    _decide[(nb,)](scores, p, g, idx, bc, 128, E, EP, num_warps=8)
     _dispatch_place_kernel[(size // 128,)](
         idx,
         bc,
@@ -1277,8 +1295,8 @@ def _front_fused(x, w, scale):
         n,
         size,
         nb,
-        E=8,
-        E_PAD=8,
+        E=E,
+        E_PAD=EP,
         NB_PAD=triton.next_power_of_2(nb),
         BLOCK=128,
         TILE=128,
@@ -1300,7 +1318,8 @@ def _routefront(
     x: Tensor, w: Tensor, s: Tensor, layer: int
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     n = x.size(0)
-    assert x.shape == (n, 768) and w.shape == (8, 768) and x.is_contiguous() and w.is_contiguous()
+    E = w.size(0)
+    assert x.shape == (n, 768) and w.shape == (E, 768) and x.is_contiguous() and w.is_contiguous()
     assert x.dtype == w.dtype == torch.bfloat16 and s.dtype == torch.float32
     scores, p, g, dest, src, offs, tile, counts, y, z, idx = _front_fused(x, w, s)
     key = (n, layer)
@@ -1313,7 +1332,7 @@ def _routefront(
         assert torch.equal(idx, ri) and torch.equal(p.max(-1).indices, ri)
         assert torch.allclose(p, refp, rtol=1.0e-6, atol=1.0e-8) and torch.equal(g, p.max(-1).values)
         actual = (dest, src, offs, tile, counts, y, z)
-        route = _moe_dispatch_impl(ri, 8)
+        route = _moe_dispatch_impl(ri, E)
         expected = (*route, *_gather_quant_dual_impl(x, route[1], s))
         assert all(torch.equal(a.view(torch.uint8), b.view(torch.uint8)) for a, b in zip(actual, expected))
         os.write(1, f"[routefront check] {x.device.index} {n} {layer} True\n".encode())
@@ -1324,20 +1343,21 @@ def _routefront(
 @_routefront.register_fake
 def _(x, w, s, layer):
     n = x.shape[0]
-    size = padded_rows(n, 8)
+    E = w.shape[0]
+    size = padded_rows(n, E)
 
     def i(k):
         return x.new_empty(k, dtype=torch.int32)
 
     return (
-        s.new_empty((n, 8)),
+        s.new_empty((n, E)),
         s.new_empty(n),
         x.new_empty(n, dtype=torch.int64),
         i(n),
         i(size),
-        i(8),
+        i(E),
         i(size // 128),
-        i(8),
+        i(E),
         x.new_empty((size, 768), dtype=E4M3),
         x.new_empty((768, size), dtype=E4M3),
     )
@@ -1367,6 +1387,7 @@ def _dot_dx_kernel(
     FUSE: tl.constexpr,
     ORDER: tl.constexpr,
     FLAT: tl.constexpr,
+    NE: tl.constexpr,
 ):
     count = M // BM * (768 // BN)
     ds = tl.load(DS)
@@ -1389,8 +1410,8 @@ def _dot_dx_kernel(
         z = (acc * factor).to(tl.bfloat16).to(tl.float32)
         if FUSE:
             e = tl.arange(0, 16)
-            left = tl.load(DL + token[:, None] * 8 + e[None, :], (token[:, None] < T) & (e[None, :] < 8), 0.0)
-            right = tl.load(R + (e[:, None] % 8) * 768 + col[None, :])
+            left = tl.load(DL + token[:, None] * NE + e[None, :], (token[:, None] < T) & (e[None, :] < NE), 0.0)
+            right = tl.load(R + (e[:, None] % NE) * 768 + col[None, :])
             if FUSE == 1:
                 z = tl.dot(left, right, z)
             else:
@@ -1404,8 +1425,10 @@ def dot_dx(a, b, tile, scale, ds, src, dl, r, cfg):
     n = dl.size(0)
     hidden = a.size(1)
     assert hidden in (768, 1024) and hidden % bk == 0
-    assert m % 128 == n % 32 == 0 and b.shape == (8 * 768, hidden)
-    assert r.shape == (8, 768) and dl.shape == (n, 8) and src.numel() == m
+    E = r.size(0)
+    assert 2 <= E <= 16   # the fused router GEMM has 16 lanes
+    assert m % 128 == n % 32 == 0 and b.shape == (E * 768, hidden)
+    assert r.shape == (E, 768) and dl.shape == (n, E) and src.numel() == m
     assert all(t.is_contiguous() for t in (a, b, tile, scale, src, dl, r))
     out = torch.empty((n, 768), device=a.device, dtype=torch.bfloat16)
     ad = TensorDescriptor.from_tensor(a, [bm, bk])
@@ -1417,7 +1440,7 @@ def dot_dx(a, b, tile, scale, ds, src, dl, r, cfg):
     def launch(depth):
         _dot_dx_kernel[(min(size, stride),)](
             ad, bd, tile, scale, ds, src, dl, r, out, m, n, hidden,
-            bm, bn, bk, stride, fuse, order, flat, num_warps=w, num_stages=depth)
+            bm, bn, bk, stride, fuse, order, flat, E, num_warps=w, num_stages=depth)
 
     _launch_with_stage_retry(("routed_dx", hidden), stages, launch)
     return out
