@@ -8,6 +8,8 @@ from torch import Tensor, nn
 
 from track_1_short.config import COPY_TOKEN_ID
 from track_1_short.exact_levers import MLP_GRAD_IN_PLACE
+from track_1_short.portable.config import CANON_B
+from track_1_short.portable.canon import segment_ids
 from track_1_short.model.attention import AttnArgs, CausalSelfAttention, Yarn
 from track_1_short.model.layers import CastedLinearT, next_multiple_of_n, norm
 from track_1_short.model.moe import (
@@ -209,6 +211,12 @@ class GPT(MoEMixin, nn.Module):
         self.init_mudd(num_layers, model_dim)
         self.init_mudd_gate(model_dim)
         self.init_cplm(model_dim)
+
+        if CANON_B:
+            self.canon_b = nn.ParameterDict({
+                str(i): nn.Parameter(torch.zeros(4, num_heads * (2 * self.attn_qk_dim(i) + self.attn_v_dim(i))))
+                for i in (8, 10)
+            })
 
         # Auto-label parameters
         for name, param in self.named_parameters():
@@ -717,6 +725,8 @@ class GPT(MoEMixin, nn.Module):
         # (norm(cache[7]), its fp8 copy): every attention layer after layer 7 reads this same input,
         # so it is normed, and in fp8 quantized, once and shared. The post-loop mix reads it too.
         late_attn_in = None
+        if CANON_B:
+            segments = segment_ids(seqlens, input_seq.size(0))
         for i in range(self.num_layers):
             mu = None
 
@@ -799,7 +809,8 @@ class GPT(MoEMixin, nn.Module):
                     block_mask=block_masks[i],
                 )
                 qk_w, v_w, o_w = attn_weights[i]
-                attn_out = self.attn[str(i)](attn_in_normed, attn_args, qk_w, v_w, o_w, qkv_fp8)
+                canon = (self.canon_b[str(i)], segments) if CANON_B and str(i) in self.canon_b else None
+                attn_out = self.attn[str(i)](attn_in_normed, attn_args, qk_w, v_w, o_w, qkv_fp8, canon)
 
                 if mu is not None:
                     x = mu[8] * x + mu[9] * attn_out + mu[10] * cache[0]

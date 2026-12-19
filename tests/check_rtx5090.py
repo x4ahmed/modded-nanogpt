@@ -36,7 +36,7 @@ class Tee:
 def configure(args):
     # Stale debug flags must not turn this into a different execution path.
     for key in list(os.environ):
-        if key.startswith("RTX_"):
+        if key.startswith("RTX_") and key not in ("RTX_CANON_B", "RTX_CANON_B_FAST"):
             del os.environ[key]
     os.environ.pop("NUM_SCHEDULED_ITERATIONS", None)
     os.environ.update(PORTABLE="1", TRAIN_SEED=str(args.seed), RTX_MAX_STEPS="2",
@@ -75,6 +75,11 @@ def run_check(args):
         import train_gpt_rtx as trainer
     finally:
         sys.argv[0] = entry_path
+
+    if os.environ.get("RTX_CANON_B") == "1":
+        import check_architecture
+        check_architecture.check_filter((1152, 2304))
+        check_architecture.check_packed()
 
     state = {"reset": False, "updates": 0, "final_loss": None, "memory": False}
 
@@ -150,7 +155,21 @@ def run_check(args):
         def checked_update(*args, **kwargs):
             finite("n-gram accumulated gradient", instance.ngram.grad)
             finite("value-embedding accumulated gradient", instance.value_embeds.grad_accum)
-            return original_update(*args, **kwargs)
+            tracked = {}
+            if state["reset"] and step == 1 and os.environ.get("RTX_CANON_B") == "1":
+                for label in ('canon_b.8', 'canon_b.10'):
+                    p = instance.uncompiled.get_parameter(label)
+                    if p.grad is None or not p.grad.ne(0).any().item():
+                        raise RuntimeError(f"No gradient for {label}")
+                    finite(label, p.grad)
+                    tracked[label] = (p, p.detach().clone())
+            result = original_update(*args, **kwargs)
+            for label, (p, before) in tracked.items():
+                finite(label, p)
+                if torch.equal(p, before):
+                    raise RuntimeError(f"Adam did not update {label}")
+                print(f"CHECK {label} gradient=nonzero updated=yes")
+            return result
 
         instance.model = checked_forward
         instance.training_manager.step_optimizers = checked_update
