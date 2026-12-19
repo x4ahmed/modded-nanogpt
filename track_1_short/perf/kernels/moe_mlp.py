@@ -648,7 +648,7 @@ GG_BLOCK_M, GG_BLOCK_D = 64, 128
 
 @triton.jit
 def _grad_gather_quant_kernel(g_ptr, y_ptr, src_ptr, s_ptr, f8_ptr, t_ptr, ds_ptr, scale_ptr, n, M,
-                              D: tl.constexpr, BM: tl.constexpr, BD: tl.constexpr):
+                              D: tl.constexpr, BM: tl.constexpr, BD: tl.constexpr, BY_SLOT: tl.constexpr):
     """For padded rows p of this program, t = src[p] (n: a zero row):
          f8[p] = e5m2(grad[t] * s[t] / scale) and its transpose   (the gradient of y, the ungated output)
          ds[p] = sum_d grad[t, d] * y_pad[p, d]                   (the gradient of the gate s[t])
@@ -657,7 +657,8 @@ def _grad_gather_quant_kernel(g_ptr, y_ptr, src_ptr, s_ptr, f8_ptr, t_ptr, ds_pt
     rows = pm * BM + tl.arange(0, BM)
     s_row = tl.load(src_ptr + rows)
     valid = s_row < n
-    gate = tl.load(s_ptr + s_row, mask=valid, other=0.0)
+    gate_idx = rows if BY_SLOT else s_row
+    gate = tl.load(s_ptr + gate_idx, mask=valid, other=0.0)
     inv = 1.0 / tl.load(scale_ptr)
     g_base = g_ptr + s_row.to(tl.int64)[:, None] * D
     y_base = y_ptr + rows.to(tl.int64)[:, None] * D
@@ -674,20 +675,20 @@ def _grad_gather_quant_kernel(g_ptr, y_ptr, src_ptr, s_ptr, f8_ptr, t_ptr, ds_pt
     tl.store(ds_ptr + rows, ds)
 
 
-def _grad_gather_quant_impl(grad, y_pad, src, gate, scale):
+def _grad_gather_quant_impl(grad, y_pad, src, gate, scale, by_slot=False):
     """(g row [M, D], g transposed [D, M]) e5m2 of grad[src] * gate[src] / scale, and the gate's gradient per padded
-    row, ds [M] fp32 (read it through dest). grad [n, D] bf16 in token order, gate [n] fp32, y_pad [M, D] bf16."""
+    row, ds [M] fp32 (read it through dest). grad [n, D] bf16 in token order, gate [n] fp32 (or [M] by slot), y_pad [M, D] bf16."""
     n, D = grad.shape
     M = src.numel()
     assert grad.dtype == torch.bfloat16 and grad.is_contiguous() and y_pad.shape == (M, D) and y_pad.is_contiguous()
-    assert gate.dtype == torch.float32 and gate.shape == (n,) and src.dtype == torch.int32
+    assert gate.dtype == torch.float32 and gate.shape == ((M if by_slot else n),) and src.dtype == torch.int32
     assert M % GG_BLOCK_M == 0 and D % GG_BLOCK_D == 0, (M, D)
     _check_scalars(scale)
     f8 = torch.empty((M, D), device=grad.device, dtype=E5M2)
     f8_t = torch.empty((D, M), device=grad.device, dtype=E5M2)
     ds = torch.empty(M, device=grad.device, dtype=torch.float32)
     _grad_gather_quant_kernel[(M // GG_BLOCK_M,)](grad, y_pad, src, gate, f8, f8_t, ds, scale, n, M, D=D,
-                                                  BM=GG_BLOCK_M, BD=GG_BLOCK_D, num_warps=8)
+                                                  BM=GG_BLOCK_M, BD=GG_BLOCK_D, BY_SLOT=by_slot, num_warps=8)
     return f8, f8_t, ds
 
 

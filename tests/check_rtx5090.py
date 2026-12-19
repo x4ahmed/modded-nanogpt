@@ -36,7 +36,7 @@ class Tee:
 def configure(args):
     # Stale debug flags must not turn this into a different execution path.
     for key in list(os.environ):
-        if key.startswith("RTX_"):
+        if key.startswith("RTX_") and key != "RTX_ET":
             del os.environ[key]
     os.environ.pop("NUM_SCHEDULED_ITERATIONS", None)
     os.environ.update(PORTABLE="1", TRAIN_SEED=str(args.seed), RTX_MAX_STEPS="2",
@@ -75,6 +75,11 @@ def run_check(args):
         import train_gpt_rtx as trainer
     finally:
         sys.argv[0] = entry_path
+
+    if trainer.rtx.ET:
+        from check_expert_threshold import check_routes
+        with torch.random.fork_rng(devices=[0]):
+            check_routes()
 
     state = {"reset": False, "updates": 0, "final_loss": None, "memory": False}
 
@@ -135,6 +140,10 @@ def run_check(args):
     original_step = trainer.Trainer.train_step
 
     def checked_step(instance, step, batches, tables):
+        model = instance.uncompiled
+        et_train = trainer.rtx.ET and state["reset"]
+        if et_train and step == 0:
+            assert model.et_mass.item() == 0 and not model.et_stats.any() and not model.et_cutoff.any()
         compiled_model = instance.model
         microbatch = 0
 
@@ -150,7 +159,18 @@ def run_check(args):
         def checked_update(*args, **kwargs):
             finite("n-gram accumulated gradient", instance.ngram.grad)
             finite("value-embedding accumulated gradient", instance.value_embeds.grad_accum)
-            return original_update(*args, **kwargs)
+            if et_train and step == 1:
+                bank = model.moe_bank.grad.view(5, 2, 8, -1)[4]
+                finite("ET bank gradient", bank)
+                assert (bank.abs().amax(2) > 0).all(), "Inactive ET expert gradient"
+                g = model.moe_router.grad[4]
+                finite("ET router gradient", g)
+                assert (g.abs().amax(1) > 0).all(), "Inactive ET router gradient"
+                before = model.moe_router[4].detach().clone()
+            result = original_update(*args, **kwargs)
+            if et_train and step == 1:
+                assert (model.moe_router[4] != before).any(1).all(), "ET router did not update"
+            return result
 
         instance.model = checked_forward
         instance.training_manager.step_optimizers = checked_update
@@ -163,6 +183,18 @@ def run_check(args):
             finite(f"weight {name} after step {step}", param)
         finite("n-gram table after update", instance.ngram.table)
         finite("n-gram second moment", instance.ngram.exp_avg_sq)
+        if trainer.rtx.ET:
+            finite("ET cutoffs", model.et_cutoff)
+            assert model.et_mass.item() > 0 and not model.et_sum.any()
+            phase = int(step >= trainer.et.WARM_STEPS)
+            assert model.et_stats[phase, 3].item() > 0, "ET phase was never exercised"
+            if phase:
+                state["threshold_checked"] = True
+            if et_train:
+                expected = microbatch * 16384
+                assert model.et_stats[0, 3].item() == state.get("tokens", 0) + expected
+                state["tokens"] = model.et_stats[0, 3].item()
+                state["et"] = [(v, v.clone()) for v in (model.et_cutoff, model.et_mass, model.et_sum, model.et_stats)]
         if state["reset"]:
             state["updates"] += 1
         print(f"CHECK {'TRAIN' if state['reset'] else 'WARMUP'} step={step} microbatches={microbatch} finite=yes")
@@ -180,6 +212,11 @@ def run_check(args):
 
     trainer.MemoryReport.verdict = checked_verdict
     trainer.main()
+    if trainer.rtx.ET:
+        assert state.get("threshold_checked"), "Late-stage warmup missing"
+        for value, snapshot in state["et"]:
+            assert torch.equal(value, snapshot), "ET state changed during validation"
+        print("CHECK ET both phases, reset, gradient, optimizer and frozen validation passed")
     if state["updates"] != 2 or state["final_loss"] is None or not state["memory"]:
         raise RuntimeError(f"Incomplete verification: {state}")
     print(f"RTX5090_CHECK status=pass updates=2 final_val_loss={state['final_loss']:.6f}")

@@ -68,6 +68,7 @@ from track_1_short.perf.kernels.moe_mlp import prime_grouped_stage_cache
 from track_1_short.perf.kernels.sampled_cross_entropy import SAMPLED_CE_KERNELS, SAMPLED_CE_LUT_KERNELS
 from track_1_short.perf.pinned_batches import PinnedBatchStaging
 from track_1_short.portable import config as rtx
+from track_1_short.portable import expert_threshold as et
 from track_1_short.portable.attention import build_training_window_masks, build_window_masks, check_truncated_backward
 from track_1_short.portable.data import MicrobatchLoader, microbatch_cu_seqlens_rows, validation_batches
 from track_1_short.portable.grads import GradAccumulator
@@ -119,7 +120,12 @@ class Trainer:
         # (perf/kernels/sampled_head.py STEP_ROWS); the compiled graphs specialize on it.
         sampled_head.STEP_ROWS = tm.schedule.lookup(step)[0].batch_size // rtx.VIRTUAL_WORLD
         loss_sum = torch.zeros((), dtype=torch.float32, device=self.device)
+        if rtx.ET:
+            self.uncompiled.et_warm.fill_(step < et.WARM_STEPS)
+            microbatches = 0
         for batch in batches:
+            if rtx.ET:
+                microbatches += 1
             tokens = batch.inputs.numel()
             masks, short_window = build_training_window_masks(batch.cum_seqlens, tokens, windows.ws_short,
                                                               windows.ws_long, windows.ws_short_bwd)
@@ -135,6 +141,8 @@ class Trainer:
             sink.grad = None
             self.grads.collect()
             loss_sum += loss.detach()
+        if rtx.ET:
+            et.finish_step(self.uncompiled, microbatches)
         self.grads.release(do_adam)
         deferred = tm.step_optimizers(step, tables, frozenset())
         assert not deferred
@@ -204,6 +212,10 @@ def main():
     # Every MoE kernel against torch on this card (a failing grouped GEMM moves to cuBLAS), before anything trains on them.
     assert model.moe_bank.size(1) == MOE_HIDDEN
     print0(f"RTX_MOE pr=422 experts={MOE_EXPERTS} hidden={model.moe_bank.size(1)} topk={MOE_TOPK}", console=True)
+    if rtx.ET:
+        assert model.et_cutoff.shape == (MOE_EXPERTS,)
+        print0(f"RTX_ET layer={et.LAYER} target=1 warm={et.WARM_STEPS} beta={et.DECAY} capacity=0.5 gate=sigmoid",
+               console=True)
     problem = check_moe_kernels(print0)
     assert problem is None, f"[moe] {problem}"
     print0(f"[kernels] dense G3 (Gluon) {mlp_g3._g3_ok[0]} ({mlp_g3.G3_FALLBACK_REASON}), grouped MoE G3 {moe_mlp.MOE_G3} "
@@ -408,6 +420,8 @@ def main():
             tokens_window = 0
 
     gc.enable()
+    if rtx.ET:
+        et.report(uncompiled, print0)
     print0(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
            f"reserved: {torch.cuda.max_memory_reserved() // 1024 // 1024} MiB", console=True)
     memory.verdict()

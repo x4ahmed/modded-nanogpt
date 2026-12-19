@@ -20,6 +20,9 @@ MoEMixin holds the model-side pieces of GPT: the bank, router and fp8 buffers (i
 (_moe). Parameters and buffers are attributes of GPT itself, so the optimizer labels (moe_bank, moe_router) and the
 address census see them like any other.
 
+With RTX_ET=1 on the single-GPU port, layer 8 uses independent expert thresholds and sigmoid gates.
+The other four layers retain the original router.
+
 Provenance: ours (not in record #360 or #92).
 """
 import torch
@@ -28,6 +31,9 @@ import torch.nn.functional as F
 from torch import nn
 
 from track_1_short.perf.kernels import moe_mlp
+from track_1_short.portable.config import ET
+from track_1_short.portable import expert_threshold as et
+from track_1_short.perf.kernels.expert_threshold import ThresholdExperts
 from track_1_short.perf.kernels.mlp import quantize_mlp_weights_dual, quantize_weights_dual_ntiles
 from track_1_short.perf.kernels.moe_mlp import RoutedFP8MoE, transpose_copy_batched
 
@@ -37,7 +43,7 @@ MOE_HIDDEN = 1024
 # Weight of the load-balancing loss. Without expert parallelism (every GPU computes all the experts for its own tokens,
 # dropless) an imbalance costs no time: the loss is only a regularizer.
 MOE_AUX = 0.01
-MOE_TOPK = 1   # experts per token: top-1, the only routing the kernels are used with
+MOE_TOPK = 1   # experts per token: top-1 outside the optional RTX_ET path at layer 8
 # Frobenius margin of moe_bank's cascade (the dense banks run FROBENIUS_MARGIN = 1.05; see the header).
 MOE_ANVIL_MARGIN = 1.1
 MOE_INDEX = {layer: k for k, layer in enumerate(MOE_LAYERS)}
@@ -68,6 +74,8 @@ class MoEMixin:
                 self.moe_bank[k * 2 * E + E:(k + 1) * 2 * E].zero_()
         # Router: small random init, so the top-1 choice starts spread instead of all on one expert.
         self.moe_router = nn.Parameter(0.01 * torch.randn(n, E, model_dim))
+        if ET:
+            et.init_state(self)
         L, h, d, dev = n * 2 * E, MOE_HIDDEN, model_dim, self.device
         nt = quantize_weights_dual_ntiles(h, d)
         f32 = torch.float32
@@ -138,6 +146,25 @@ class MoEMixin:
         T = xin.size(0)
         k = MOE_INDEX[layer]
         w_fc, w_proj, router_w = moe_weights[k]                           # [E, h, d] x2, [E, d] bf16
+        if ET and layer == et.LAYER:
+            logits = F.linear(xin, router_w).float()
+            if self.training:
+                src, dest, gate, observed, count, raw = et.training_routes(logits, self.et_cutoff, self.et_warm)
+                et.record(self, dest, observed, count, raw)
+                up, down = slice(2 * k * E, (2 * k + 1) * E), slice((2 * k + 1) * E, (2 * k + 2) * E)
+                d = w_fc.size(-1)
+                out = ThresholdExperts.apply(
+                    xin, gate * post.float().reshape(()), src, dest, w_fc, w_proj,
+                    self._moe_f8_row[up].view(-1, d), self._moe_f8_col[up],
+                    self._moe_f8_row[down].view(-1, d), self._moe_f8_col[down],
+                    self._moe_scales[up], self._moe_scales[down], self._mlp_x_scale, self._mlp_grad_scale,
+                    self._moe_post_scales[k:k + 1], self._moe_post_amax[k],
+                    self._moe_dpre_scales[k:k + 1], self._moe_dpre_amax[k], self.moe_bank_grad, k,
+                    self.moe_grad_accumulate)
+            else:
+                out = et.evaluate(xin, logits, self.et_cutoff, w_fc, w_proj)
+            # Expert-specific cutoffs control load here. Switch aux still applies on the other layers.
+            return out.view(shape), logits.new_zeros(())
         if self.training:
             up, down = slice(2 * k * E, (2 * k + 1) * E), slice((2 * k + 1) * E, (2 * k + 2) * E)
             d = w_fc.size(-1)
