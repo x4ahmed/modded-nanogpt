@@ -1,5 +1,7 @@
 # Product-key memory on the #422 RTX control
 
+**Status (2026-12-19).** No measured quality or speed gain on seed 999.
+
 RTX_PKM=1 adds a learned residual at layer 6 after the skip from layer 3 and
 before the MoE. This layer has no attention. The normalized hidden state retrieves
 content by context, so occurrences of the same token can select different rows.
@@ -19,7 +21,7 @@ Subkeys and values use the full rate. The output starts
 small and nonzero to train the address path immediately. Watch retrieval cost
 and overlap with n-grams. A multi-GPU port should re-evaluate table communication.
 
-## Evaluation
+## RTX 5090 evaluation (2026-12-19)
 
 The switch defaults off. The candidate runs with 8 experts of width 1024 and
 top-1 routing, the original schedule, validation and data. Each pair starts
@@ -42,3 +44,16 @@ once and each candidate individually. Each timed arm must finish 1,049 updates.
 Compare candidate minus paired control for validation loss and seconds. A seed-999
 loss delta below -0.002 merits more seeds. Added time must be recovered in a later
 matched-quality test before claiming any speed gain.
+
+### Result (reported 2026-12-19, seed 999)
+
+| Run | Baseline loss / s | Candidate loss / s | Loss delta | Time delta |
+| --- | --- | --- | --- | --- |
+| product-memory | 3.297583 / 702.804 | 3.298090 / 753.887 | +0.000507 | +51.083 s (+7.268%) |
+
+Source is the reported `PAIR_COMPLETE` line. The runner pins the control to
+`f369135`. Candidate `51b027d` is inferred from the launch branch because
+the summary omits commit IDs. No per-step logs were supplied.
+
+- The loss increase is within typical single-seed variation. This run missed the 0.002 quality screen and had the largest time penalty of the three.
+- The summary cannot separate lookup, gradient accumulation and dense Adam costs. It also cannot establish whether retrieval duplicates the existing n-gram table.
