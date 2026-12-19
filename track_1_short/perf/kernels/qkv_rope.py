@@ -19,6 +19,9 @@ import torch
 import triton
 import triton.language as tl
 
+from track_1_short.perf.kernels.canon import launch
+from track_1_short.portable.canon import mix
+
 SSMAX_LOG_CENTER = 5.5
 
 
@@ -231,6 +234,7 @@ def _qkv_norm_rope_pack_fp8_backward_kernel(
     BLOCK_T: tl.constexpr,
     BLOCK_QK: tl.constexpr,
     BLOCK_V: tl.constexpr,
+    RAW_GRAD: tl.constexpr,
 ):
     logical_head = tl.program_id(0)
     pid_t = tl.program_id(1)
@@ -310,18 +314,26 @@ def _qkv_norm_rope_pack_fp8_backward_kernel(
             correction = tl.sum(grad_normalized * normalized, axis=1) / qk_dim
             dx = rstd[:, None] * (grad_normalized - normalized * correction[:, None])
         # Round to bf16 first: the aten chain materialized the QK gradient in bf16 before the fp8 cast.
-        q = (dx.to(tl.bfloat16).to(tl.float32) / scale).to(tl.float8e4nv)
         feature = input_head * qk_dim + offs_d
-        tl.store(grad_row + token[:, None] * qkv_dim + feature[None, :], q, mask=qk_mask)
-        tl.store(grad_transposed + feature[:, None] * tokens + token[None, :], tl.trans(q),
-                 mask=(offs_d[:, None] < qk_dim) & token_mask[None, :])
+        dest = grad_row + token[:, None] * qkv_dim + feature[None, :]
+        if RAW_GRAD:
+            # Backpropagate through the filter before the single FP8 rounding.
+            tl.store(dest, dx, mask=qk_mask)
+        else:
+            q = (dx.to(tl.bfloat16).to(tl.float32) / scale).to(tl.float8e4nv)
+            tl.store(dest, q, mask=qk_mask)
+            tl.store(grad_transposed + feature[:, None] * tokens + token[None, :], tl.trans(q),
+                     mask=(offs_d[:, None] < qk_dim) & token_mask[None, :])
 
-    grad_v_value = grad_v_raw.to(tl.float32)
-    qv = (grad_v_value / scale).to(tl.float8e4nv)
     v_feature = 2 * num_heads * qk_dim + logical_head * v_dim + offs_v
-    tl.store(grad_row + token[:, None] * qkv_dim + v_feature[None, :], qv, mask=v_mask)
-    tl.store(grad_transposed + v_feature[:, None] * tokens + token[None, :], tl.trans(qv),
-             mask=(offs_v[:, None] < v_dim) & token_mask[None, :])
+    v_dest = grad_row + token[:, None] * qkv_dim + v_feature[None, :]
+    if RAW_GRAD:
+        tl.store(v_dest, grad_v_raw, mask=v_mask)
+    else:
+        qv = (grad_v_raw.to(tl.float32) / scale).to(tl.float8e4nv)
+        tl.store(v_dest, qv, mask=v_mask)
+        tl.store(grad_transposed + v_feature[:, None] * tokens + token[None, :], tl.trans(qv),
+                 mask=(offs_v[:, None] < v_dim) & token_mask[None, :])
 
 
 def _check_bwd_factors(factor1, factor2):
@@ -345,12 +357,14 @@ class PackedFP8QKVFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, qk_weight, v_weight, weight_f8, weight_f8_t, weight_scale, qkv_scale,
                 x_scale, grad_scale, factor1, factor2, num_heads, paired, key_offset, rotary_dim, x_f8, x_f8_t,
-                log_n=None, ssmax_s=None):
+                log_n, ssmax_s, taps, segments):
         assert (log_n is None) == (ssmax_s is None), "log_n and ssmax_s must be passed together"
         qk_dim = qk_weight.shape[0] // (2 * num_heads)
         v_dim = v_weight.shape[0] // num_heads
         qk_features = 2 * num_heads * qk_dim
         scaled_weight_scale = weight_scale * qkv_scale
+        raw = None
+        assert taps is None or not paired
         if paired:
             # A packed QKV result leaves V a strided suffix of every token row, which paired attention
             # would have to materialize to merge the token and head axes. Two column-sliced GEMMs read
@@ -359,12 +373,16 @@ class PackedFP8QKVFunction(torch.autograd.Function):
             v_flat = _scaled_mm_bf16(x_f8, weight_f8[qk_features:].T, x_scale, scaled_weight_scale, True)
         else:
             qkv = _scaled_mm_bf16(x_f8, weight_f8.T, x_scale, scaled_weight_scale, True)
+            if taps is not None:
+                raw = qkv
+                qkv = mix(raw, taps, segments)
             qk_flat, v_flat = qkv[:, :qk_features], qkv[:, qk_features:]
         qk = qk_flat.view(-1, 2 * num_heads, qk_dim)
         v = v_flat.view(-1, num_heads, v_dim)
         q, k = qk_norm_rope_forward(qk, factor1, factor2, num_heads, rotary_dim, paired, key_offset, log_n, ssmax_s)
         ctx.save_for_backward(qk_weight, v_weight, x_f8_t, weight_f8_t, scaled_weight_scale,
-                              qkv_scale, x_scale, grad_scale, qk, factor1, factor2, log_n, ssmax_s)
+                              qkv_scale, x_scale, grad_scale, qk, factor1, factor2, log_n, ssmax_s,
+                              raw, taps, segments)
         ctx.input_shape = x.shape
         ctx.num_heads, ctx.v_dim = num_heads, v_dim
         ctx.paired, ctx.key_offset, ctx.rotary_dim = paired, key_offset, rotary_dim
@@ -373,15 +391,20 @@ class PackedFP8QKVFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_q, grad_k, grad_v):
         (qk_weight, v_weight, x_f8_t, weight_f8_t, scaled_weight_scale, qkv_scale,
-         x_scale, grad_scale, qk, factor1, factor2, log_n, ssmax_s) = ctx.saved_tensors
+         x_scale, grad_scale, qk, factor1, factor2, log_n, ssmax_s,
+         raw, taps, segments) = ctx.saved_tensors
         num_heads, v_dim = ctx.num_heads, ctx.v_dim
         grad_v = grad_v.reshape(-1, num_heads, v_dim)
         tokens, heads2, qk_dim = qk.shape
         qkv_dim = 2 * num_heads * qk_dim + num_heads * v_dim
         assert heads2 == 2 * num_heads and grad_v.shape == (tokens, num_heads, v_dim)
         assert not (ctx.paired and ctx.key_offset)
-        grad_f8 = torch.empty((tokens, qkv_dim), device=qk.device, dtype=torch.float8_e4m3fn)
-        grad_f8_t = torch.empty((qkv_dim, tokens), device=qk.device, dtype=torch.float8_e4m3fn)
+        if taps is None:
+            rows = torch.empty((tokens, qkv_dim), device=qk.device, dtype=torch.float8_e4m3fn)
+            cols = torch.empty((qkv_dim, tokens), device=qk.device, dtype=torch.float8_e4m3fn)
+        else:
+            rows = torch.empty_like(raw)
+            cols = None
         # Feature rows run BLOCK_T bytes; 32 keeps every transposed store on a full 32 B sector.
         block_t = 32
         use_ssmax = log_n is not None and ssmax_s is not None
@@ -392,7 +415,7 @@ class PackedFP8QKVFunction(torch.autograd.Function):
         )
         _check_bwd_factors(factor1, factor2)
         _qkv_norm_rope_pack_fp8_backward_kernel[(num_heads, num_blocks)](
-            grad_q, grad_k, grad_v, qk, factor1, factor2, grad_f8, grad_f8_t, grad_scale,
+            grad_q, grad_k, grad_v, qk, factor1, factor2, rows, cols, grad_scale,
             log_n if use_ssmax else qk, ssmax_s if use_ssmax else qk, grad_ssmax_s_buf,
             tokens=tokens, num_blocks=num_blocks, num_heads=num_heads, qk_dim=qk_dim, rotary_dim=ctx.rotary_dim,
             v_dim=v_dim, qkv_dim=qkv_dim,
@@ -400,21 +423,25 @@ class PackedFP8QKVFunction(torch.autograd.Function):
             stride_grad_q_t=grad_q.stride(0), stride_grad_q_h=grad_q.stride(1),
             stride_grad_k_t=grad_k.stride(0), stride_grad_k_h=grad_k.stride(1),
             stride_grad_v_t=grad_v.stride(0), stride_grad_v_h=grad_v.stride(1),
-            PAIRED=ctx.paired, KEY_OFFSET=ctx.key_offset, USE_SSMAX=use_ssmax, BLOCK_T=block_t,
+            RAW_GRAD=taps is not None, PAIRED=ctx.paired, KEY_OFFSET=ctx.key_offset, USE_SSMAX=use_ssmax, BLOCK_T=block_t,
             BLOCK_QK=triton.next_power_of_2(qk_dim), BLOCK_V=triton.next_power_of_2(v_dim),
             num_warps=4 if qk_dim <= 64 else 8,
         )
         grad_ssmax_s = grad_ssmax_s_buf.sum(dim=1).to(ssmax_s.dtype) if use_ssmax else None
+        if taps is None:
+            grad_f8, grad_f8_t, dtaps = rows, cols, None
+        else:
+            grad_f8, grad_f8_t, dtaps = launch(raw, taps, segments, rows, grad_scale)
         grad_weight = _scaled_mm_bf16(grad_f8_t, x_f8_t.T, grad_scale, x_scale, False)
         grad_input = _scaled_mm_bf16(grad_f8, weight_f8_t.T, grad_scale, scaled_weight_scale, False)
         # .to(qkv_scale.dtype): qkv_scale is an fp32 scalar while the weights are bf16, and autograd
         # checks the outgoing gradient's dtype.
         grad_qkv_scale = (grad_weight * torch.cat((qk_weight, v_weight))).sum().to(qkv_scale.dtype)
         grad_qk_weight, grad_v_weight = grad_weight.split((2 * num_heads * qk_dim, num_heads * v_dim))
-        # One slot per forward argument; only x, the two weights, qkv_scale, and optional ssmax_s carry gradients.
+        # One slot per forward argument; only x, the two weights, qkv_scale, and optional ssmax_s and Canon taps carry gradients.
         return (grad_input.view(ctx.input_shape), grad_qk_weight * qkv_scale, grad_v_weight * qkv_scale,
                 None, None, None, grad_qkv_scale, None, None, None, None, None, None, None, None, None, None,
-                None, grad_ssmax_s)
+                None, grad_ssmax_s, dtaps, None)
 
 
 PackedFP8QKV = PackedFP8QKVFunction.apply

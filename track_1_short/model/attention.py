@@ -14,6 +14,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from track_1_short.exact_levers import FA3_NO_SELECT
+from track_1_short.portable.canon import mix
 from track_1_short.perf.kernels.qkv_rope import PackedFP8QKV, qk_norm_rope_forward
 from track_1_short.portable.config import PORTABLE
 
@@ -225,7 +226,7 @@ class CausalSelfAttention(nn.Module):
 
     def forward(
         self, x: Tensor, attn_args: AttnArgs, qk_w: Tensor, v_w: Tensor, o_w: Tensor,
-        qkv_fp8=None,
+        qkv_fp8=None, canon=None,
     ):
         """qkv_fp8 (training only; None under validation): (weight_f8, weight_f8_t, weight_scale, x_scale,
         grad_scale, x_f8, x_f8_t), this layer's packed weight cache, its static fp8 scales and its
@@ -251,13 +252,14 @@ class CausalSelfAttention(nn.Module):
         # QK norm @Grad62304977 and rotary run in the projection's epilogue on both paths.
         if qkv_fp8 is not None:
             weight_f8, weight_f8_t, weight_scale, x_scale, grad_scale, x_f8, x_f8_t = qkv_fp8
+            taps, segments = canon if canon is not None else (None, None)
             q, k, v = PackedFP8QKV(
                 x, qk_w.type_as(x), v_w.type_as(x),
                 weight_f8, weight_f8_t, weight_scale, sa_lambdas[0],
                 x_scale, grad_scale,
                 yarn.factor1[:T], yarn.factor2[:T], H,
                 self.paired, key_offset, Yarn.ROTARY_DIM, x_f8, x_f8_t,
-                attn_args.log_n, attn_args.ssmax_s,
+                attn_args.log_n, attn_args.ssmax_s, taps, segments,
             )
             if batched:
                 q, k, v = q[None], k[None], v[None]
@@ -265,6 +267,8 @@ class CausalSelfAttention(nn.Module):
             # Validation (no_grad): a bf16 projection and the forward norm/rotary kernel.
             qkv_weight = sa_lambdas[0] * torch.cat((qk_w, v_w)).type_as(x)
             qkv = F.linear(x, qkv_weight)
+            if canon is not None:
+                qkv = mix(qkv[0], *canon)[None]
             qk, v = qkv.split((2 * H * self.qk_dim, H * self.v_dim), dim=-1)
             qk = qk.view(B, T, 2 * H, self.qk_dim)
             v = v.view(B, T, H, self.v_dim)
