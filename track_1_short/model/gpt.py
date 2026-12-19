@@ -8,6 +8,8 @@ from torch import Tensor, nn
 
 from track_1_short.config import COPY_TOKEN_ID
 from track_1_short.exact_levers import MLP_GRAD_IN_PLACE
+from track_1_short.portable.config import PKM
+from track_1_short.portable.product_memory import ProductMemory
 from track_1_short.model.attention import AttnArgs, CausalSelfAttention, Yarn
 from track_1_short.model.layers import CastedLinearT, next_multiple_of_n, norm
 from track_1_short.model.moe import (
@@ -209,6 +211,9 @@ class GPT(MoEMixin, nn.Module):
         self.init_mudd(num_layers, model_dim)
         self.init_mudd_gate(model_dim)
         self.init_cplm(model_dim)
+
+        if PKM:
+            self.pkm = ProductMemory(model_dim)
 
         # Auto-label parameters
         for name, param in self.named_parameters():
@@ -729,6 +734,8 @@ class GPT(MoEMixin, nn.Module):
                 assert post_skip_gate is not None
                 skip_gate_out = torch.sigmoid(skip_lambda) * post_skip_gate
                 x = x + skip_gate_out * cache[3]
+                if PKM:
+                    x = x + self.pkm(norm(x))
             elif i in NO_ATTN_LAYERS:
                 # No attention sublayer: keep the residual scaling and the x0 / bigram injections.
                 x = self._inject(i, scale(resid_lambdas_attn[i], x), x0, x0_bigram, x0_gates, bigram_gates)

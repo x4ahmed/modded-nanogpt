@@ -130,6 +130,14 @@ class TrainingManager():
             "moe_router", "moe_bank", "mlp_bank",
         ]
 
+        if hasattr(model, "pkm"):
+            # Include every new tensor in the same gradient accumulation and Adam schedule.
+            for label, lr_mul in {'pkm.query': 0.25, 'pkm.keys': 1.0, 'pkm.values': 1.0, 'pkm.out': 0.25}.items():
+                self.param_table[label] = dict(optim="adam", comms="replicated", adam_betas=[0.9, 0.99],
+                                               lr_mul=lr_mul, wd_mul=0.)
+                self.scatter_order.append(label)
+                self.work_order.append(label)
+
         self.adam_defaults = adam_defaults = dict(
             lr=0.008,
             eps=1e-10,

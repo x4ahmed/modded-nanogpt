@@ -204,6 +204,10 @@ def main():
     # Every MoE kernel against torch on this card (a failing grouped GEMM moves to cuBLAS), before anything trains on them.
     assert model.moe_bank.size(1) == MOE_HIDDEN
     print0(f"RTX_MOE pr=422 experts={MOE_EXPERTS} hidden={model.moe_bank.size(1)} topk={MOE_TOPK}", console=True)
+    if rtx.PKM:
+        assert model.pkm.values.shape == (65536, 256) and model.pkm.keys.shape == (2, 256, 32)
+        assert model.pkm.k == 4
+        print0("RTX_PKM layer=6 rows=65536 width=256 keys=2x256x32 topk=4", console=True)
     problem = check_moe_kernels(print0)
     assert problem is None, f"[moe] {problem}"
     print0(f"[kernels] dense G3 (Gluon) {mlp_g3._g3_ok[0]} ({mlp_g3.G3_FALLBACK_REASON}), grouped MoE G3 {moe_mlp.MOE_G3} "

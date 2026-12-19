@@ -34,3 +34,6 @@ assert NGRAM_DIVISOR >= 1 and NGRAM_DIVISOR & (NGRAM_DIVISOR - 1) == 0 and NGRAM
 assert VAL_SEQ_LEN % 128 == 0, "validation forwards are whole attention blocks"
 assert EVAL_CE_SLAB_ROWS > 0 and WARMUP_MICROBATCHES >= 1
 assert MAX_STEPS is None or MAX_STEPS >= 1
+
+# product-memory is exclusive to this RTX candidate.
+PKM = PORTABLE and os.environ.get("RTX_PKM", "0") == "1"
