@@ -76,8 +76,7 @@ lane's rounding bit in other lanes. The 5090 launcher runs its own byte equality
 ## Paired results on the RTX 5090 (2026-12-19)
 
 The launcher tested both optimizations together against the frozen #422 port.
-The expected commits are `049e12f` and `f369135` from the branch and launcher.
-The pasted summary did not include the arm commit lines. The isolated comparisons
+The arm lines confirm candidate `049e12f` and control `f369135`. The isolated comparisons
 below use the same inputs. Only the combined candidate got full paired runs.
 
 | Seed | Baseline loss / s | Combined loss / s | Loss change | Time change |
@@ -109,13 +108,40 @@ the profiler's own rounded fields.
 - Fused-only beat both by 7.25 µs in the profile, roughly 0.13 s per run if it scales linearly. Switching that flag alone is unlikely to recover the full gap.
 - [Original Canon-B](https://github.com/x4ahmed/modded-nanogpt/blob/experiment/canon-b/docs/canon-b.md) improved loss by 0.002675 on one seed. These new runs improved loss twice, but neither met the 0.002 quality target. There was no paired original-vs-combined training comparison.
 
-### Next diagnostic
+### Timing intervals from the 2026-12-19 console logs
 
-Before another full run, inspect the existing cumulative times by stage and the
-last increment from training through finalization. Look for an isolated stall
-or a consistent penalty across both seeds. The checkpoints below approximate
-the stage transitions because the trainer prints every 25 steps.
+Subtract adjacent cumulative times within each run, then subtract the control
+interval from its paired candidate. The two short preflight summaries are excluded.
+The projection column is an estimate based on 324.57 µs per microbatch, not a
+measurement of kernel execution during training.
+
+| Updates | Microbatches | Seed 999 Δ s | Seed 1000 Δ s | Projection estimate s |
+| --- | ---: | ---: | ---: | ---: |
+| 1–275 | 2,200 | +1.048 | +10.524 | +0.714 |
+| 276–600 | 5,200 | +6.507 | +13.555 | +1.688 |
+| 601–975 | 8,980 | +4.181 | +12.646 | +2.915 |
+| 976–1025 | 1,000 | +0.443 | +0.301 | +0.325 |
+| 1026–1049 | 240 | +0.101 | +0.066 | +0.078 |
+| Last training line to final timer | — | −0.051 | +0.030 | — |
+| Total | 17,620 | +12.229 | +37.122 | +5.719 |
+
+- By step 600 the cumulative penalties were 7.555 and 24.079 seconds. This is 64.1% of the mean total penalty on 42.0% of the microbatches. Steps 276–600 added the most seconds in both pairs, even though steps 601–975 processed more microbatches.
+- From step 976 through the last training line, the mean penalty was 0.456 s against an isolated projection estimate of 0.402 s. Finalization was negligible. The trainer excludes validation forward passes from the timer.
+- The second pair spent an extra 9.476 s relative to the first pair in just the first 275 steps. Differences in timing conditions or stalls are plausible. The checkpoints alone cannot assign a cause. Training times are approximate until the final synchronization.
+- The isolated layer 8 (d=64) projection took 350.17 µs without the filter and 444.29 µs with both changes. Layer 10 (d=128) went from 804.31 to 1,034.75 µs, about 71% of the combined projection penalty. Its 230.44 µs difference scales to roughly 4.06 s per run. Removing this layer would also change the model.
+
+### Inspect the existing logs
+
+On the cluster, from this branch at the repository root, run
 
 ```bash
-grep -hE '^(CANON_PROFILE |PAIR arm=|step:(275|600|975|1025|1049)/1049 |final_val_loss=)' ~/speed-run/modded-nanogpt/logs/canon-b-fast-*.console.txt
+python3 tools/canon_timing.py
 ```
+
+The reader matches the latest completed 049e12f vs f369135 batch, validates each
+arm against the pair JSON and prints the number of slower windows, the median
+paired difference per microbatch and the largest window difference. It uses
+25-update windows with a final 24-update window. It needs no GPU. Check whether
+a few intervals dominate before further training. If the penalty persists across
+many windows, profile a representative training step including the optimizer,
+data loading and segment preparation before narrowing the architecture.
