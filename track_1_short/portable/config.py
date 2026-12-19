@@ -22,6 +22,11 @@ PORTABLE = os.environ.get("PORTABLE") == "1"
 # are scaled by 1/8, whatever the number of microbatches.
 VIRTUAL_WORLD = 8
 
+MLP_GROWTH = os.environ.get("RTX_MLP_GROWTH", "0") if PORTABLE else "0"
+if MLP_GROWTH not in ("0", "1"):
+    raise ValueError("RTX_MLP_GROWTH must be 0 or 1")
+MLP_GROWTH = MLP_GROWTH == "1"
+
 MICROBATCH_TOKENS = int(os.environ.get("RTX_MICROBATCH_TOKENS", "16384"))
 NGRAM_DIVISOR = int(os.environ.get("RTX_NGRAM_DIVISOR", "32"))
 VAL_SEQ_LEN = int(os.environ.get("RTX_VAL_SEQ_LEN", "262144"))

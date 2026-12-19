@@ -71,6 +71,7 @@ from track_1_short.portable import config as rtx
 from track_1_short.portable.attention import build_training_window_masks, build_window_masks, check_truncated_backward
 from track_1_short.portable.data import MicrobatchLoader, microbatch_cu_seqlens_rows, validation_batches
 from track_1_short.portable.grads import GradAccumulator
+from track_1_short.portable import mlp_growth
 from track_1_short.portable.kernel_checks import check_cplm_lut_matches_plain, check_moe_kernels
 from track_1_short.portable.memory import MemoryReport, gib
 from track_1_short.portable.sampled import PortableSampledSoftmax
@@ -114,6 +115,8 @@ class Trainer:
         `tables` decides whether this step is an update event of the n-gram table and value_embeds."""
         tm, model = self.training_manager, self.model
         do_adam = tm.is_adam_step(step)
+        if rtx.MLP_GROWTH:
+            mlp_growth.prepare(self.uncompiled, step)
         windows = tm.get_forward_args()
         # The sampled lm_head dW follows the record's rows per rank on this step, not the microbatch's
         # (perf/kernels/sampled_head.py STEP_ROWS); the compiled graphs specialize on it.
@@ -269,6 +272,11 @@ def main():
     split_step = schedule.split_step
     warmup_steps = sorted({0, 1} | {s + o for s in transition_steps for o in (-2, -1, 0, 1) if s + o >= 2}
                           | {split_step + o for o in (1, 2, 3) if split_step + o < schedule.total_steps})
+    if rtx.MLP_GROWTH:
+        assert uncompiled.mlp_hdim == mlp_growth.FULL
+        assert {mlp_growth.SWITCH - 1, mlp_growth.SWITCH} <= set(warmup_steps)
+        print0(f"RTX_MLP_GROWTH width={mlp_growth.EARLY} full={uncompiled.mlp_hdim} "
+               f"first_full_update={mlp_growth.SWITCH + 1}", console=True)
     missing = sampled.stage_keys(range(schedule.total_steps)) - sampled.stage_keys(warmup_steps)
     assert not missing, f"warmup never compiles (P, stage) {sorted(missing)}"
     print0(f"Warmup steps {warmup_steps}, {rtx.WARMUP_MICROBATCHES} microbatches each", console=True)
@@ -394,6 +402,8 @@ def main():
         stage, _ = schedule.lookup(step)
         batches = loader.next_step(stage.batch_size // mb_tokens, stage.train_max_seq_len)
         loss_window += trainer.train_step(step, batches, tables)
+        if rtx.MLP_GROWTH and step in (0, mlp_growth.SWITCH):
+            print0(f"MLP_ACTIVE update={step + 1} width={uncompiled.active_mlp}", console=True)
         tokens_window += stage.batch_size
         if full_run:
             tail_averages.tick(step)

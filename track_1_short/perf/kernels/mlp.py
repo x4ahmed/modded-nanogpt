@@ -532,7 +532,7 @@ dx_f8_op = _f8_mm_op("dx_f8", transpose_b=False, fast_accum=False)    # dx  = dp
 def wg_f8_into(a: torch.Tensor, b: torch.Tensor, a_scale: torch.Tensor, b_scale: torch.Tensor, bank_grad: torch.Tensor,
                index: int) -> None:
     torch._scaled_mm(a, b.T, out_dtype=torch.bfloat16, scale_a=a_scale, scale_b=b_scale, use_fast_accum=False,
-                     out=bank_grad.flatten(0, 1)[index])
+                     out=bank_grad.flatten(0, 1)[index][:a.shape[0]])
 
 
 @wg_f8_into.register_fake
@@ -542,7 +542,7 @@ def _(a, b, a_scale, b_scale, bank_grad, index) -> None:
 
 @torch.library.custom_op("nanogpt::mul_into", mutates_args={"bank_grad"})
 def mul_into(src: torch.Tensor, scale: torch.Tensor, bank_grad: torch.Tensor, index: int) -> None:
-    torch.mul(src, scale, out=bank_grad.flatten(0, 1)[index])
+    torch.mul(src, scale, out=bank_grad.flatten(0, 1)[index][:src.shape[0]])
 
 
 @mul_into.register_fake

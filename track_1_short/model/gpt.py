@@ -319,6 +319,7 @@ class GPT(MoEMixin, nn.Module):
         # MLP bank: c_fc and c_proj of the NUM_USED_MLP_SLOTS live MLPs (MLP_SLOT_OF_LAYER, then PARALLEL_MLP_SLOT),
         # padded with frozen zero slots to NUM_MLP_SLOTS so its 2 * NUM_MLP_SLOTS matrices shard evenly over 8 GPUs.
         self.mlp_hdim = MLP_HIDDEN_DIM
+        self.active_mlp = self.mlp_hdim
         assert self.mlp_hdim % 256 == 0, self.mlp_hdim
         self.mlp_bank = nn.Parameter(torch.empty(NUM_MLP_SLOTS, 2, self.mlp_hdim, model_dim))  # (8, 2, 2816, 768)
         self.mlp_bank.reshape = (2 * NUM_MLP_SLOTS, self.mlp_hdim, model_dim)  # Shape for sharding: (16, 2816, 768)
@@ -660,7 +661,11 @@ class GPT(MoEMixin, nn.Module):
         x0_gates = [None] * self.num_layers
         bigram_gates = [None] * self.num_layers
         attn_weights = self._attn_weights()
-        mlp_all = self.mlp_bank.flatten(0, 1).unbind(0)  # 2 * NUM_MLP_SLOTS tensors of [mlp_hdim, dim]
+        # Slice before unbind for both the folded post-lambda dot and the bf16 path.
+        bank = self.mlp_bank.flatten(0, 1)
+        if self.active_mlp != self.mlp_hdim:
+            bank = bank[:, :self.active_mlp]
+        mlp_all = bank.unbind(0)
         mlp_fcs = mlp_all[0::2]    # even indices: c_fc
         mlp_projs = mlp_all[1::2]  # odd indices: c_proj
         # MoE: per MoE layer, (c_fc, c_proj) of all its experts, [E, h, dim] each, and its router in bf16.
@@ -1046,9 +1051,16 @@ class GPT(MoEMixin, nn.Module):
             down_scales, dq_bwd = self._mlp_down_scales_folded, self._mlp_dq_bwd_folded
         else:
             down_scales, dq_bwd = self._mlp_down_scales, self._mlp_dq_bwd
-        return (up_f8, self._mlp_up_dequant[slot:slot+1], x_row, self._mlp_down_f8[slot], down_scales[slot],
-                self._mlp_post_scales[slot], self._mlp_post_amax[slot], self._mlp_down_f8_row[slot], dq_bwd[slot], x_t,
-                self._mlp_x_scale, self._mlp_up_f8_col[slot], self._mlp_up_scales[slot], self._mlp_grad_scale,
+        down_row = self._mlp_down_f8_row[slot]
+        if self.active_mlp != self.mlp_hdim:
+            up_f8 = up_f8[:self.active_mlp]
+            down_row = down_row[:self.active_mlp]
+            down_col, up_col = self.early_down_col[slot], self.early_up_col[slot]
+        else:
+            down_col, up_col = self._mlp_down_f8[slot], self._mlp_up_f8_col[slot]
+        return (up_f8, self._mlp_up_dequant[slot:slot+1], x_row, down_col, down_scales[slot],
+                self._mlp_post_scales[slot], self._mlp_post_amax[slot], down_row, dq_bwd[slot], x_t,
+                self._mlp_x_scale, up_col, self._mlp_up_scales[slot], self._mlp_grad_scale,
                 self._mlp_dpre_scales[slot], self._mlp_dpre_amax[slot]) + (
                     (fold_p, self.mlp_bank_grad, slot) if MLP_GRAD_IN_PLACE  # EXACT_LEVERS=bankinplace
                     else (fold_p,) if fold_p is not None else ())

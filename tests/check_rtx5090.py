@@ -36,7 +36,7 @@ class Tee:
 def configure(args):
     # Stale debug flags must not turn this into a different execution path.
     for key in list(os.environ):
-        if key.startswith("RTX_"):
+        if key.startswith("RTX_") and key != "RTX_MLP_GROWTH":
             del os.environ[key]
     os.environ.pop("NUM_SCHEDULED_ITERATIONS", None)
     os.environ.update(PORTABLE="1", TRAIN_SEED=str(args.seed), RTX_MAX_STEPS="2",
@@ -150,6 +150,15 @@ def run_check(args):
         def checked_update(*args, **kwargs):
             finite("n-gram accumulated gradient", instance.ngram.grad)
             finite("value-embedding accumulated gradient", instance.value_embeds.grad_accum)
+            if trainer.rtx.MLP_GROWTH:
+                model = instance.uncompiled
+                h = 2048 if step < 595 else 2816
+                if model.active_mlp != h or model.mlp_bank.grad is None:
+                    raise RuntimeError("Missing or incorrect dense width")
+                if h == 2048 and model.mlp_bank.grad[:, :, h:].count_nonzero().item():
+                    raise RuntimeError("Dormant channels received gradients")
+                if h == 2816 and not model.mlp_bank.grad[:5, 1, 2048:].count_nonzero().item():
+                    raise RuntimeError("New down-projection rows received no gradients")
             return original_update(*args, **kwargs)
 
         instance.model = checked_forward
