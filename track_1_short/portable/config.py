@@ -5,6 +5,7 @@ under PORTABLE and default to values sized for one 32 GB RTX 5090:
 
   RTX_MICROBATCH_TOKENS  tokens per microbatch (default 16384). Every stage's batch must be a multiple:
                          the record's batches are 8/16/24/20/8 x 16384, so 16384 and 8192 both work.
+  RTX_MOE_GROUPS         1 (control) or 2 independent groups of eight experts, top-1 per group.
   RTX_NGRAM_DIVISOR      the n-gram table keeps 84,602,880 / divisor rows (default 32 -> 2.64M rows,
                          4.1 GB in bf16 plus the same again for its gradient). Power of two, <= 2048.
   RTX_VAL_SEQ_LEN        tokens per validation forward (default 262144: what each of the record's 8
@@ -17,6 +18,9 @@ under PORTABLE and default to values sized for one 32 GB RTX 5090:
 import os
 
 PORTABLE = os.environ.get("PORTABLE") == "1"
+MOE_GROUPS = int(os.environ.get("RTX_MOE_GROUPS", "1")) if PORTABLE else 1
+if MOE_GROUPS not in (1, 2):
+    raise ValueError("RTX_MOE_GROUPS must be 1 or 2")
 
 # The record's world: gradients are averaged over 8 ranks, so a step's summed microbatch gradients
 # are scaled by 1/8, whatever the number of microbatches.

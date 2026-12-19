@@ -5,7 +5,7 @@ router (fp32 parameter, read in bf16), the output scaled by the chosen probabili
 MOE_AUX. Dropless: tokens sorted by expert into 128-row tiles, every GEMM one grouped FP8 launch
 (perf/kernels/moe_mlp.py RoutedFP8MoE; validation runs the same experts in bf16 through torch._grouped_mm).
 
-The experts are one ANVIL bank, moe_bank, [layer][c_fc, c_proj][expert] of [MOE_HIDDEN, 768], whose cascade runs at
+The experts are one ANVIL bank, moe_bank, [layer][group][c_fc, c_proj][expert] of [MOE_HIDDEN, 768], whose cascade runs at
 Frobenius margin MOE_ANVIL_MARGIN: an expert that sees one or two tokens has a rank-1 gradient, which normalizes to
 sigma_max = 1/margin, and a value at the cascade's own divergence edge is pushed over it by the bf16 rounding (inf lane
 power, NaN weights). Record #360's six-map cascade diverges from sigma 0.953 and would need a margin of 1.15; the
@@ -26,6 +26,8 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
+from track_1_short.portable.config import MOE_GROUPS
+from track_1_short.portable.dual_router import init_dual
 
 from track_1_short.perf.kernels import moe_mlp
 from track_1_short.perf.kernels.mlp import quantize_mlp_weights_dual, quantize_weights_dual_ntiles
@@ -33,7 +35,7 @@ from track_1_short.perf.kernels.moe_mlp import RoutedFP8MoE, transpose_copy_batc
 
 MOE_LAYERS = (1, 3, 5, 6, 8)   # the MoE layers; the dense slots of mlp_bank are derived from them
 MOE_EXPERTS = 8
-MOE_HIDDEN = 1024
+MOE_HIDDEN = 1024 // MOE_GROUPS
 # Weight of the load-balancing loss. Without expert parallelism (every GPU computes all the experts for its own tokens,
 # dropless) an imbalance costs no time: the loss is only a regularizer.
 MOE_AUX = 0.01
@@ -42,7 +44,7 @@ MOE_TOPK = 1   # experts per token: top-1, the only routing the kernels are used
 MOE_ANVIL_MARGIN = 1.1
 MOE_INDEX = {layer: k for k, layer in enumerate(MOE_LAYERS)}
 assert MOE_HIDDEN % 256 == 0, "the FP8 MoE kernels tile MOE_HIDDEN by 256"
-assert len(MOE_LAYERS) * 2 * MOE_EXPERTS % 8 == 0, "moe_bank's matrices must shard evenly over the 8 GPUs"
+assert len(MOE_LAYERS) * MOE_GROUPS * 2 * MOE_EXPERTS % 8 == 0, "moe_bank must shard evenly"
 assert not (moe_mlp.GRAD_E4M3 or moe_mlp.DW_PROMOTE or moe_mlp.DX_PROMOTE), \
     "[moe] this trainer runs the experts' gradients in e5m2 without fp32 promotion: unset MOE_GRAD_FP8 / MOE_*_PROMOTE"
 
@@ -57,17 +59,21 @@ class MoEMixin:
         uniform bound, `grad_scale` the static e5m2 gradient scale (FP8_GRAD_SCALE)."""
         # MoE experts: [layer][c_fc, c_proj][expert] of [MOE_HIDDEN, dim], so a layer's c_fc (and c_proj) over its
         # experts is one contiguous [E, h, dim] block; initialized as mlp_bank (c_fc uniform, c_proj zero).
-        n, E = len(MOE_LAYERS), MOE_EXPERTS
+        # Each group owns a contiguous bank slice, gradient slots and independent delayed FP8 scales.
+        n, E = len(MOE_LAYERS) * MOE_GROUPS, MOE_EXPERTS
         self.moe_bank = nn.Parameter(torch.empty(n * 2 * E, MOE_HIDDEN, model_dim))
         self.moe_bank.reshape = (n * 2 * E, MOE_HIDDEN, model_dim)
         # c_proj takes twice the ANVIL lr, as in mlp_bank (_build_param_cfg reads this: the layout is not interleaved)
         self.moe_bank.c_proj_matrices = frozenset(k * 2 * E + E + e for k in range(n) for e in range(E))
-        with torch.no_grad():
-            for k in range(n):
-                self.moe_bank[k * 2 * E:k * 2 * E + E].uniform_(-bound, bound)
-                self.moe_bank[k * 2 * E + E:(k + 1) * 2 * E].zero_()
-        # Router: small random init, so the top-1 choice starts spread instead of all on one expert.
-        self.moe_router = nn.Parameter(0.01 * torch.randn(n, E, model_dim))
+        if MOE_GROUPS == 2:
+            bank = self.moe_bank.view(len(MOE_LAYERS), 2, 2, E, MOE_HIDDEN, model_dim)
+            self.moe_router = nn.Parameter(init_dual(bank, bound))
+        else:
+            with torch.no_grad():
+                for k in range(n):
+                    self.moe_bank[k * 2 * E:k * 2 * E + E].uniform_(-bound, bound)
+                    self.moe_bank[k * 2 * E + E:(k + 1) * 2 * E].zero_()
+            self.moe_router = nn.Parameter(0.01 * torch.randn(n, E, model_dim))
         L, h, d, dev = n * 2 * E, MOE_HIDDEN, model_dim, self.device
         nt = quantize_weights_dual_ntiles(h, d)
         f32 = torch.float32
@@ -129,14 +135,22 @@ class MoEMixin:
             transpose_copy_batched(self._moe_f8_row.view(torch.uint8), self._moe_f8_col.transpose(1, 2).view(torch.uint8))
 
     def _moe(self, layer: int, normed, moe_weights, post):
-        """MoE layer `layer` on the normed input: (routed output, Switch load-balancing loss). Training: the fused FP8
+        """Sum gated contributions and keep the same total Switch loss weight per layer."""
+        k = MOE_INDEX[layer] * MOE_GROUPS
+        a, aux_a = self._moe_group(k, normed, moe_weights, post)
+        if MOE_GROUPS == 1:
+            return a, aux_a
+        b, aux_b = self._moe_group(k + 1, normed, moe_weights, post)
+        return a + b, (aux_a + aux_b) * 0.5
+
+    def _moe_group(self, k: int, normed, moe_weights, post):
+        """Group `k` on the normed input: (routed output, Switch load-balancing loss). Training: the fused FP8
         op, with `post` (the folded post-lambda) inside its per-token gate. Validation (post None): the same experts
         in bf16, tokens sorted by expert, one grouped GEMM per projection, the output gated by the probability."""
         E = MOE_EXPERTS
         shape = normed.shape
         xin = normed.view(-1, shape[-1])
         T = xin.size(0)
-        k = MOE_INDEX[layer]
         w_fc, w_proj, router_w = moe_weights[k]                           # [E, h, d] x2, [E, d] bf16
         if self.training:
             up, down = slice(2 * k * E, (2 * k + 1) * E), slice((2 * k + 1) * E, (2 * k + 2) * E)

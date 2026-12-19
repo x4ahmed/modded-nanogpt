@@ -13,6 +13,7 @@ from track_1_short.model.layers import CastedLinearT, next_multiple_of_n, norm
 from track_1_short.model.moe import (
     MOE_AUX,
     MOE_EXPERTS,
+    MOE_GROUPS,
     MOE_HIDDEN,
     MOE_INDEX,
     MOE_LAYERS,
@@ -665,7 +666,7 @@ class GPT(MoEMixin, nn.Module):
         mlp_projs = mlp_all[1::2]  # odd indices: c_proj
         # MoE: per MoE layer, (c_fc, c_proj) of all its experts, [E, h, dim] each, and its router in bf16.
         moe_weights = [(*w.unbind(0), router) for w, router in zip(
-            self.moe_bank.view(len(MOE_LAYERS), 2, MOE_EXPERTS, MOE_HIDDEN, -1).unbind(0),
+            self.moe_bank.view(len(MOE_LAYERS) * MOE_GROUPS, 2, MOE_EXPERTS, MOE_HIDDEN, -1).unbind(0),
             self.moe_router.bfloat16().unbind(0))]
         moe_aux = 0.0   # the MoE layers' summed load-balancing loss
 

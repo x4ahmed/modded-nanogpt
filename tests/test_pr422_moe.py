@@ -39,7 +39,7 @@ class MoePort(unittest.TestCase):
                           _launch_with_stage_retry=lambda key, depth, launch: launch(depth))
         def tensor(*shape):
             return torch.empty(*shape, device="meta")
-        for h in (768, 1024):
+        for h in (512, 768, 1024):
             n, m = 16384, 16384 + 7 * 128
             out = dot_dx(tensor(m, h), tensor(6144, h), tensor(m // 128), tensor(8), tensor(1),
                          tensor(m), tensor(n, 8), tensor(8, 768), (128, 128, 128, 264, 2, 0, 0, 8, 3))

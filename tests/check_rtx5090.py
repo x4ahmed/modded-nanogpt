@@ -36,7 +36,7 @@ class Tee:
 def configure(args):
     # Stale debug flags must not turn this into a different execution path.
     for key in list(os.environ):
-        if key.startswith("RTX_"):
+        if key.startswith("RTX_") and key != "RTX_MOE_GROUPS":
             del os.environ[key]
     os.environ.pop("NUM_SCHEDULED_ITERATIONS", None)
     os.environ.update(PORTABLE="1", TRAIN_SEED=str(args.seed), RTX_MAX_STEPS="2",
@@ -73,6 +73,9 @@ def run_check(args):
     try:
         sys.argv[0] = str(ROOT / "train_gpt_rtx.py")
         import train_gpt_rtx as trainer
+        groups = int(os.environ.get("RTX_MOE_GROUPS", "1"))
+        if (trainer.MOE_GROUPS, trainer.MOE_HIDDEN, trainer.MOE_EXPERTS) != (groups, 1024 // groups, 8):
+            raise RuntimeError("The smoke check is using the wrong expert shape")
     finally:
         sys.argv[0] = entry_path
 
@@ -148,6 +151,14 @@ def run_check(args):
         original_update = instance.training_manager.step_optimizers
 
         def checked_update(*args, **kwargs):
+            if groups == 2 and state["reset"] and step == 1:
+                # The first update starts from zero down projections. On the second
+                # both routers and all ten groups must receive a learning signal.
+                model = instance.uncompiled
+                for name, grad in (("router", model.moe_router.grad), ("bank", model.moe_bank.grad)):
+                    if grad is None or not grad.view(10, -1).ne(0).any(dim=1).all().item():
+                        raise RuntimeError(f"Missing dual {name} gradient in at least one group")
+                print("CHECK DUAL gradients=ok groups=10")
             finite("n-gram accumulated gradient", instance.ngram.grad)
             finite("value-embedding accumulated gradient", instance.value_embeds.grad_accum)
             return original_update(*args, **kwargs)

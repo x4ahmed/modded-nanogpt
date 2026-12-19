@@ -1403,7 +1403,7 @@ def dot_dx(a, b, tile, scale, ds, src, dl, r, cfg):
     m = a.size(0)
     n = dl.size(0)
     hidden = a.size(1)
-    assert hidden in (768, 1024) and hidden % bk == 0
+    assert hidden in (512, 768, 1024) and hidden % bk == 0
     assert m % 128 == n % 32 == 0 and b.shape == (8 * 768, hidden)
     assert r.shape == (8, 768) and dl.shape == (n, 8) and src.numel() == m
     assert all(t.is_contiguous() for t in (a, b, tile, scale, src, dl, r))

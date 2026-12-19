@@ -1,0 +1,245 @@
+"""Paired run on the PR #414 port with #422 MoE: pr422-moe-baseline, then this branch's candidate, in one GPU session.
+
+The Phase 2 pair runner of the record #92 port, pointed at the PR #414 port with #422 MoE (docs/pr422-moe.md): the baseline arm
+is the pinned pr422-moe-baseline commit, the full run is 981 + 48 + 20 = 1049 updates. We verify the width printed by each arm.
+
+Start on a clean checkout of a branch that descends from the pinned pr422-moe-baseline. For each
+seed, the baseline commit trains first, then the candidate, with the same frozen settings; time and
+loss are compared only within that pair. Smoke checks run outside both timers. With --check-baseline the pinned
+control is checked first, followed by the usual candidate check. The program loads before switching branches and imports only the standard library; it restores
+the candidate checkout even if a run fails. Commits, results and console logs are kept in
+logs/pairs/<UTC>/seed-<seed>.json. No jobs are submitted.
+
+W&B: neither arm uploads itself (the frozen baseline would name itself plain "baseline"). After both
+arms, both logs are imported under the pair's names, from the branch name without "experiment/":
+baseline-for-<label>-1gpu-seed-<seed> and <label>-1gpu-seed-<seed>. Upload runs after training, never
+on the clock; a failed upload keeps the local results and prints a retry command.
+
+--candidate-env KEY=VALUE (repeatable, RTX_* only) sets a knob for the gates and the candidate arm only,
+never the baseline: RTX_MOE_GROUPS=2 selects two independent eight-expert routers.
+Each arm must print the MoE shape it built (RTX_MOE ...) and the line of every Phase 4 knob it sets
+(including RTX_MOE_DUAL for two groups); proof_lines() lists them.
+The one other key allowed is NUM_SCHEDULED_ITERATIONS=<n> (default 981): a fewer-steps control, the
+record's own rescaled schedule on the candidate arm, which must then finish 1049 + n - 981 updates.
+"""
+import argparse
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+BASELINE = "pr422-moe-baseline"
+BASELINE_COMMIT = "f369135afcb9e1f794864d23b57ec15376379075"  # pr422-moe-baseline: RTX 5090, #414 plus #422 MoE
+FULL_UPDATES = 1049
+FULL_SCHEDULED = 981  # NUM_SCHEDULED_ITERATIONS of the full run; the other 68 updates do not scale
+SCHEDULED = "NUM_SCHEDULED_ITERATIONS"
+# Gates before any training; "{seed}" becomes the first seed.
+GATES = (("tests/check_rtx5090.py", "--seed", "{seed}"),)
+UPLOADER = "tools/upload_wandb.py"
+LABEL = re.compile(r"[a-z0-9][a-z0-9.-]*")
+
+
+def pair_names(label, seed):
+    """W&B display names: both arms carry the experiment label, so a baseline is never anonymous."""
+    return dict(baseline=f"baseline-for-{label}-1gpu-seed-{seed}", candidate=f"{label}-1gpu-seed-{seed}")
+
+
+def upload(arm, name, env):
+    """Import one finished arm's console log under its pair name; True on success."""
+    command = [env["WANDB_UPLOAD_PYTHON"], UPLOADER, arm["console_log"], "--entity", "i-learn",
+               "--project", "speedrun", "--seed", str(arm["seed"]), "--training-commit", arm["commit"],
+               "--name", name]
+    try:
+        subprocess.run(command, cwd=ROOT, env=env, check=True)
+        return True
+    except (OSError, subprocess.CalledProcessError):
+        print("WARNING: W&B upload failed; local results are safe. Retry: "
+              + " ".join(shlex.quote(part) for part in command), flush=True)
+        return False
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+
+
+def run_env(seed):
+    """Frozen local settings; inherited RTX_* and short-run flags are dropped, never passed through."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("RTX_")}
+    env.pop("NUM_SCHEDULED_ITERATIONS", None)
+    env.update(PORTABLE="1", TRAIN_SEED=str(seed), RTX_MICROBATCH_TOKENS="16384", RTX_NGRAM_DIVISOR="32",
+               RTX_VAL_SEQ_LEN="65536", RTX_EVAL_CE_SLAB_ROWS="4096", RTX_WARMUP_MICROBATCHES="2",
+               RTX_MIN_HEADROOM_GIB="1.5", RTX_WANDB_UPLOAD="0")  # the runner uploads under pair names
+    env.setdefault("WANDB_UPLOAD_PYTHON", str(Path.home() / "venvs/wandb-upload/bin/python"))
+    return env
+
+
+def expected_updates(env):
+    """Optimizer updates a complete run with this environment makes."""
+    return FULL_UPDATES + int(env.get(SCHEDULED, FULL_SCHEDULED)) - FULL_SCHEDULED
+
+
+def read_result(log, updates=FULL_UPDATES):
+    text = log.read_text(errors="replace")
+    matches = re.findall(r"final_val_loss=([\d.eE+-]+) training_time_ms=([\d.eE+-]+)"
+                         r"(?: peak_memory_allocated=([\d.]+) GiB)?", text)
+    if len(matches) != 1:
+        raise RuntimeError(f"Expected exactly one completed-training result in {log}")
+    loss, time_ms = float(matches[0][0]), float(matches[0][1])
+    if not math.isfinite(loss) or not math.isfinite(time_ms) or time_ms <= 0:
+        raise RuntimeError(f"Invalid training result in {log}")
+    # A completed short run must never masquerade as a full paired result.
+    if not re.search(rf"step:{updates}/{updates} val_loss:", text):
+        raise RuntimeError(f"Missing full {updates}-update validation in {log}")
+    result = dict(final_val_loss=loss, training_seconds=time_ms / 1000)
+    if matches[0][2]:
+        result["peak_allocated_gib"] = float(matches[0][2])
+    return result
+
+
+def require_clean():
+    changes = git("status", "--porcelain")
+    if changes:
+        raise RuntimeError(f"Checkout has changes. Stopping before training or switching branches.\n{changes}")
+
+
+def switch_to(branch, commit):
+    require_clean()
+    git("switch", branch)
+    if git("rev-parse", "HEAD") != commit:
+        raise RuntimeError(f"{branch} changed after pair preparation")
+
+
+def smoke(seed, env):
+    for gate in GATES:
+        command = [part.format(seed=seed) for part in gate]
+        subprocess.run([sys.executable, "-u", *command], cwd=ROOT, env=env, check=True)
+
+
+def run_arm(branch, commit, seed, env):
+    switch_to(branch, commit)
+    before = set((ROOT / "logs").glob("*.console.txt"))
+    print(f"\nPAIR arm={branch} seed={seed} commit={commit}", flush=True)
+    subprocess.run(["bash", "run_rtx.sh"], cwd=ROOT, env=env, check=True)
+    new_logs = set((ROOT / "logs").glob("*.console.txt")) - before
+    if len(new_logs) != 1:
+        raise RuntimeError(f"Expected one console log, found {len(new_logs)}; do not train concurrently.")
+    log = new_logs.pop()
+    lines = log.read_text(errors="replace").splitlines()
+    for proof in proof_lines(env):
+        if proof not in lines:
+            raise RuntimeError(f"Missing width confirmation in {log}: {proof}")
+    return dict(branch=branch, commit=commit, seed=seed, **moe_settings(env),
+                console_log=str(log.relative_to(ROOT)), **read_result(log, expected_updates(env)))
+
+
+def moe_settings(env):
+    """The MoE shape and Phase 4 knobs an arm runs with (unset = the pinned control's)."""
+    aux_end = env.get("RTX_MOE_AUX_END")
+    groups = int(env.get("RTX_MOE_GROUPS", "1"))
+    if groups not in (1, 2):
+        raise ValueError("RTX_MOE_GROUPS must be 1 or 2")
+    return dict(moe_groups=groups, moe_experts=int(env.get("RTX_MOE_EXPERTS", "8")),
+                moe_hidden=int(env.get("RTX_MOE_HIDDEN", 1024 // groups)),
+                moe_shared=int(env.get("RTX_MOE_SHARED", "0")),
+                moe_aux_end=None if aux_end is None else float(aux_end))
+
+
+def proof_lines(env):
+    """Start-up lines the arm's console log must hold: what the trainer actually built, not what was asked."""
+    s = moe_settings(env)
+    lines = [f"RTX_MOE pr=422 experts={s['moe_experts']} hidden={s['moe_hidden']} topk=1"]
+    if s["moe_groups"] == 2:
+        lines.append("RTX_MOE_DUAL groups=2 experts_per_group=8 active=1024 combine=sum aux=mean")
+    if s["moe_shared"]:
+        lines.append(f"RTX_MOE_SHARED hidden={s['moe_shared']} layers=1,3,5,6")
+    if s["moe_aux_end"] is not None:
+        lines.append(f"RTX_MOE_AUX start=0.01 end={s['moe_aux_end']:g} schedule=linear")
+    return lines
+
+
+def paired_deltas(baseline, candidate):
+    return dict(loss_delta=candidate["final_val_loss"] - baseline["final_val_loss"],
+                seconds_delta=candidate["training_seconds"] - baseline["training_seconds"],
+                time_change_percent=100 * (candidate["training_seconds"] / baseline["training_seconds"] - 1))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-baseline", action="store_true", help="Smoke-test the pinned control first.")
+    parser.add_argument("--seeds", nargs="+", type=int, default=[999])
+    parser.add_argument("--label", help="W&B experiment label; default: branch name without experiment/.")
+    parser.add_argument("--candidate-env", action="append", default=[], metavar="KEY=VALUE",
+                        help="RTX_* setting for the gates and the candidate arm only (repeatable).")
+    args = parser.parse_args()
+    candidate_env = dict(item.split("=", 1) for item in args.candidate_env if "=" in item)
+    if len(candidate_env) != len(args.candidate_env) or not all(
+            k.startswith("RTX_") or k == SCHEDULED for k in candidate_env):
+        parser.error(f"--candidate-env takes RTX_KEY=VALUE or {SCHEDULED}=<n>")
+    if SCHEDULED in candidate_env and not (candidate_env[SCHEDULED].isdigit()
+                                           and 0 < int(candidate_env[SCHEDULED]) <= FULL_SCHEDULED):
+        parser.error(f"{SCHEDULED}: an integer from 1 to {FULL_SCHEDULED}")
+    if len(set(args.seeds)) != len(args.seeds) or any(seed < 0 for seed in args.seeds):
+        parser.error("seeds must be distinct nonnegative integers")
+    experiment = git("branch", "--show-current")
+    if not experiment or experiment == BASELINE:
+        raise RuntimeError(f"Expected an experiment branch. Current checkout: {experiment or 'detached HEAD'}")
+    require_clean()
+    label = args.label or experiment.removeprefix("experiment/")
+    if not LABEL.fullmatch(label) or label.startswith("baseline"):
+        raise RuntimeError(f"Invalid W&B label {label!r}: lowercase letters, digits, '.', '-'; not baseline*.")
+    if git("rev-parse", BASELINE) != BASELINE_COMMIT:
+        raise RuntimeError(f"Local {BASELINE} is not the pinned {BASELINE_COMMIT[:7]}; do not move it silently.")
+    candidate_commit = git("rev-parse", "HEAD")
+    if candidate_commit == BASELINE_COMMIT or git("merge-base", BASELINE, "HEAD") != BASELINE_COMMIT:
+        raise RuntimeError("Candidate must be a new commit descending from the frozen baseline.")
+    if args.check_baseline:
+        try:
+            switch_to(BASELINE, BASELINE_COMMIT)
+            smoke(args.seeds[0], run_env(args.seeds[0]))
+        finally:
+            git("switch", experiment)
+        if git("rev-parse", "HEAD") != candidate_commit:
+            raise RuntimeError("Candidate changed during the baseline smoke test")
+        require_clean()
+    smoke(args.seeds[0], run_env(args.seeds[0]) | candidate_env)
+    folder = ROOT / "logs" / "pairs" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    folder.mkdir(parents=True, exist_ok=False)
+    for seed in args.seeds:
+        names = pair_names(label, seed)
+        report = dict(experiment=experiment, label=label, seed=seed, status="running", order=["baseline", "candidate"],
+                      candidate_env=candidate_env,
+                      settings={k: v for k, v in run_env(seed).items() if k.startswith("RTX_") or k in ("TRAIN_SEED", "PORTABLE")})
+        path = folder / f"seed-{seed}.json"
+        try:
+            report["baseline"] = run_arm(BASELINE, BASELINE_COMMIT, seed, run_env(seed))
+            path.write_text(json.dumps(report, indent=2) + "\n")
+            report["candidate"] = run_arm(experiment, candidate_commit, seed, run_env(seed) | candidate_env)
+            report.update(paired_deltas(report["baseline"], report["candidate"]), status="complete")
+        except BaseException as exc:
+            report.update(status="failed", error=str(exc))
+            raise
+        finally:
+            git("switch", experiment)
+            # Every finished arm is imported under its pair name, also when the other arm failed.
+            for arm in ("baseline", "candidate"):
+                if arm in report:
+                    report[arm].update(wandb_name=names[arm],
+                                       wandb_uploaded=upload(report[arm], names[arm], run_env(seed)))
+            path.write_text(json.dumps(report, indent=2) + "\n")
+            print(f"PAIR_RESULT {path}", flush=True)
+        base, cand = report["baseline"], report["candidate"]
+        print(f"PAIR_COMPLETE seed={seed} baseline_loss={base['final_val_loss']:.6f} "
+              f"candidate_loss={cand['final_val_loss']:.6f} loss_delta={report['loss_delta']:+.6f} "
+              f"baseline_s={base['training_seconds']:.3f} candidate_s={cand['training_seconds']:.3f} "
+              f"seconds_delta={report['seconds_delta']:+.3f} time_change={report['time_change_percent']:+.3f}% "
+              f"wandb={names['baseline']},{names['candidate']}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

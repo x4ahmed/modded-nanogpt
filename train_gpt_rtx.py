@@ -52,7 +52,7 @@ from track_1_short.data import cu_seqlens_rows
 from track_1_short.distributed import setup_distributed
 from track_1_short.exact_levers import LEVERS as EXACT_LEVERS, MLP_GRAD_IN_PLACE
 from track_1_short.model.gpt import GPT
-from track_1_short.model.moe import MOE_EXPERTS, MOE_HIDDEN, MOE_TOPK
+from track_1_short.model.moe import MOE_EXPERTS, MOE_GROUPS, MOE_HIDDEN, MOE_LAYERS, MOE_TOPK
 from track_1_short.model.prefix_prediction import build_prefix_table_bucket
 from track_1_short.ngram_table import NGRAM_DIM, NGRAM_VOCAB_SIZE, is_update_step
 from track_1_short.optim.anvil import anvil_bank_update
@@ -204,6 +204,12 @@ def main():
     # Every MoE kernel against torch on this card (a failing grouped GEMM moves to cuBLAS), before anything trains on them.
     assert model.moe_bank.size(1) == MOE_HIDDEN
     print0(f"RTX_MOE pr=422 experts={MOE_EXPERTS} hidden={model.moe_bank.size(1)} topk={MOE_TOPK}", console=True)
+    if MOE_GROUPS == 2:
+        groups = model.moe_router.size(0) // len(MOE_LAYERS)
+        assert model.moe_router.shape[:2] == (len(MOE_LAYERS) * 2, 8)
+        assert model.moe_bank.shape[:2] == (len(MOE_LAYERS) * 2 * 2 * 8, 512)
+        print0(f"RTX_MOE_DUAL groups={groups} experts_per_group={model.moe_router.size(1)} "
+               f"active={groups * MOE_HIDDEN} combine=sum aux=mean", console=True)
     problem = check_moe_kernels(print0)
     assert problem is None, f"[moe] {problem}"
     print0(f"[kernels] dense G3 (Gluon) {mlp_g3._g3_ok[0]} ({mlp_g3.G3_FALLBACK_REASON}), grouped MoE G3 {moe_mlp.MOE_G3} "
