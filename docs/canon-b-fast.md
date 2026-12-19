@@ -1,6 +1,6 @@
 # Canon-B kernel experiment
 
-**Status (2026-12-19)** Lower loss on both seeds and slower on both. The combined kernels missed the loss and time targets. Inspect the existing timing logs first.
+**Status (2026-12-19)** Lower loss on both seeds and slower on both. The combined kernels missed the loss and time targets. Profile steady training steps against #422 before another full pair.
 
 ## Acceptance criteria
 
@@ -141,7 +141,30 @@ python3 tools/canon_timing.py
 The reader matches the latest completed 049e12f vs f369135 batch, validates each
 arm against the pair JSON and prints the number of slower windows, the median
 paired difference per microbatch and the largest window difference. It uses
-25-update windows with a final 24-update window. It needs no GPU. Check whether
-a few intervals dominate before further training. If the penalty persists across
-many windows, profile a representative training step including the optimizer,
-data loading and segment preparation before narrowing the architecture.
+25-update windows with a final 24-update window. It needs no GPU.
+
+### Timing across the two pairs (2026-12-19)
+
+Each cell lists seed 999 first and seed 1000 second. Times are candidate minus
+the matched #422 control. Medians use each window's actual microbatch count.
+
+| Steps | Slower windows | Median µs per microbatch | Largest window difference in seconds (steps) |
+|---|---|---|---|
+| 1–275 | 7/11, 11/11 | +570, +2,305 | +0.560 (201–225), +3.903 (76–100) |
+| 276–600 | 13/13, 13/13 | +1,390, +1,668 | +0.719, +5.643 (both 576–600) |
+| 601–975 | 12/15, 15/15 | +592, +723 | +0.603 (701–725), +6.197 (826–850) |
+| 976–1049 | 3/3, 3/3 | +421, +300 | +0.394, +0.151 (both 1001–1025) |
+
+Canon-B took longer in 35/42 and 42/42 windows. Steps 576–600 include
+the switch from 16 to 24 microbatches at printed step 596. The preceding
+12 windows (276–575) were all slower in both pairs, adding 5.788 and 7.912 s
+over 4,760 microbatches per run. The switch alone cannot explain this pattern.
+
+As a sensitivity check, omitting each interval's largest difference leaves
++9.953 and +21.228 s including finalization. The official results retain all
+windows. These logs cannot separate GPU work from host delays or other stalls.
+
+Next, compare warmed full steps in 301–550 under the same 16-microbatch
+schedule. Trace data waits, document segment preparation, forward and
+backward kernels, gradient accumulation and optimizer work in both arms
+before changing the model or spending another full pair.
