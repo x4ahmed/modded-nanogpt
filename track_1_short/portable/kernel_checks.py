@@ -198,6 +198,10 @@ def moe_kernel_report(experts: int = 8, hidden: int | None = None, dim: int = 76
         check("fused_post", dpost, (ds_token * top).sum(), 5e-3)
         routed = mm._routed_op(dpre_f8, w1_cols, tile_expert, w1s, dpre_scale, src, dest, dl, router)
         check("routed_dx", routed, dx_pad.float()[dest.long()] + dl.float() @ router.float(), 1e-2)
+        from track_1_short.portable.config import CORM
+        if CORM:
+            expert_dx = mm._routed_op(dpre_f8, w1_cols, tile_expert, w1s, dpre_scale, src, dest, dl, None)
+            check("corm_expert_dx", expert_dx, dx_pad.float()[dest.long()], 1e-2)
     return report
 
 

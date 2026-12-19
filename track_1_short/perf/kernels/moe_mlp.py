@@ -797,13 +797,22 @@ class RoutedFP8MoE(torch.autograd.Function):
     @staticmethod
     def forward(ctx, rows, router_w, post, w_fc, w_proj, up_row, up_col, down_row, down_col, w1_scales, w2_scales,
                 x_scale, g_scale, g_amax, post_scale, post_amax, dpre_scale, dpre_amax, bank_grad, layer, acc_flag,
-                topk=1):
+                topk=1, logits=None):
         E = w_fc.shape[0]
         assert topk == 1, "the MoE kernels route top-1 only"
         assert bank_grad is not None, "the experts' dW is written straight into the bank's gradient"
-        assert router_w.shape == (E, rows.size(1)) and post.numel() == 1
-        probs, gate, expert, dest, src, offs, tile_expert, counts, x_f8, x_t = _routefront(
-            rows, router_w, x_scale, layer)
+        assert post.numel() == 1
+        if logits is None:
+            assert router_w.shape == (E, rows.size(1))
+            probs, gate, expert, dest, src, offs, tile_expert, counts, x_f8, x_t = _routefront(
+                rows, router_w, x_scale, layer)
+        else:
+            assert router_w is None and logits.shape == (rows.size(0), E)
+            assert logits.dtype == torch.float32
+            probs = logits.softmax(-1)
+            gate, expert = probs.max(-1)
+            dest, src, offs, tile_expert, counts = moe_dispatch(expert, E)
+            x_f8, x_t = gather_quant_dual(rows, src, x_scale)
         topi = expert[:, None]
         post_f = post.float().reshape(())
         scale = gate * post_f
@@ -832,8 +841,12 @@ class RoutedFP8MoE(torch.autograd.Function):
         dpre_f8 = _experts_backward(ctx, post_f8, post_t, x_t, offs, tile_expert, bank_grad, g_f8, g_t)
         dx = _routed_op(dpre_f8, ctx.up_col.transpose(1, 2).reshape(ctx.E * 768, ctx.H),
                         tile_expert, ctx.w1_scales, ctx.dpre_scale, src, dest, dlogits_bf, router_w)
-        drouter = dlogits_bf.t() @ rows
-        return (dx, drouter, dpost, None, None) + (None,) * 17
+        # For external logits the expert path contributes only the gathered dx.
+        # Autograd adds the CoRM path via dlogits (both gate and auxiliary loss).
+        drouter = dlogits_bf.t() @ rows if router_w is not None else None
+        dlogits = dlogits_bf.float() if router_w is None else None
+        grads = (dx, drouter, dpost) + (None,) * 19 + (dlogits,)
+        return grads[:len(ctx.needs_input_grad)]
 
 
 # -----------------------------------------------------------------------------
@@ -1012,15 +1025,17 @@ _route_verified = {}
 
 @torch.library.custom_op("nanogpt_moe::routed_dx", mutates_args=())
 def _routed_op(
-    a: Tensor, b: Tensor, tile: Tensor, scale: Tensor, ds: Tensor, src: Tensor, dest: Tensor, dl: Tensor, r: Tensor
+    a: Tensor, b: Tensor, tile: Tensor, scale: Tensor, ds: Tensor, src: Tensor, dest: Tensor, dl: Tensor, r: Optional[Tensor]
 ) -> Tensor:
     def original():
         padded = _grouped_mm_impl(a, b, tile, scale, ds, 768)
+        if r is None:
+            return padded.index_select(0, dest)
         return _dx_combine_impl(padded, dest, dl.float().contiguous(), r)
 
     n = dl.size(0)
     assert n % 128 == 0 and dl.dtype == torch.bfloat16 and dl.is_contiguous()
-    key = (n, a.shape, a.device.index)
+    key = (n, a.shape, a.device.index, r is None)
     out = dot_dx(a, b, tile, scale, ds, src, dl, r, _dot_cfg)
     if key not in _route_verified:
         assert not torch.cuda.is_current_stream_capturing()
@@ -1034,7 +1049,7 @@ def _routed_op(
 
 @_routed_op.register_fake
 def _(a, b, tile, scale, ds, src, dest, dl, r):
-    return r.new_empty((dl.shape[0], 768))
+    return dl.new_empty((dl.shape[0], 768))
 
 
 @triton.jit
@@ -1405,13 +1420,18 @@ def dot_dx(a, b, tile, scale, ds, src, dl, r, cfg):
     hidden = a.size(1)
     assert hidden in (768, 1024) and hidden % bk == 0
     assert m % 128 == n % 32 == 0 and b.shape == (8 * 768, hidden)
-    assert r.shape == (8, 768) and dl.shape == (n, 8) and src.numel() == m
+    assert fuse == 2
+    if r is None:
+        # FUSE=0 writes expert input gradients in token order with no linear router term.
+        fuse, r = 0, dl
+    else:
+        assert r.shape == (8, 768)
+    assert dl.shape == (n, 8) and src.numel() == m
     assert all(t.is_contiguous() for t in (a, b, tile, scale, src, dl, r))
     out = torch.empty((n, 768), device=a.device, dtype=torch.bfloat16)
     ad = TensorDescriptor.from_tensor(a, [bm, bk])
     bd = TensorDescriptor.from_tensor(b, [bn, bk])
     size = m // bm * (768 // bn)
-    assert fuse == 2
     stride = sms or size
 
     def launch(depth):
@@ -1419,5 +1439,5 @@ def dot_dx(a, b, tile, scale, ds, src, dl, r, cfg):
             ad, bd, tile, scale, ds, src, dl, r, out, m, n, hidden,
             bm, bn, bk, stride, fuse, order, flat, num_warps=w, num_stages=depth)
 
-    _launch_with_stage_retry(("routed_dx", hidden), stages, launch)
+    _launch_with_stage_retry(("routed_dx", hidden, fuse), stages, launch)
     return out

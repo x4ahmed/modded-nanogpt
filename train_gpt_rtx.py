@@ -52,7 +52,8 @@ from track_1_short.data import cu_seqlens_rows
 from track_1_short.distributed import setup_distributed
 from track_1_short.exact_levers import LEVERS as EXACT_LEVERS, MLP_GRAD_IN_PLACE
 from track_1_short.model.gpt import GPT
-from track_1_short.model.moe import MOE_EXPERTS, MOE_HIDDEN, MOE_TOPK
+from track_1_short.model.moe import MOE_EXPERTS, MOE_HIDDEN, MOE_TOPK, MOE_LAYERS
+from track_1_short.portable import contrastive
 from track_1_short.model.prefix_prediction import build_prefix_table_bucket
 from track_1_short.ngram_table import NGRAM_DIM, NGRAM_VOCAB_SIZE, is_update_step
 from track_1_short.optim.anvil import anvil_bank_update
@@ -119,8 +120,11 @@ class Trainer:
         # (perf/kernels/sampled_head.py STEP_ROWS); the compiled graphs specialize on it.
         sampled_head.STEP_ROWS = tm.schedule.lookup(step)[0].batch_size // rtx.VIRTUAL_WORLD
         loss_sum = torch.zeros((), dtype=torch.float32, device=self.device)
+        step_tokens = 0
         for batch in batches:
             tokens = batch.inputs.numel()
+            if rtx.CORM:
+                step_tokens += tokens
             masks, short_window = build_training_window_masks(batch.cum_seqlens, tokens, windows.ws_short,
                                                               windows.ws_long, windows.ws_short_bwd)
             # After the last fp8 refresh (end of the previous step), so the gathered rows are current.
@@ -135,6 +139,8 @@ class Trainer:
             sink.grad = None
             self.grads.collect()
             loss_sum += loss.detach()
+        if rtx.CORM:
+            contrastive.finish_step(self.uncompiled, step_tokens)
         self.grads.release(do_adam)
         deferred = tm.step_optimizers(step, tables, frozenset())
         assert not deferred
@@ -204,6 +210,10 @@ def main():
     # Every MoE kernel against torch on this card (a failing grouped GEMM moves to cuBLAS), before anything trains on them.
     assert model.moe_bank.size(1) == MOE_HIDDEN
     print0(f"RTX_MOE pr=422 experts={MOE_EXPERTS} hidden={model.moe_bank.size(1)} topk={MOE_TOPK}", console=True)
+    if rtx.CORM:
+        assert MOE_LAYERS == (1, 3, 5, 6, 8) and model.moe_router.shape == (5, 576, 768)
+        assert contrastive.DIM == 64 and contrastive.ALPHA == 0.01
+        print0("RTX_CORM layers=1,3,5,6,8 dim=64 ema=0.01 temp=learned", console=True)
     problem = check_moe_kernels(print0)
     assert problem is None, f"[moe] {problem}"
     print0(f"[kernels] dense G3 (Gluon) {mlp_g3._g3_ok[0]} ({mlp_g3.G3_FALLBACK_REASON}), grouped MoE G3 {moe_mlp.MOE_G3} "
@@ -408,6 +418,8 @@ def main():
             tokens_window = 0
 
     gc.enable()
+    if rtx.CORM:
+        contrastive.report(uncompiled, MOE_LAYERS, print0)
     print0(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
            f"reserved: {torch.cuda.max_memory_reserved() // 1024 // 1024} MiB", console=True)
     memory.verdict()

@@ -36,7 +36,7 @@ class Tee:
 def configure(args):
     # Stale debug flags must not turn this into a different execution path.
     for key in list(os.environ):
-        if key.startswith("RTX_"):
+        if key.startswith("RTX_") and key != "RTX_CORM":
             del os.environ[key]
     os.environ.pop("NUM_SCHEDULED_ITERATIONS", None)
     os.environ.update(PORTABLE="1", TRAIN_SEED=str(args.seed), RTX_MAX_STEPS="2",
@@ -75,6 +75,11 @@ def run_check(args):
         import train_gpt_rtx as trainer
     finally:
         sys.argv[0] = entry_path
+
+    corm = os.environ.get("RTX_CORM") == "1"
+    if corm:
+        from check_contrastive import check_scores
+        check_scores()
 
     state = {"reset": False, "updates": 0, "final_loss": None, "memory": False}
 
@@ -136,7 +141,14 @@ def run_check(args):
 
     def checked_step(instance, step, batches, tables):
         compiled_model = instance.model
+        model = instance.uncompiled
         microbatch = 0
+        if corm and state["reset"]:
+            if step == 0 and (model.corm_ready.item() or model.corm_hits.any().item() or
+                              model.corm_mean.any().item() or model.corm_sum.any().item()):
+                raise RuntimeError("Warmup CoRM state leaked into training")
+            previous = model.corm_mean.clone()
+            previous_hits = model.corm_hits.clone()
 
         def checked_forward(*args, **kwargs):
             nonlocal microbatch
@@ -150,7 +162,25 @@ def run_check(args):
         def checked_update(*args, **kwargs):
             finite("n-gram accumulated gradient", instance.ngram.grad)
             finite("value-embedding accumulated gradient", instance.value_embeds.grad_accum)
-            return original_update(*args, **kwargs)
+            if not (corm and state["reset"] and step == 1):
+                return original_update(*args, **kwargs)
+            params = [model.moe_router, model.corm_temp]
+            before = [p.detach().clone() for p in params]
+
+            def check_blocks(weight, temp, what):
+                # One shared key and eight expert queries per layer.
+                if weight is None or temp is None:
+                    raise RuntimeError(f"Missing CoRM {what}")
+                finite(what, weight)
+                finite(what, temp)
+                if not (weight.view(5, 9, -1).abs().amax(-1) > 0).all() or not (temp.abs() > 0).all():
+                    raise RuntimeError(f"Inactive CoRM {what}")
+
+            check_blocks(*(p.grad for p in params), "gradient")
+            result = original_update(*args, **kwargs)
+            check_blocks(*(p.detach() - b for p, b in zip(params, before)), "Adam update")
+            print("CHECK CoRM key, eight queries and temperature train in all five layers")
+            return result
 
         instance.model = checked_forward
         instance.training_manager.step_optimizers = checked_update
@@ -164,6 +194,16 @@ def run_check(args):
         finite("n-gram table after update", instance.ngram.table)
         finite("n-gram second moment", instance.ngram.exp_avg_sq)
         if state["reset"]:
+            if corm:
+                finite("CoRM reference", model.corm_mean)
+                if not model.corm_ready.item() or model.corm_sum.any().item():
+                    raise RuntimeError("Incomplete CoRM reference update")
+                if not ((model.corm_mean - previous).abs().amax(-1) > 0).all():
+                    raise RuntimeError("Stale CoRM reference")
+                hits = (model.corm_hits - previous_hits).sum(1)
+                if not (hits == microbatch * 16384).all():
+                    raise RuntimeError(f"Unexpected CoRM dispatch counts {hits.tolist()}")
+                state["corm"] = (model, model.corm_mean.clone(), model.corm_hits.clone())
             state["updates"] += 1
         print(f"CHECK {'TRAIN' if state['reset'] else 'WARMUP'} step={step} microbatches={microbatch} finite=yes")
         return loss
@@ -180,6 +220,11 @@ def run_check(args):
 
     trainer.MemoryReport.verdict = checked_verdict
     trainer.main()
+    if corm:
+        model, mean, hits = state["corm"]
+        if not (torch.equal(model.corm_mean, mean) and torch.equal(model.corm_hits, hits)):
+            raise RuntimeError("CoRM validation must leave training state untouched")
+        print("CHECK CoRM warmup reset, complete dispatch and frozen validation passed")
     if state["updates"] != 2 or state["final_loss"] is None or not state["memory"]:
         raise RuntimeError(f"Incomplete verification: {state}")
     print(f"RTX5090_CHECK status=pass updates=2 final_val_loss={state['final_loss']:.6f}")

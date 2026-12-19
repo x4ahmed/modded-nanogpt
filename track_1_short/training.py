@@ -130,6 +130,14 @@ class TrainingManager():
             "moe_router", "moe_bank", "mlp_bank",
         ]
 
+        if hasattr(model, "corm_temp"):
+            # Preserve the existing optimizer schedule. The published projection LR
+            # is 5e-4, i.e. 1/16 of this trainer's base Adam rate.
+            self.param_table["moe_router"]["lr_mul"] = 1 / 16
+            self.param_table["corm_temp"] = dict(self.param_table["moe_router"])
+            self.scatter_order.append("corm_temp")
+            self.work_order.append("corm_temp")
+
         self.adam_defaults = adam_defaults = dict(
             lr=0.008,
             eps=1e-10,

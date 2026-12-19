@@ -27,6 +27,8 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
+from track_1_short.portable.config import CORM
+from track_1_short.portable.contrastive import DIM, contrastive_logits
 from track_1_short.perf.kernels import moe_mlp
 from track_1_short.perf.kernels.mlp import quantize_mlp_weights_dual, quantize_weights_dual_ntiles
 from track_1_short.perf.kernels.moe_mlp import RoutedFP8MoE, transpose_copy_batched
@@ -67,7 +69,20 @@ class MoEMixin:
                 self.moe_bank[k * 2 * E:k * 2 * E + E].uniform_(-bound, bound)
                 self.moe_bank[k * 2 * E + E:(k + 1) * 2 * E].zero_()
         # Router: small random init, so the top-1 choice starts spread instead of all on one expert.
-        self.moe_router = nn.Parameter(0.01 * torch.randn(n, E, model_dim))
+        # Keep the original draw in either mode, so later shared parameters are identical.
+        linear_router = 0.01 * torch.randn(n, E, model_dim)
+        if CORM:
+            rng = torch.Generator().manual_seed(torch.initial_seed() ^ 0x434F524D)
+            bank = torch.randn(n, (1 + E) * DIM, model_dim, generator=rng)
+            self.moe_router = nn.Parameter(0.01 * bank)
+            self.corm_temp = nn.Parameter(torch.ones(n))
+            # Persistent buffers participate in the trainer's post-warmup state reset.
+            self.register_buffer("corm_mean", torch.zeros(n, model_dim))
+            self.register_buffer("corm_sum", torch.zeros(n, model_dim))
+            self.register_buffer("corm_ready", torch.tensor(False))
+            self.register_buffer("corm_hits", torch.zeros(n, E, dtype=torch.int64))
+        else:
+            self.moe_router = nn.Parameter(linear_router)
         L, h, d, dev = n * 2 * E, MOE_HIDDEN, model_dim, self.device
         nt = quantize_weights_dual_ntiles(h, d)
         f32 = torch.float32
@@ -137,20 +152,29 @@ class MoEMixin:
         xin = normed.view(-1, shape[-1])
         T = xin.size(0)
         k = MOE_INDEX[layer]
-        w_fc, w_proj, router_w = moe_weights[k]                           # [E, h, d] x2, [E, d] bf16
+        w_fc, w_proj, router_w = moe_weights[k]
+        logits = None
+        if CORM:
+            logits, x_norm = contrastive_logits(xin, router_w, self.corm_mean[k], self.corm_temp[k])
+            if self.training:
+                self.corm_sum[k].add_(x_norm.sum(dim=0, dtype=torch.float32))
         if self.training:
             up, down = slice(2 * k * E, (2 * k + 1) * E), slice((2 * k + 1) * E, (2 * k + 2) * E)
             d = w_fc.size(-1)
             out, probs, counts = RoutedFP8MoE.apply(
-                xin, router_w, post, w_fc, w_proj,
+                xin, None if CORM else router_w, post, w_fc, w_proj,
                 self._moe_f8_row[up].view(-1, d), self._moe_f8_col[up],
                 self._moe_f8_row[down].view(-1, d), self._moe_f8_col[down],
                 self._moe_scales[up], self._moe_scales[down], self._mlp_x_scale, self._mlp_grad_scale,
                 self._moe_g_amax[k], self._moe_post_scales[k:k + 1], self._moe_post_amax[k],
                 self._moe_dpre_scales[k:k + 1], self._moe_dpre_amax[k], self.moe_bank_grad, k,
-                self.moe_grad_accumulate, MOE_TOPK)
+                self.moe_grad_accumulate, MOE_TOPK, logits)
+            if CORM:
+                self.corm_hits[k].add_(counts)
         else:
-            probs = torch.softmax(F.linear(xin, router_w).float(), dim=-1)
+            if not CORM:
+                logits = F.linear(xin, router_w).float()
+            probs = torch.softmax(logits, dim=-1)
             gate, expert = probs.max(dim=-1)
             counts = (expert[:, None] == torch.arange(E, device=xin.device)).sum(0, dtype=torch.int32)
             offs = counts.cumsum(0, dtype=torch.int32)
