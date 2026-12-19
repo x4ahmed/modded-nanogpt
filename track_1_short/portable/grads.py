@@ -35,8 +35,18 @@ class GradAccumulator:
         assert all(id(p) in owned for p in self.inplace), "an in-place gradient for a parameter the optimizer does not own"
         self.anvil = [p for p in self.params if param_cfgs[p].optim == "anvil"]
         self.adam = [p for p in self.params if param_cfgs[p].optim == "adam"]
+        # Keep the existing fp32 accumulator alive through both backwards.
+        self.delayed = None
+        self.expert_due = True
+        self.expert_steps = self.expert_updates = 0
         self.acc = {p: torch.zeros_like(p, dtype=torch.float32) for p in self.params}
         self.seen: set[nn.Parameter] = set()
+
+    def delay_experts(self, bank):
+        if not any(p is bank for p in self.anvil) or bank not in self.inplace:
+            raise ValueError("Expected the in-place ANVIL expert bank")
+        self.delayed = bank
+        self.anvil = [p for p in self.anvil if p is not bank]
 
     @property
     def nbytes(self) -> int:
@@ -46,6 +56,8 @@ class GradAccumulator:
         for t in self.acc.values():
             t.zero_()
         self.seen.clear()
+        self.expert_steps = self.expert_updates = 0
+        self.expert_due = True
         for p in self.params:
             p.grad = None
 
@@ -63,20 +75,35 @@ class GradAccumulator:
         self.seen.update(self.inplace)
 
     @torch.no_grad()
-    def _release(self, params):
+    def _release(self, params, steps=1):
         for p in params:
             if p in self.seen:
                 acc = self.acc[p]
-                p.grad = (acc * (1.0 / VIRTUAL_WORLD)).to(p.dtype)
+                p.grad = (acc * (1.0 / (steps * VIRTUAL_WORLD))).to(p.dtype)
                 acc.zero_()
                 self.seen.discard(p)
             else:
                 p.grad = None
 
+    def schedule_experts(self, step, total_steps):
+        # Warmup samples nonconsecutive steps. reset() discards that window.
+        self.expert_due = self.expert_steps == 1 or step + 1 == total_steps
+
     def release(self, do_adam: bool):
-        """Before the optimizer step: the banks' gradient every step, the Adam parameters' on Adam steps
+        """Before the optimizer step: immediate banks every step, delayed bank when due, the Adam parameters' on Adam steps
         (their accumulators keep summing across the even step otherwise)."""
         self._release(self.anvil)
+        if self.delayed is not None:
+            bank = self.delayed
+            assert bank in self.seen and self.expert_steps < 2
+            self.expert_steps += 1
+            if self.expert_due:
+                self._release((bank,), steps=self.expert_steps)
+                self.expert_steps = 0
+                self.expert_updates += 1
+            else:
+                # None skips the optimizer's reduction, ANVIL state and FP8 publication.
+                bank.grad = None
         if do_adam:
             self._release(self.adam)
         else:

@@ -135,6 +135,8 @@ class Trainer:
             sink.grad = None
             self.grads.collect()
             loss_sum += loss.detach()
+        if rtx.MOE_INTERVAL == 2:
+            self.grads.schedule_experts(step, self.last_update)
         self.grads.release(do_adam)
         deferred = tm.step_optimizers(step, tables, frozenset())
         assert not deferred
@@ -143,7 +145,8 @@ class Trainer:
         # experts' column-major cache (their rows were quantized by the optimizer's publication), the MLP. lm_head
         # only changes on Adam steps, so only those refresh its fp8 copies.
         self.uncompiled.quantize_attn_fp8()
-        self.uncompiled.build_moe_cols()
+        if self.grads.expert_due:
+            self.uncompiled.build_moe_cols()
         self.uncompiled.quantize_mlp_fp8(refresh_lm=do_adam)
         return loss_sum
 
@@ -235,9 +238,14 @@ def main():
 
     uncompiled = model
 
+    published = 0
+
     def publish_moe():
         """The experts after moe_bank's update: quantized from the bank (one process owns every matrix), then the
         record's fp8 row gather (a one-rank all-gather) whose futures the optimizer waits for."""
+        nonlocal published
+        if rtx.MOE_INTERVAL == 2:
+            published += 1
         uncompiled.quantize_moe_local()
         return uncompiled.gather_moe_f8()
 
@@ -252,6 +260,10 @@ def main():
     grads = GradAccumulator(optimizer.param_cfgs, inplace_grads)
     tail_averages = TailAverages(optimizer, 0, value_embed_updates=is_update_step, total_steps=schedule.total_steps)
     trainer = Trainer(model, uncompiled, training_manager, sampled, ngram, value_embeds, grads, device)
+    if rtx.MOE_INTERVAL == 2:
+        grads.delay_experts(uncompiled.moe_bank)
+        trainer.last_update = total_steps
+        print0("RTX_MOE_INTERVAL bank=moe_bank interval=2 reduction=mean", console=True)
     memory.mark("after_optimizer_construction")
     memory.component("n-gram table + gradient + Adam state", ngram.nbytes)
     memory.component("fp32 gradient accumulators", grads.nbytes)
@@ -309,6 +321,7 @@ def main():
     print0("Resetting model", console=True)
     model.zero_grad(set_to_none=True)
     grads.reset()
+    published = 0
     uncompiled.load_state_dict(initial_state["model"])
     training_manager.reset(initial_state["optimizer"])
     ngram.reset()
@@ -346,6 +359,9 @@ def main():
     sampled.set_prefix_table(model.prefix_table.cpu().numpy())
     for step in range(total_steps + 1):
         last_step = step == total_steps
+        if last_step and rtx.MOE_INTERVAL == 2:
+            assert grads.expert_steps == 0 and published == grads.expert_updates == (total_steps + 1) // 2
+            print0(f"EXPERT_UPDATES count={published} pending={grads.expert_steps}", console=True)
         training_manager.advance_schedule(step)
         if last_step or (args.val_loss_every > 0 and step % args.val_loss_every == 0):
             # The experts' bf16 replica (the optimizer publishes them as fp8 rows): before the ship's norms and the

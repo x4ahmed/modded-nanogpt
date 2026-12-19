@@ -36,7 +36,7 @@ class Tee:
 def configure(args):
     # Stale debug flags must not turn this into a different execution path.
     for key in list(os.environ):
-        if key.startswith("RTX_"):
+        if key.startswith("RTX_") and key not in ("RTX_MOE_EXPERTS", "RTX_MOE_HIDDEN", "RTX_MOE_INTERVAL"):
             del os.environ[key]
     os.environ.pop("NUM_SCHEDULED_ITERATIONS", None)
     os.environ.update(PORTABLE="1", TRAIN_SEED=str(args.seed), RTX_MAX_STEPS="2",
@@ -73,6 +73,9 @@ def run_check(args):
     try:
         sys.argv[0] = str(ROOT / "train_gpt_rtx.py")
         import train_gpt_rtx as trainer
+        if (trainer.MOE_HIDDEN, trainer.MOE_EXPERTS) != (int(os.environ.get("RTX_MOE_HIDDEN", "1024")),
+                                                         int(os.environ.get("RTX_MOE_EXPERTS", "8"))):
+            raise RuntimeError("The smoke check is using the wrong expert shape")
     finally:
         sys.argv[0] = entry_path
 
@@ -150,6 +153,12 @@ def run_check(args):
         def checked_update(*args, **kwargs):
             finite("n-gram accumulated gradient", instance.ngram.grad)
             finite("value-embedding accumulated gradient", instance.value_embeds.grad_accum)
+            if trainer.rtx.MOE_INTERVAL == 2:
+                bank = instance.uncompiled.moe_bank
+                if (bank.grad is not None) != instance.grads.expert_due:
+                    raise RuntimeError("Incorrect expert gradient release")
+                if state["reset"] and instance.grads.expert_due != (step == 1):
+                    raise RuntimeError("Expected exactly one expert update in two steps")
             return original_update(*args, **kwargs)
 
         instance.model = checked_forward
