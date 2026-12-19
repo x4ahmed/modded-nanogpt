@@ -1,5 +1,7 @@
 # Expert Threshold Routing on the RTX 5090 port
 
+**Status (2026-12-19)** Layer 8 won one of two pairs on both metrics. Mean loss and time increased.
+
 Branch `experiment/expert-threshold` starts at `pr422-moe-baseline` (`f369135`).
 The hypothesis is lower final validation loss by letting experts allocate work to different
 tokens. Layer 8 already has a parallel 2816-wide dense MLP, so it remains useful for tokens
@@ -28,7 +30,7 @@ and the [reference implementation](https://github.com/MasterGodzilla/Expert-Thre
   and still cost compute. Ranking, counters and summation add overhead. This is a loss experiment.
   Mean active experts per token alone does not measure runtime.
 
-## Run after the previous pair finishes
+## Reproduce the two matched pairs
 
 On the clean, up-to-date candidate branch in one RTX 5090 allocation with the environment active,
 run `bash tools/run_phase4_pair.sh`. This checks the pinned control and the candidate first,
@@ -41,3 +43,36 @@ and multi-expert percentages, actual average assignments, per-expert load and th
 of routes dropped or added per token by training limits. ET_CUTOFF prints the final logits.
 The pair JSON files under logs/pairs include usage lines. Look for replicated loss gains
 and compare their cost against the matched times.
+
+## RTX 5090 results (2026-12-19)
+
+The launcher uses fresh #422 controls at `f369135` and reverses the order on seed 1000.
+The model change is `1bd7630`. The W&B repair at `e57ffd5` leaves training unchanged.
+The pasted summary does not identify the exact candidate checkout. The pair reports in
+`logs/pairs/20261219T122659857055Z` contain the training commits and expert counts.
+
+| Seed | Baseline loss / s | Threshold loss / s | Loss change | Training time change |
+| --- | --- | --- | --- | --- |
+| 999, control first | Unreported | Unreported | ≈−0.000845 | ≈−8.320 s (−1.131%) |
+| 1000, candidate first | 3.295221 / 711.983 | 3.297354 / 756.489 | +0.002133 | +44.506 s (+6.251%) |
+| Mean ± sample SD | | | +0.000644 ± 0.002106 | +18.093 ± 37.354 s (+2.560% ± 5.220 percentage points) |
+
+- The seed 999 estimates use twice the rounded mean minus seed 1000. The sample SDs are approximate. The mean percentage averages the two within-pair changes.
+- The small seed 999 loss gain falls within typical single-seed variation. Both metrics reversed on seed 1000. The second run was faster in each pair, so timing drift could matter. Two pairs cannot isolate its effect.
+- CoRM also finished behind its own controls (+0.007672 loss, +9.428% time). Neither routing change showed a repeatable gain. Canon-B is a better candidate for replication given its single-seed loss reduction of 0.002675 at a 2.289% time cost.
+- Before spending more GPU time on thresholds, check the active experts per token, the fraction with zero assignments and how often the capacity limits added or dropped assignments. The summary alone cannot explain the difference between seeds.
+
+To inspect the saved reports from the repository root without training again, run
+
+```bash
+python - <<'PY'
+import json
+from pathlib import Path
+for p in sorted(Path("logs/pairs/20261219T122659857055Z").glob("seed-*.json")):
+    r = json.loads(p.read_text())
+    for arm in r["order"]:
+        a = r[arm]
+        print(r["seed"], arm, a["commit"][:7], a["final_val_loss"], a["training_seconds"], a["console_log"])
+    print(*r["candidate"]["et_usage"], sep="\n")
+PY
+```
