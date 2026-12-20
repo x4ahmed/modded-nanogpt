@@ -1,5 +1,7 @@
 # moe-16x1024-delay
 
+**Status (2026-12-20)** The larger bank with delayed expert updates lost on both metrics in both pairs. Neither screening target was met.
+
 ## Acceptance criteria
 
 Branch `experiment/moe-16x1024-delay` starts from `pr422-moe-baseline` at f369135.
@@ -45,5 +47,38 @@ Use the paired JSON under `logs/pairs/` and the timestamped
 `logs/growth-batch-*.console.txt` files. A failed experiment is marked
 `PAIR_FAILED`. The batch returns a failure status even if later pairs pass.
 
-Local tests cover the CPU path and selected GPU components. The full
-FP8 training path, device headroom, loss and runtime require the 5090.
+## Paired RTX 5090 results (2026-12-20)
+
+The batch used the following command on the allocated node.
+
+```bash
+source ~/venvs/nanogpt/bin/activate &&
+cd ~/speed-run/modded-nanogpt &&
+git fetch origin &&
+set -o pipefail &&
+git show origin/experiment/mlp-growth:tools/run_growth_batch.sh | bash
+```
+
+The pasted PAIR_COMPLETE and PAIRED_SUMMARY lines cover seeds 999 and 1000.
+The launcher pins 8 × 1024 top-1 #422 at `f369135` for 1,049 updates.
+The candidate revision `0f7c6dc` and run order are inferred from the launch
+branch and command. The excerpt omitted the arm hashes and memory reports.
+All differences are candidate minus that seed's fresh control.
+
+| Seed | Control loss / s | Candidate loss / s | Loss change | Time change |
+| --- | --- | --- | --- | --- |
+| 999 | 3.297123 / 718.772 | 3.298436 / 729.106 | +0.001313 | +10.334 s (+1.438%) |
+| 1000 | 3.295854 / 717.568 | 3.297604 / 721.188 | +0.001750 | +3.620 s (+0.504%) |
+
+Means follow the runner's display precision. Sample SD, standard error
+and paired t use the printed arm values. Two pairs give one degree of
+freedom, so treat these as screening results.
+
+| Change | Mean | Sample SD | SE | Paired t |
+| --- | --- | --- | --- | --- |
+| Loss | +0.001532 | 0.000309 | 0.000219 | +7.01 |
+| Seconds | +6.977 | 4.748 | 3.357 | +2.08 |
+| Percent | +0.971 | 0.660 | 0.467 | +2.08 |
+
+- The 16 × 768 candidate kept the original update cadence and reduced loss by 0.001077 on average. This branch changed both width and cadence relative to that candidate. Neither comparison identifies the effect of cadence alone.
+- Halving the update frequency left forward, backward and per-microbatch gradient accumulation in place. There was no net speed gain. I would prioritize profiling the 16 × 768 branch over another delayed run.
