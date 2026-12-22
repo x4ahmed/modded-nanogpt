@@ -17,6 +17,9 @@ under PORTABLE and default to values sized for one 32 GB RTX 5090:
 import os
 
 PORTABLE = os.environ.get("PORTABLE") == "1"
+MOD_MUDD = os.environ.get("RTX_MOD_MUDD", "off") if PORTABLE else "off"
+if MOD_MUDD not in {"off", "probe", "sparse"}:
+    raise ValueError("RTX_MOD_MUDD must be off, probe or sparse")
 
 # The record's world: gradients are averaged over 8 ranks, so a step's summed microbatch gradients
 # are scaled by 1/8, whatever the number of microbatches.

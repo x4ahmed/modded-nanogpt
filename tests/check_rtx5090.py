@@ -36,7 +36,7 @@ class Tee:
 def configure(args):
     # Stale debug flags must not turn this into a different execution path.
     for key in list(os.environ):
-        if key.startswith("RTX_"):
+        if key.startswith("RTX_") and key != "RTX_MOD_MUDD":
             del os.environ[key]
     os.environ.pop("NUM_SCHEDULED_ITERATIONS", None)
     os.environ.update(PORTABLE="1", TRAIN_SEED=str(args.seed), RTX_MAX_STEPS="2",
@@ -73,6 +73,8 @@ def run_check(args):
     try:
         sys.argv[0] = str(ROOT / "train_gpt_rtx.py")
         import train_gpt_rtx as trainer
+        if trainer.rtx.MOD_MUDD != os.environ.get("RTX_MOD_MUDD", "off"):
+            raise RuntimeError("The smoke check is using the wrong routing mode")
     finally:
         sys.argv[0] = entry_path
 
@@ -150,6 +152,16 @@ def run_check(args):
         def checked_update(*args, **kwargs):
             finite("n-gram accumulated gradient", instance.ngram.grad)
             finite("value-embedding accumulated gradient", instance.value_embeds.grad_accum)
+            if trainer.rtx.MOD_MUDD != "off":
+                m = instance.uncompiled
+                finite("MUDD cutoff", m.mod_cutoff)
+                finite("MUDD scores", m.mod_scores)
+                if not m.mod_scores[:trainer.rtx.MICROBATCH_TOKENS].any().item():
+                    raise RuntimeError("Missing layer 10 scores")
+                from track_1_short.model.gpt import MLP_SLOT_OF_LAYER
+                slot = MLP_SLOT_OF_LAYER[10]
+                if not m.mlp_bank.grad[slot, 1].count_nonzero().item():
+                    raise RuntimeError("Missing layer 10 MLP gradient")
             return original_update(*args, **kwargs)
 
         instance.model = checked_forward

@@ -34,6 +34,7 @@ from track_1_short.perf.kernels.qkv_rope import compute_ssmax_log_n
 from track_1_short.perf.kernels.value_embed import value_embed_lookup
 from track_1_short.perf.residual_fusion import rms_norm_with_head, scale, scale_add
 from track_1_short.portable import config as portable_config
+from track_1_short.portable import mod_mudd
 from track_1_short.sampled_softmax import SampledLoss
 
 # Layer topology (11 layers). Depth cut from record #360 (ANVIL2), one layer deeper: layers 7 and 9 are
@@ -229,6 +230,10 @@ class GPT(MoEMixin, nn.Module):
         self.register_buffer("copy_col_full", torch.full((1,), COPY_TOKEN_ID, dtype=torch.int32), persistent=False)
         # validation diagnostics, summed over tokens: [count, nll, lm-only nll, alpha, a_sink, copy share of p(y)]
         self.register_buffer("cplm_diag", torch.zeros(6, dtype=torch.float32), persistent=False)
+        if portable_config.MOD_MUDD != "off":
+            capacity = max(portable_config.MICROBATCH_TOKENS, portable_config.VAL_SEQ_LEN)
+            self.register_buffer("mod_scores", torch.zeros(capacity, dtype=torch.float32), persistent=False)
+            self.register_buffer("mod_cutoff", torch.tensor([1.0, 0.25]), persistent=False)
 
     def init_attn(self, model_dim, head_dim, num_heads, max_seq_len):
         # One attention module per attention layer, at the layer's head widths (no learned params --
@@ -591,7 +596,8 @@ class GPT(MoEMixin, nn.Module):
 
     def forward(self, input_seq: Tensor, target_seq: Tensor, seqlens: Tensor, bigram_input_seq: Tensor,
                 schedule_cfg: ForwardScheduleConfig, ngram_sink: Tensor | None = None,
-                value_embed_grad: Tensor | None = None, window_masks: tuple | None = None):
+                value_embed_grad: Tensor | None = None, window_masks: tuple | None = None,
+                mod_rows: Tensor | None = None):
         """Per-token loss for one packed varlen batch (B=1, documents separated by `seqlens`).
 
         bigram_input_seq: [2T] int32 slots in `ngram_cache` of each token's bigram (first T) and
@@ -815,17 +821,34 @@ class GPT(MoEMixin, nn.Module):
                     cache[i] = x
                 continue
             mlp_in = norm(x)
+            # Keep full mlp_in for the post-loop MUDD mix. Only the last MLP uses the compact tensor.
+            active = mlp_in
+            rows = None
+            if mu is not None and portable_config.MOD_MUDD != "off":
+                score = mu[13].detach().abs().reshape(-1).float()
+                if mod_rows is None:
+                    self.mod_scores[:score.numel()].copy_(score)
+                if portable_config.MOD_MUDD == "sparse":
+                    skip, _ = mod_mudd.decisions(score, self.mod_cutoff)
+                    rows = mod_mudd.kept_rows(skip)
+                elif not use_fp8:  # probe interventions supply indices from the matching dense pass
+                    rows = mod_rows
+                if rows is not None:
+                    active = mod_mudd.pack(mlp_in, rows)
+                    assert active.size(1) * 4 == mlp_in.size(1) * 3
             # fp8 only: the post-lambda is folded into the down-projection scale, so the MLP output
             # already carries it. Not on the MUDD layer, whose post-lambda mu[13] is per-token.
             fold_p = post_lambdas_mlp[i] if use_fp8 and mu is None else None
             dense = i not in MOE_INDEX   # MoE layers run no dense MLP of their own
             if use_fp8 and (dense or i == PARALLEL_MLP_LAYER):
                 # One quantize of the input, shared with the parallel MLP.
-                x_f8 = quantize_dual_layout_fused(mlp_in.detach().view(-1, mlp_in.size(-1)), self._mlp_x_scale, fmt=torch.float8_e4m3fn)
+                x_f8 = quantize_dual_layout_fused(active.detach().view(-1, active.size(-1)), self._mlp_x_scale, fmt=torch.float8_e4m3fn)
             if dense:
                 slot = MLP_SLOT_OF_LAYER[i]
                 fp8_args = self._mlp_fp8_args(slot, mlp_up_f8[slot], x_f8, fold_p) if use_fp8 else None
-                mlp_out = self._mlp(mlp_in, mlp_fcs[slot], mlp_projs[slot], fp8_args)
+                mlp_out = self._mlp(active, mlp_fcs[slot], mlp_projs[slot], fp8_args)
+                if rows is not None:
+                    mlp_out = mod_mudd.restore(mlp_in, rows, mlp_out)
             else:
                 # The routed output carries the folded post-lambda exactly when a dense MLP's would (fp8).
                 mlp_out, aux = self._moe(i, mlp_in, moe_weights, fold_p)

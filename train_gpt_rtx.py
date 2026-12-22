@@ -68,6 +68,7 @@ from track_1_short.perf.kernels.moe_mlp import prime_grouped_stage_cache
 from track_1_short.perf.kernels.sampled_cross_entropy import SAMPLED_CE_KERNELS, SAMPLED_CE_LUT_KERNELS
 from track_1_short.perf.pinned_batches import PinnedBatchStaging
 from track_1_short.portable import config as rtx
+from track_1_short.portable import mod_mudd
 from track_1_short.portable.attention import build_training_window_masks, build_window_masks, check_truncated_backward
 from track_1_short.portable.data import MicrobatchLoader, microbatch_cu_seqlens_rows, validation_batches
 from track_1_short.portable.grads import GradAccumulator
@@ -135,6 +136,9 @@ class Trainer:
             sink.grad = None
             self.grads.collect()
             loss_sum += loss.detach()
+        if rtx.MOD_MUDD == "sparse":
+            # Use only the previous completed step for routing, never the current batch's other tokens.
+            self.uncompiled.mod_cutoff.copy_(mod_mudd.calibration(self.uncompiled.mod_scores[:tokens]))
         self.grads.release(do_adam)
         deferred = tm.step_optimizers(step, tables, frozenset())
         assert not deferred
@@ -204,6 +208,9 @@ def main():
     # Every MoE kernel against torch on this card (a failing grouped GEMM moves to cuBLAS), before anything trains on them.
     assert model.moe_bank.size(1) == MOE_HIDDEN
     print0(f"RTX_MOE pr=422 experts={MOE_EXPERTS} hidden={model.moe_bank.size(1)} topk={MOE_TOPK}", console=True)
+    if rtx.MOD_MUDD != "off":
+        assert mb_tokens % mod_mudd.BLOCK == val_seq % mod_mudd.BLOCK == 0
+        print0(f"RTX_MOD_MUDD mode={rtx.MOD_MUDD} layer=10 block=1024 keep=768", console=True)
     problem = check_moe_kernels(print0)
     assert problem is None, f"[moe] {problem}"
     print0(f"[kernels] dense G3 (Gluon) {mlp_g3._g3_ok[0]} ({mlp_g3.G3_FALLBACK_REASON}), grouped MoE G3 {moe_mlp.MOE_G3} "
@@ -310,6 +317,9 @@ def main():
     model.zero_grad(set_to_none=True)
     grads.reset()
     uncompiled.load_state_dict(initial_state["model"])
+    if rtx.MOD_MUDD != "off":
+        uncompiled.mod_scores.zero_()
+        uncompiled.mod_cutoff.copy_(uncompiled.mod_cutoff.new_tensor([1.0, 0.25]))
     training_manager.reset(initial_state["optimizer"])
     ngram.reset()
     value_embeds.reset()
@@ -368,12 +378,30 @@ def main():
             cfg = training_manager.get_forward_args()
             val_loss = torch.zeros((), dtype=torch.float32, device=device)
             uncompiled.cplm_diag.zero_()
+            probe = None
+            if last_step and rtx.MOD_MUDD == "probe":
+                # Final training microbatch only. Freeze the threshold before seeing any validation tokens.
+                cutoff = mod_mudd.calibration(uncompiled.mod_scores[:mb_tokens])
+                probe = mod_mudd.GateProbe(device, args.train_seed or 0)
             with torch.no_grad():
                 for batch in val_batches:
                     masks = build_window_masks(batch.cum_seqlens, val_seq, cfg.ws_short, cfg.ws_long)
-                    val_loss += model(batch.inputs, batch.targets, batch.cum_seqlens, batch.ngram_ids, cfg,
-                                      window_masks=masks).mean()
+                    output = model(batch.inputs, batch.targets, batch.cum_seqlens, batch.ngram_ids, cfg,
+                                   window_masks=masks)
+                    val_loss += output.mean()
+                    if probe is not None:
+                        # Keep diagnostics for the standard validation arm only.
+                        saved_diag = uncompiled.cplm_diag.clone()
+
+                        def evaluate(rows):
+                            return model(batch.inputs, batch.targets, batch.cum_seqlens, batch.ngram_ids, cfg,
+                                         window_masks=masks, mod_rows=rows)
+
+                        probe.observe(uncompiled.mod_scores[:val_seq], cutoff, output, evaluate)
+                        uncompiled.cplm_diag.copy_(saved_diag)
             val_loss /= len(val_batches)
+            if probe is not None:
+                print0(probe.report(args.val_tokens, val_loss.item()), console=True)
             del val_batches
             print0(f"step:{step}/{total_steps} val_loss:{val_loss.item():.6f} train_time:{training_time_ms:.0f}ms "
                    f"step_avg:{training_time_ms / max(step, 1):.2f}ms", console=True)
