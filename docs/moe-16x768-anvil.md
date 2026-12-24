@@ -1,5 +1,7 @@
 # ANVIL for the square 16 x 768 expert bank
 
+**Status (2026-12-24)** The t128 kernel was faster in both pairs. Its isolated timing explains only part of the end-to-end difference.
+
 ## Acceptance criteria
 
 Both arms run from the same commit, independently based on pr422-moe-baseline
@@ -46,7 +48,6 @@ check numerical agreement and nondeterminism.
 
 All three variants matched two complete optimizer updates for four matrices
 on an RTX 3050. All nine kernel specializations compiled offline for SM120.
-The full-size 5090 check and training results are pending.
 
 ## Combined batch
 
@@ -56,3 +57,41 @@ sequence and saves a single timestamped log in logs/. It checks the
 frozen reference and both remote-tracking branches first. If interrupted
 after the first comparison, switch to experiment/moe-16x768-anvil and
 use `bash tools/run_phase4_pair.sh` for the second alone.
+
+## RTX 5090 results (2026-12-24)
+
+The user supplied both pair lines and the batch summary. The launch commit
+`9e51dbe` is inferred from the branch. Both arms use that branch.
+The protocol puts the control first for 999 and the candidate first for 1000.
+Means and statistics use the printed arm values. Two pairs give one degree of
+freedom, so treat these as screening results.
+
+```bash
+bash tools/run_moe_followups.sh
+```
+
+| Seed | Stock ANVIL loss / s | t128 loss / s | Loss change | Time change |
+| --- | --- | --- | --- | --- |
+| 999 | 3.296588 / 719.543 | 3.297574 / 707.210 | +0.000986 | -12.333 s (-1.714%) |
+| 1000 | 3.294823 / 716.469 | 3.294029 / 708.433 | -0.000794 | -8.036 s (-1.122%) |
+| Mean | 3.2957055 / 718.006 | 3.2958015 / 707.8215 | +0.000096 | -10.1845 s (-1.418%) |
+
+| Paired change | Sample SD | SE | Paired t |
+| --- | --- | --- | --- |
+| Loss | 0.001259 | 0.000890 | +0.11 |
+| Seconds | 3.038 | 2.149 | -4.74 |
+| Percentage points | 0.419 | 0.296 | -4.79 |
+
+- Both arms used fused 16 x 768. The runner printed -10.185 s. The mean
+  time saving fell short of 2%. Loss moved in opposite directions.
+- All three tiles matched the stock optimizer state byte for byte in two
+  synthetic updates across 160 matrices. Selection medians in us were
+  14038.40 stock, 13688.51 t64, 13161.81 t128 and 13695.57 t64k128.
+- A separate confirmation measured 14057.18 vs 13181.38 us per update
+  (6.23% faster). The reported 875.81 us saving projects to 0.919 s
+  over 1,049 updates. Roughly 9.27 s of the full-run gap remains unexplained.
+- Stock fused 16 x 768 averaged 706.2835 s in the [shape batch](https://github.com/x4ahmed/modded-nanogpt/blob/experiment/moe-fused-shapes/docs/moe-fused-shapes.md)
+  and 718.006 s here. This 11.72 s spread is a timing warning. The
+  separate batches cannot rank t128 against fused 8 x 1024. Inspect the
+  timed step windows and compare those two configurations directly before
+  adopting a new baseline. The square kernel cannot run on 1024 x 768 weights.
