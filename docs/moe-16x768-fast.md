@@ -75,37 +75,61 @@ and remove the slowdown against the frozen #422 port?
 bash tools/run_phase4_pair.sh
 ```
 
-The user reported the seed 1000 line and the two-seed summary from
-`logs/pairs/20261224T183858774908Z/`. The launcher pins #422 at
-`f369135`. Candidate `d9d8237` is inferred from the launch branch.
-The protocol runs the control first for 999 and the candidate first for 1000.
+The user supplied both PAIR_COMPLETE lines, PAIRED_SUMMARY and the
+profiler output. The pair directory was `logs/pairs/20261224T183858774908Z/`.
+The launcher pins #422 at `f369135`. Candidate `d9d8237` is inferred from
+the launch branch. The protocol runs the control first for 999 and the
+candidate first for 1000.
 
 | Seed | #422 loss / s | Candidate loss / s | Loss change | Time change |
 | --- | --- | --- | --- | --- |
-| 999 (estimated) | unavailable | unavailable | -0.000598 | -16.614 s (-2.306%) |
+| 999 | 3.296893 / 720.222 | 3.296294 / 703.608 | -0.000599 | -16.614 s (-2.307%) |
 | 1000 | 3.295779 / 717.773 | 3.295101 / 703.445 | -0.000678 | -14.328 s (-1.996%) |
-| Mean reported | | | -0.000638 | -15.471 s (-2.151%) |
+| Mean | 3.296336 / 718.9975 | 3.2956975 / 703.5265 | -0.0006385 | -15.471 s (-2.151%) |
 
-The 999 changes are twice the rounded mean minus the printed 1000 change.
-Rounding can affect the last digit. The arm-level numbers for 999 were
-absent from the excerpt. The statistics below use those approximate changes.
+The mean of the printed loss deltas is -0.0006385. The runner displayed
+-0.000638. Percentages below use each pair's own control time.
 
 | Paired change | Sample SD | SE | Paired t |
 | --- | --- | --- | --- |
-| Loss | 0.000057 | 0.000040 | -15.95 |
+| Loss | 0.00005586 | 0.00003950 | -16.16 |
 | Seconds | 1.616 | 1.143 | -13.54 |
-| Percentage points | 0.219 | 0.155 | -13.88 |
+| Percentage points | 0.220 | 0.155 | -13.85 |
 
-- Both pairs improved both measures. The mean clears the 2% time screen
-  with loss within +0.002. At two pairs there is just one degree of freedom.
-  The small loss difference is consistent with preserving quality.
-- The [original 16 x 768 experiment](https://github.com/x4ahmed/modded-nanogpt/blob/experiment/moe-16x768/docs/moe-16x768.md)
-  averaged -0.001077 loss and +6.037 s. Each batch used separate controls.
-  The 21.508 s difference between the paired means cannot isolate fusion.
-- Inspect the raw 999 result, arm hashes, gradient and ANVIL profile before
-  attributing the saving. To test architecture, apply the same accumulation
-  method to 8 x 1024 and compare with fused 16 x 768 in matched runs.
-  The current flag only accepts 16 x 768. Keep the frozen control unchanged.
-- The 8-GPU step graph already passes the expert gradient buffer directly
-  to the optimizer. The single-GPU collection cost does not transfer directly.
-  See [step_graphs.py](../track_1_short/perf/cuda_graphs/step_graphs.py#L260-L264).
+Both pairs improved both measures. Mean time clears the 2% screen with
+loss within +0.002. Two pairs give just one degree of freedom. Treat this
+as evidence of preserved quality and a promising speedup.
+
+### What the profiler explains
+
+The RTX 5090 check passed. The direct path matched the reference exactly
+over 8 and 24 microbatches across 160 slots, including an empty expert.
+
+| Synthetic median | #422 8 x 1024 | Original 16 x 768 | Fused 16 x 768 |
+| --- | ---: | ---: | ---: |
+| Expert weight gradients including collection, us/microbatch | 1300.70 | 1302.46 | 896.11 |
+| Collection timed alone, us/microbatch | 403.10 | 605.86 | no separate pass |
+| Expert ANVIL, us/update | 7599.70 | 11984.54 | 11984.54 |
+
+ANVIL was timed once per shape. The two 16 x 768 paths share that update.
+Do not add standalone collection to the first row.
+
+- **At fixed 16 x 768**, fusion saved 406.35 us per microbatch (31.2% of
+  the gradient path). This exceeds the 342.62 us break-even estimate from
+  the [original pairs](https://github.com/x4ahmed/modded-nanogpt/blob/experiment/moe-16x768/docs/moe-16x768.md).
+  Across 17,620 microbatches this projects to 7.16 s. The previous +6.037 s
+  slowdown already included the larger optimizer cost.
+- **Against frozen #422**, the gradient advantage was 404.59 us per
+  microbatch (7.13 s projected). The optimizer cost an extra 4384.85 us
+  per update (4.60 s over 1,049 updates). Together these project to 2.53 s
+  saved. The remaining 12.94 s of the measured 15.471 s saving is unassigned.
+  Isolated medians exclude forward passes, activation gradients, other
+  training work and interactions between kernels. They cannot establish
+  an end-to-end breakdown or rule out timing drift.
+- **Next comparison**. Give 8 x 1024 the same direct accumulation and pair
+  it with fused 16 x 768 to isolate the architecture. This requires a
+  separate control branch because the current flag only accepts 16 x 768.
+  Keep the original #422 baseline frozen.
+- The [8-GPU step graph](../track_1_short/perf/cuda_graphs/step_graphs.py#L260-L264)
+  already passes the expert gradient buffer directly to the optimizer.
+  The single-GPU collection saving cannot be assumed on 8xH100.
