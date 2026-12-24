@@ -1,5 +1,10 @@
 # Mixture of Depths with the last MUDD gate
 
+**Status (2026-12-24)** The RTX 5090 probe missed the loss criterion.
+Gate selection beat random skipping on both seeds. The mean loss penalty
+against full layer 10 execution was +0.0386008, 19.3 times the limit.
+The launcher skipped the sparse training pairs.
+
 ## Acceptance criteria
 
 Use the single RTX 5090 port of #422 at f369135. Leave MoE, attention,
@@ -90,5 +95,40 @@ CPU tests cover a serial policy reference, suffix invariance, exact
 counts, ties, packed MLP gradients, validation bookkeeping and launch
 decisions. An RTX 3050 component test checked compiled routing at both
 token counts, fp64 gradient parity and a reduced-width compiled bf16
-forward and backward. Both launcher outcomes were simulated. Full
-FP8 integration, memory, quality and time await the RTX 5090.
+forward and backward. Both launcher outcomes were simulated.
+
+## RTX 5090 probe results (reported 2026-12-24)
+
+The reported `MOD_RESULT` and `MOD_SUMMARY` lines correspond to the launch
+above. The expected experiment commit is `4c29bd7` from #422 port `f369135`.
+The excerpt omitted the launch SHA and absolute losses. For each seed,
+the control ran the complete final MLP on the same weights and validation
+tokens. Both interventions skipped 256 of every 1,024 positions in this
+MLP only. Positive deltas mean worse loss than the control.
+
+| Seed | Gated change | Random change | Random minus gated | Forced decisions | Mean gate magnitude, skipped / kept |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 999 | +0.0353160 | +0.0390988 | +0.0037828 | 6.68% | 1.499472 / 1.828147 |
+| 1000 | +0.0418856 | +0.0432971 | +0.0014115 | 5.59% | 1.647996 / 1.983348 |
+
+| Loss difference | Mean | Sample SD | SE | Paired t |
+| --- | ---: | ---: | ---: | ---: |
+| Gated minus dense | +0.0386008 | 0.0046454 | 0.0032848 | 11.75 |
+| Random minus dense | +0.0411979 | 0.0029686 | 0.0020991 | 19.63 |
+| Random minus gated | +0.0025972 | 0.0016768 | 0.0011857 | 2.19 |
+
+The first two means follow the runner. Other statistics use the displayed
+seed values, which are rounded. With two seeds these are descriptive.
+
+- Routing removed only 6.3% of the mean loss penalty from random skipping.
+  The mean absolute gate of skipped tokens was still 82–83% of that of
+  kept tokens. Gate magnitude alone cannot establish the value of an MLP output.
+- The budget overrode the cutoff on 5.59–6.68% of all positions. This
+  statistic combines forced skips and forced keeps. The logs cannot
+  assign the loss penalty to either the cutoff or the quota separately.
+- The +0.002 mean limit was the sole failed condition. The probe tests
+  removal after training and says nothing direct about adaptation during
+  sparse training or the original n-gram confidence idea. No matched
+  training speed or sparse memory measurement resulted.
+- Prioritize a short profile of the 16 × 768 MoE gradient accumulation
+  and optimizer against #422 before spending more GPU time on this gate.
