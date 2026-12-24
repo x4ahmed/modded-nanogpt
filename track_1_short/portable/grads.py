@@ -14,7 +14,8 @@ the optimizer then skips it.
 In-place bank gradients (record #393 / #396): the experts' backward writes moe_bank's gradient into the model's
 moe_bank_grad (autograd returns None for the bank), and with EXACT_LEVERS=bankinplace the dense MLPs write mlp_bank's
 into mlp_bank_grad. Each backward overwrites its buffer, so collect() folds the buffer into the bank's accumulator
-after every microbatch, exactly as it folds a .grad.
+after every microbatch, exactly as it folds a .grad. A direct bank instead writes additive updates
+into the FP32 accumulator itself. It still participates in release() and reset().
 """
 import torch
 from torch import nn
@@ -26,16 +27,23 @@ SPARSE_LABELS = frozenset({"value_embeds"})
 
 
 class GradAccumulator:
-    def __init__(self, param_cfgs: dict, inplace_grads: dict | None = None):
+    def __init__(self, param_cfgs: dict, inplace_grads: dict | None = None, direct_grads: dict | None = None):
         """inplace_grads: {parameter: the buffer its backward writes its gradient into, overwriting it}."""
         self.inplace = dict(inplace_grads or {})
+        self.direct = dict(direct_grads or {})
+        for p, buf in self.direct.items():
+            assert p not in self.inplace and param_cfgs[p].optim == "anvil"
+            assert buf.shape == p.shape and buf.dtype == torch.float32 and buf.device == p.device
+            assert buf.is_contiguous() and not buf.requires_grad and buf.data_ptr() != p.data_ptr()
         self.params = [p for p, cfg in param_cfgs.items() if cfg.label not in SPARSE_LABELS]
         # By identity: `p in list` falls back to tensor ==, which compares (and broadcasts) elementwise.
         owned = {id(p) for p in self.params}
-        assert all(id(p) in owned for p in self.inplace), "an in-place gradient for a parameter the optimizer does not own"
+        assert all(id(p) in owned for p in self.inplace.keys() | self.direct.keys()), \
+            "an in-place gradient for a parameter the optimizer does not own"
         self.anvil = [p for p in self.params if param_cfgs[p].optim == "anvil"]
         self.adam = [p for p in self.params if param_cfgs[p].optim == "adam"]
-        self.acc = {p: torch.zeros_like(p, dtype=torch.float32) for p in self.params}
+        self.acc = {p: self.direct[p] if p in self.direct else torch.zeros_like(p, dtype=torch.float32)
+                    for p in self.params}
         self.seen: set[nn.Parameter] = set()
 
     @property
@@ -53,7 +61,7 @@ class GradAccumulator:
     def collect(self):
         """After one microbatch's backward: fold every .grad into its accumulator and drop it."""
         live = [p for p in self.params if p.grad is not None]
-        assert not any(p in self.inplace for p in live), "an in-place bank also got an autograd gradient"
+        assert not any(p in self.inplace or p in self.direct for p in live), "an in-place bank also got an autograd gradient"
         grads = [p.grad for p in live] + list(self.inplace.values())
         if grads:
             torch._foreach_add_([self.acc[p] for p in live] + [self.acc[p] for p in self.inplace], grads)
@@ -61,6 +69,7 @@ class GradAccumulator:
             p.grad = None
         self.seen.update(live)
         self.seen.update(self.inplace)
+        self.seen.update(self.direct)
 
     @torch.no_grad()
     def _release(self, params):

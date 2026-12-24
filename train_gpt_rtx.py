@@ -200,7 +200,7 @@ def main():
     # Pipeline depths by trial launch, before compile (the SM120 shared-memory fit), and the Gluon checks: the G3
     # kernels are Hopper wgmma code and fall back to the record's own Triton kernels here.
     prime_stage_cache()
-    prime_grouped_stage_cache(MOE_EXPERTS, MOE_TOPK, g3_k=model.lm_head.in_features)
+    prime_grouped_stage_cache(MOE_EXPERTS, MOE_TOPK, g3_k=model.lm_head.in_features, direct=rtx.MOE_FUSED_ACCUM)
     # Every MoE kernel against torch on this card (a failing grouped GEMM moves to cuBLAS), before anything trains on them.
     assert model.moe_bank.size(1) == MOE_HIDDEN
     print0(f"RTX_MOE pr=422 experts={MOE_EXPERTS} hidden={model.moe_bank.size(1)} topk={MOE_TOPK}", console=True)
@@ -249,7 +249,13 @@ def main():
     inplace_grads = {uncompiled.moe_bank: uncompiled.moe_bank_grad}
     if MLP_GRAD_IN_PLACE:
         inplace_grads[uncompiled.mlp_bank] = uncompiled.mlp_bank_grad
-    grads = GradAccumulator(optimizer.param_cfgs, inplace_grads)
+    direct_grads = {}
+    if rtx.MOE_FUSED_ACCUM:
+        direct_grads[uncompiled.moe_bank] = inplace_grads.pop(uncompiled.moe_bank)
+    grads = GradAccumulator(optimizer.param_cfgs, inplace_grads, direct_grads)
+    if rtx.MOE_FUSED_ACCUM:
+        assert grads.acc[uncompiled.moe_bank] is uncompiled.moe_bank_grad
+        print0("RTX_MOE_FUSED_ACCUM enabled=1 rounding=bf16 sum=fp32", console=True)
     tail_averages = TailAverages(optimizer, 0, value_embed_updates=is_update_step, total_steps=schedule.total_steps)
     trainer = Trainer(model, uncompiled, training_manager, sampled, ngram, value_embeds, grads, device)
     memory.mark("after_optimizer_construction")

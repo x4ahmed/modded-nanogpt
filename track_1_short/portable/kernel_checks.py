@@ -67,7 +67,7 @@ def _rel(got, want) -> float:
     return float((got - want).norm() / want.norm().clamp_min(1e-30))
 
 
-def moe_kernel_report(experts: int = 8, hidden: int | None = None, dim: int = 768, tokens: int = 4096, seed: int = 7,
+def moe_kernel_report(experts: int | None = None, hidden: int | None = None, dim: int = 768, tokens: int = 4096, seed: int = 7,
                       device: str = "cuda"):
     """{kernel: (ok, detail)} for every kernel of one routed MoE forward + backward on random data. References are fp32
     torch on the kernels' own fp8 inputs, so only accumulation order and the output rounding separate them."""
@@ -75,6 +75,9 @@ def moe_kernel_report(experts: int = 8, hidden: int | None = None, dim: int = 76
     if hidden is None:
         from track_1_short.model.moe import MOE_HIDDEN
         hidden = MOE_HIDDEN
+    if experts is None:   # the run's own count (RTX_MOE_EXPERTS), so the fused router is checked at its lanes
+        from track_1_short.model.moe import MOE_EXPERTS
+        experts = MOE_EXPERTS
     dev = torch.device(device)
     g = torch.Generator(device=dev)
     g.manual_seed(seed)
@@ -176,6 +179,16 @@ def moe_kernel_report(experts: int = 8, hidden: int | None = None, dim: int = 76
         if hi > lo:
             dw_ref[e * H:(e + 1) * H] = dpre_t[:, lo:hi].float() @ x_t[:, lo:hi].float().T
     check("dw", dw, dw_ref * dpre_scale * x_scale, 2e-2)
+    from track_1_short.portable.config import MOE_FUSED_ACCUM
+    if MOE_FUSED_ACCUM and dev.type == "cuda":
+        # A nonzero starting value catches overwrite, including for the empty expert.
+        direct = torch.full_like(dw, 0.12345, dtype=torch.float32)
+        expected = direct.clone()
+        flag = torch.zeros(1, device=dev, dtype=torch.int32)
+        for _ in range(2):
+            mm._grouped_weight_grad_impl(dpre_t, x_t, offs, dpre_scale, x_scale, E, out=direct, acc_flag=flag)
+            expected.add_(dw)
+        report["dw_direct"] = (torch.equal(direct, expected), "two additions vs BF16 dW + FP32 sum")
 
     dlogits = torch.randn(T, E, device=dev, generator=g)
     router = (torch.randn(E, D, device=dev, generator=g) * 0.01).bfloat16()
