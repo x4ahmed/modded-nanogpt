@@ -81,7 +81,10 @@ bash tools/run_moe_followups.sh
   compared fused 16 x 768 with unfused #422. The equally fused comparison
   gives no evidence that changing shape alone saved time. Prefer fused
   8 x 1024 as the working reference. A same-shape pair would isolate fusion.
-- Two traceback headers precede the first PAIR_COMPLETE in the filtered
-  output. Both pairs and BATCH_DONE were present. The runner checks full
-  validation and configuration, but handles upload failures separately.
-  Inspect the exception text before assigning a cause or assuming uploads succeeded.
+- Both tracebacks before the first PAIR_COMPLETE came from the W&B
+  initialization call in tools/upload_wandb.py. The log parser had
+  succeeded and the timed training and validation had already finished.
+  The pasted excerpt stopped at `raise error`, before the exception message.
+  Check the following lines before choosing a fix. To recover failed imports,
+  use `tools/retry_pair_uploads.py` on the pair directory. It verifies
+  saved metrics and skips arms already marked as uploaded.
