@@ -1,5 +1,9 @@
 # 16 x 768 with direct expert gradient accumulation
 
+**Status (2026-12-24)** Faster and lower loss in both RTX 5090 pairs
+against #422. Mean time fell 2.151% and mean loss fell 0.000638.
+The contribution of fusion alone and transfer to 8xH100 remain open.
+
 ## Acceptance criteria
 
 Start from pr422-moe-baseline f369135. Keep the 16 x 768 experiment's top-1
@@ -60,5 +64,48 @@ microbenchmark isolates the effect of fusion at fixed shape.
 
 93 CPU tests passed. The RTX 3050 tested the isolated BF16-to-FP32 addition
 against the original across windows of 8, 16, 24, 20 and 8 microbatches.
-Both FP8 operand orders compiled offline for SM120. Full FP8 execution,
-training time and validation loss on the RTX 5090 are pending.
+Both FP8 operand orders compiled offline for SM120.
+
+## RTX 5090 paired results (2026-12-24)
+
+Did direct expert gradient accumulation preserve the 16 x 768 loss advantage
+and remove the slowdown against the frozen #422 port?
+
+```bash
+bash tools/run_phase4_pair.sh
+```
+
+The user reported the seed 1000 line and the two-seed summary from
+`logs/pairs/20261224T183858774908Z/`. The launcher pins #422 at
+`f369135`. Candidate `d9d8237` is inferred from the launch branch.
+The protocol runs the control first for 999 and the candidate first for 1000.
+
+| Seed | #422 loss / s | Candidate loss / s | Loss change | Time change |
+| --- | --- | --- | --- | --- |
+| 999 (estimated) | unavailable | unavailable | -0.000598 | -16.614 s (-2.306%) |
+| 1000 | 3.295779 / 717.773 | 3.295101 / 703.445 | -0.000678 | -14.328 s (-1.996%) |
+| Mean reported | | | -0.000638 | -15.471 s (-2.151%) |
+
+The 999 changes are twice the rounded mean minus the printed 1000 change.
+Rounding can affect the last digit. The arm-level numbers for 999 were
+absent from the excerpt. The statistics below use those approximate changes.
+
+| Paired change | Sample SD | SE | Paired t |
+| --- | --- | --- | --- |
+| Loss | 0.000057 | 0.000040 | -15.95 |
+| Seconds | 1.616 | 1.143 | -13.54 |
+| Percentage points | 0.219 | 0.155 | -13.88 |
+
+- Both pairs improved both measures. The mean clears the 2% time screen
+  with loss within +0.002. At two pairs there is just one degree of freedom.
+  The small loss difference is consistent with preserving quality.
+- The [original 16 x 768 experiment](https://github.com/x4ahmed/modded-nanogpt/blob/experiment/moe-16x768/docs/moe-16x768.md)
+  averaged -0.001077 loss and +6.037 s. Each batch used separate controls.
+  The 21.508 s difference between the paired means cannot isolate fusion.
+- Inspect the raw 999 result, arm hashes, gradient and ANVIL profile before
+  attributing the saving. To test architecture, apply the same accumulation
+  method to 8 x 1024 and compare with fused 16 x 768 in matched runs.
+  The current flag only accepts 16 x 768. Keep the frozen control unchanged.
+- The 8-GPU step graph already passes the expert gradient buffer directly
+  to the optimizer. The single-GPU collection cost does not transfer directly.
+  See [step_graphs.py](../track_1_short/perf/cuda_graphs/step_graphs.py#L260-L264).
