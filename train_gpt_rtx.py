@@ -321,6 +321,13 @@ def main():
     uncompiled.quantize_moe_full()
     model.train()
 
+    pulse = None
+    if rtx.FIXED_PULSE:
+        from track_1_short.model.gpt import MLP_SLOT_OF_LAYER
+        from track_1_short.portable.fixed_pulse import FixedPulse
+        pulse = FixedPulse(optimizer, MLP_SLOT_OF_LAYER[10], schedule.total_steps)
+        print0("RTX_FIXED_PULSE layer=10 matrix=6 updates=386,387 scale=0.90", console=True)
+
     ########################################
     #        Training and validation       #
     ########################################
@@ -393,7 +400,11 @@ def main():
 
         stage, _ = schedule.lookup(step)
         batches = loader.next_step(stage.batch_size // mb_tokens, stage.train_max_seq_len)
-        loss_window += trainer.train_step(step, batches, tables)
+        if pulse is not None and step + 1 in pulse.window:
+            with pulse.at_update(step + 1):
+                loss_window += trainer.train_step(step, batches, tables)
+        else:
+            loss_window += trainer.train_step(step, batches, tables)
         tokens_window += stage.batch_size
         if full_run:
             tail_averages.tick(step)
@@ -408,6 +419,8 @@ def main():
             tokens_window = 0
 
     gc.enable()
+    if pulse is not None and full_run:
+        print0(pulse.verify(), console=True)
     print0(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
            f"reserved: {torch.cuda.max_memory_reserved() // 1024 // 1024} MiB", console=True)
     memory.verdict()
