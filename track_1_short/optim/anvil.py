@@ -903,7 +903,7 @@ class AnvilAndAdam:
         mantissa.copy_(p_precise_raw.to(torch.uint16))
 
 
-def anvil_bank_update(bank: AnvilBank):
+def anvil_bank_update(bank: AnvilBank, *, moe_mode="off"):
     """One bank's ANVIL update, from its reduce-scattered gradient (the body the optimizer-tail graphs capture)."""
     # 1. Twin-rail Nesterov momentum + ANVIL whitening cascade
     if bank.label != "moe_bank" or MOE_ANVIL_OPT:
@@ -911,8 +911,14 @@ def anvil_bank_update(bank: AnvilBank):
         # bf16 cast in one pass, then the cascade from the Gram on.
         x = torch.empty_like(bank.grad)
         _ok.pre_fused(bank.grad, bank.velocity, x, bank.momentum, bank.fast_beta, bank.fast_weight)
-        v_chunk = _ok.polar(x, bank.split_baddbmm, ANVIL_MAPS, margin=bank.margin)
+        if bank.label == "moe_bank" and moe_mode != "off":
+            from track_1_short.portable.moe_anvil import polar
+            assert not bank.split_baddbmm and bank.red_dim == -1
+            v_chunk = polar(x, ANVIL_MAPS, bank.margin, moe_mode)
+        else:
+            v_chunk = _ok.polar(x, bank.split_baddbmm, ANVIL_MAPS, margin=bank.margin)
     else:
+        assert moe_mode == "off", "the tall kernels require the default moeanvil lever"
         # With MOE_ANVIL_OPT disabled, the expert bank runs anvil_cascade at its own margin.
         v_chunk = anvil_cascade(
             bank.grad, bank.velocity, bank.momentum,

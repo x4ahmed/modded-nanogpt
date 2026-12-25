@@ -242,8 +242,17 @@ def main():
         return uncompiled.gather_moe_f8()
 
     model = torch.compile(model, dynamic=False, fullgraph=True)
-    training_manager = TrainingManager(model, schedule, bank_update=anvil_bank_update, moe_publish=publish_moe)
+    bank_update = anvil_bank_update
+    if rtx.MOE_ANVIL != "off":
+        from functools import partial
+        from track_1_short.exact_levers import MOE_ANVIL_OPT
+        assert MOE_ANVIL_OPT and tuple(uncompiled.moe_bank.shape) == (80, 1024, 768)
+        bank_update = partial(anvil_bank_update, moe_mode=rtx.MOE_ANVIL)
+    training_manager = TrainingManager(model, schedule, bank_update=bank_update, moe_publish=publish_moe)
     optimizer = training_manager.optimizer
+    if rtx.MOE_ANVIL != "off":
+        assert optimizer.bank_update is bank_update
+        print0(f"RTX_MOE_ANVIL mode={rtx.MOE_ANVIL} matrices=80 shape=1024x768", console=True)
     value_embeds = LocalValueEmbeds(uncompiled.value_embeds, optimizer, device)
     # The experts' backward (and, with EXACT_LEVERS=bankinplace, the dense MLPs') writes the bank's gradient in place.
     inplace_grads = {uncompiled.moe_bank: uncompiled.moe_bank_grad}

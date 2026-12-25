@@ -5,6 +5,7 @@ under PORTABLE and default to values sized for one 32 GB RTX 5090:
 
   RTX_MICROBATCH_TOKENS  tokens per microbatch (default 16384). Every stage's batch must be a multiple:
                          the record's batches are 8/16/24/20/8 x 16384, so 16384 and 8192 both work.
+  RTX_MOE_ANVIL          tall expert optimizer mode (off, t64, t128, t64k128, p128).
   RTX_NGRAM_DIVISOR      the n-gram table keeps 84,602,880 / divisor rows (default 32 -> 2.64M rows,
                          4.1 GB in bf16 plus the same again for its gradient). Power of two, <= 2048.
   RTX_VAL_SEQ_LEN        tokens per validation forward (default 262144: what each of the record's 8
@@ -21,6 +22,10 @@ PORTABLE = os.environ.get("PORTABLE") == "1"
 # The record's world: gradients are averaged over 8 ranks, so a step's summed microbatch gradients
 # are scaled by 1/8, whatever the number of microbatches.
 VIRTUAL_WORLD = 8
+
+MOE_ANVIL = os.environ.get("RTX_MOE_ANVIL", "off") if PORTABLE else "off"
+if MOE_ANVIL not in ("off", "t64", "t128", "t64k128", "p128"):
+    raise ValueError("Invalid RTX_MOE_ANVIL tile")
 
 MICROBATCH_TOKENS = int(os.environ.get("RTX_MICROBATCH_TOKENS", "16384"))
 NGRAM_DIVISOR = int(os.environ.get("RTX_NGRAM_DIVISOR", "32"))
