@@ -1,8 +1,16 @@
 # Fixed layer 10 learning-rate dip
 
-**Status (2026-12-25)** Two full RTX 5090 pairs complete. The earlier
-validation gain did not replicate. Both candidates finished faster, but
-the cause remains uncertain. Recommend retaining stock #422.
+**Closed (2026-12-25). Keep the original #422 schedule.** No further
+pulse experiments or H100 transfer are planned.
+
+The [gradient pilot](https://github.com/x4ahmed/modded-nanogpt/blob/ba97484/docs/pulse-probe.md)
+found recurring reversals in layer 10. The [18-run sweep](https://github.com/x4ahmed/modded-nanogpt/blob/2e852c5/docs/adaptive-pulse.md)
+and [checkpoint replays](https://github.com/x4ahmed/modded-nanogpt/blob/bc7819e/docs/pulse-replay.md)
+showed that some dips briefly improved training loss. Reversal timing
+gave inconsistent results across seeds. The strongest fixed schedule
+then changed mean validation loss by −0.000005 on two fresh pairs,
+well short of the 0.002 target. Neither a reliable quality gain nor a
+causal speedup was established.
 
 The earlier fixed pulse averaged −0.000762 final loss vs stock with
 1.778% more training time on seeds 1001 and 1002. Gradient monitoring
@@ -33,7 +41,7 @@ base rates from the fixed arms of pulse-sweep-20261225T132159724910Z
 reproduced the exact applied FP32 values at 386–388 on seeds 1001 and
 1002. The full runs below checked the applied rates on the RTX 5090.
 
-## Run on one allocated RTX 5090
+## Recorded RTX 5090 command
 
 ```bash
 bash tools/run_fixed_pulse.sh
@@ -71,6 +79,3 @@ Changes are candidate minus control.
   Changing the rate of one matrix twice removes no scheduled work.
   Opposite run orders reduce order bias, but two pairs cannot establish
   a repeatable speedup. The figures alone cannot identify the cause.
-- Deprioritize this pulse for H100 transfer. If the timing difference
-  becomes important, first compare two identical stock runs under the
-  same conditions and inspect per-window times and device clocks.
