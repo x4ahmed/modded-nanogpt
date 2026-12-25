@@ -1,5 +1,9 @@
 # Adaptive pulse on the #422 RTX port
 
+**Status (2026-12-25)** 18/18 RTX 5090 runs complete. The adaptive
+screen missed. Fixed timing led on mean validation loss (−0.000762)
+and was 1.778% slower. No mode met the quality target or saved mean time.
+
 ## One-command extended screen
 
 Keep the original adaptive, random and unchanged #422 comparison as primary.
@@ -124,4 +128,49 @@ The earlier window screening counted all flags in 361–410. This run uses
 four complete observations within the window and leaves room for recovery.
 The full-size RTX 3050 component test checked the native ANVIL scalar
 buffer with a synthetic gradient and a recording callback. The full
-optimizer and training path still require the allocated 5090.
+optimizer and training path were subsequently exercised on the 5090.
+
+## Sweep results (2026-12-25)
+
+Run on the allocated RTX 5090 from the experiment checkout.
+
+```bash
+bash tools/run_adaptive_pulse.sh --sweep
+```
+
+Batch `20261225T132159724910Z`. Expected code bdb18b8 against #422
+f369135 based on the launcher. Source is the pasted console summary.
+The ZIP is needed to verify the exact commits, individual traces and
+absolute results for seed 1002. Seed 1001 stock ran at 3.294776 in
+707.711 s and adaptive at 3.294648 in 714.616 s.
+
+Each cell is the run minus its own seed's fresh stock control.
+Loss is in millinats (0.001 loss). Times are percentage changes.
+Means follow PULSE_SWEEP. SD is the sample deviation of printed deltas.
+
+| Mode | Starts 1001 / 1002 | Loss 1001 / 1002 | Mean ± SD | Mean vs observe | Time 1001 / 1002 | Mean ± SD |
+|---|---|---:|---:|---:|---:|---:|
+| Adaptive | 364 / 364 | −0.128 / −0.566 | −0.347 ± 0.310 | −0.066 | +0.976 / +1.873 | +1.424 ± 0.634 |
+| Random | 367 / 397 | +0.314 / −0.574 | −0.130 ± 0.628 | +0.152 | +0.349 / +0.669 | +0.509 ± 0.226 |
+| Fixed | 386 / 386 | −0.414 / −1.109 | −0.762 ± 0.491 | −0.480 | +1.565 / +1.991 | +1.778 ± 0.301 |
+| Observe | none | −0.198 / −0.365 | −0.282 ± 0.118 | 0 | +1.317 / +0.371 | +0.844 ± 0.669 |
+| Deep | 364 / 380 | −0.609 / −0.389 | −0.499 ± 0.156 | −0.218 | +0.353 / +1.116 | +0.735 ± 0.540 |
+| Boost | 364 / 364 | −0.588 / −0.170 | −0.379 ± 0.296 | −0.098 | +0.383 / +0.614 | +0.498 ± 0.163 |
+| Repeat | 372,526,612 / 367,531,617 | +0.127 / −0.471 | −0.172 ± 0.423 | +0.109 | −0.306 / +0.695 | +0.194 ± 0.708 |
+| Random3 | 367,533,617 / 397,559,638 | +0.590 / +0.382 | +0.486 ± 0.147 | +0.768 | +0.467 / +1.050 | +0.759 ± 0.412 |
+
+- Adaptive beat random by 0.442 mnat on 1001 and lost by 0.008 on 1002.
+  It beat both controls once and missed the required mean gain over 2 mnat.
+  Adaptive loss SE was 0.219 mnat (paired t = −1.58, one degree of freedom).
+- Fixed beat adaptive by 0.286 and 0.543 mnat. Its stock comparison had
+  SE 0.348 mnat (t = −2.19). The lead is exploratory after eight comparisons
+  sharing two controls. The measured time includes diagnostics and machine
+  variation. The fixed implementation still computed the detector.
+- Repeat beat random3 by 0.463 and 0.853 mnat but trailed observe by
+  0.109 mnat on average. Random3 lost to stock twice.
+- Inspect the first four gradient observations and pre-pulse losses in
+  `pulse-sweep-20261225T132159724910Z.zip`. On seed 1002, adaptive,
+  deep and repeat first fired on 364, 380 and 367 despite identical
+  eligibility rules. Differences arise before dose can explain them.
+  Check threshold margins and the next 4/8/16 losses against observe
+  before deciding whether a fixed pulse without detection deserves testing.
