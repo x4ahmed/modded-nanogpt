@@ -1,6 +1,11 @@
 # Same-state pulse replay on the single-GPU #422 port
 
-## Timing follow-up (pending)
+**Status (2026-12-25)** The 25% dip at reversals did not reproduce its
+early gain across fresh seeds. The timing test missed its criterion.
+I would hold off on full adaptive runs. Neither replay measured final
+validation loss or speed.
+
+## Timing follow-up (2026-12-25)
 
 Run `python -u tools/run_pulse_replay.py --timing` on this branch for
 fresh seeds 1005 and 1006. The original command stays available. This
@@ -47,6 +52,45 @@ seeds, with effects larger than duplicate control variation.
 67 tests passed locally including simulated timing and original launches.
 On the archived 999/1000 pilot traces the two order preferences produced
 11 complete pairs in 12 window checks. This only tests sampling coverage.
+
+### Result (2026-12-25, seeds 1005 and 1006, commit 897fcae)
+
+Verified the RTX 5090 archive `pulse-timing-20261225T201437Z.zip` against
+the #422 port f369135. Checked the trigger histories, spacing, sampler
+cursors, applied rates and recovery. Recomputed all four horizons from
+the per-batch losses. Both middle windows had only an outside checkpoint
+(529 and 521). Both were excluded, along with the two smoke tests.
+
+Changes below are training loss in millinats relative to the mean of two
+unchanged replays at each checkpoint. Negative differences favor reversals.
+
+| Seed | Reversal / outside update | Reversal, 1–8 | Outside, 1–8 | Difference |
+|---|---|---:|---:|---:|
+| 1005 | 371 / 399 | −0.1423 | +0.3016 | −0.4439 |
+| 1005 | 612 / 632 | −0.1476 | −0.0226 | −0.1251 |
+| 1006 | 390 / 370 | +0.5971 | −2.0739 | +2.6710 |
+| 1006 | 640 / 612 | −0.1708 | −0.0875 | −0.0833 |
+
+| Batches | Reversal | Outside | Difference | Control gap, reversal / outside |
+|---|---:|---:|---:|---:|
+| 1–4 | −0.2679 | −0.1328 | −0.1351 | 0.0696 / 0.0694 |
+| 1–8 | +0.0341 | −0.4706 | +0.5047 | 0.1383 / 0.1409 |
+| 9–16 | +0.2123 | +0.3464 | −0.1342 | 0.3996 / 0.5899 |
+| 1–16 | +0.1232 | −0.0621 | +0.1853 | 0.2537 / 0.2888 |
+
+- The primary eight-batch difference was −0.2845 on seed 1005 and
+  +1.2938 on 1006 (mean +0.5047, sample SD 1.1160, SE 0.7892).
+  The two windows per seed share a training trajectory. Three of four
+  comparisons favored reversals, but the seeds disagreed.
+- The largest comparison passed the same checks as the others. At 370
+  the outside dip gained 2.0739 mnat over the first eight batches, then
+  lost 2.6749 over the next eight. All pairs count. Neither timing has
+  a convincing advantage over 16 batches.
+- The earlier six reversals averaged −0.2998 mnat over eight batches.
+  The fresh reversal mean of +0.0341 fails to replicate that gain.
+  If testing a full schedule, prioritize a fixed 10% dip at 386–387
+  without gradient logging against fresh matched #422 runs. That separate
+  hypothesis comes from the earlier sweep and fixed replay.
 
 ## Original checkpoint experiment
 
@@ -192,8 +236,4 @@ The table above covers the primary eight batches. Below, batches
   and −0.9190 for 1004. The second qualified as a reversal and its
   replay overlaps the end of the earlier 373 window. This comparison
   cannot isolate the value of the trigger.
-- Recommended next diagnostic on fresh seeds: compare identical two-update
-  dips at qualifying reversals and nearby non-qualifying points in the
-  same stage, with separate duplicate controls and non-overlapping
-  follow-up periods. Test whether the trigger adds value before investing
-  in longer training or a controller.
+- The timing follow-up above tests whether the reversal trigger adds value.
