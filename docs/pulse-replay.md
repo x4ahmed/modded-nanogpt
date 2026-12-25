@@ -74,7 +74,13 @@ REPLAY_BUNDLE gives the ZIP path. No W&B upload.
 
 ## Verification
 
-The 63 local tests passed, including a small synthetic CPU and CUDA
+The 64 local tests passed, including a small synthetic CPU and CUDA
 optimizer, real bank scalar staging for 16×2816×768 synthetic CUDA
 gradients, schedule and data checks, and a simulated two-seed launcher.
 The full compiled #422 optimizer and memory footprint require the 5090.
+
+The first RTX attempt (20261225T181357Z, seed 1003) finished warmup
+but stopped before update 1. Replay omitted num_buckets when building
+the prefix table. Both paths now use the same single-bucket initializer.
+The regression reproduced the original TypeError and checks the model
+and sampler tables on a small vocabulary. Rerun the whole launcher.

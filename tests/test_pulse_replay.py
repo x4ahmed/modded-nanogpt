@@ -1,9 +1,11 @@
+import ast
 import contextlib
 import io
 import json
 import os
 from pathlib import Path
 import random
+import sys
 import tempfile
 from types import SimpleNamespace as NS
 import unittest
@@ -114,6 +116,24 @@ def simulate(seed):
 
 
 class ReplayTests(unittest.TestCase):
+    def test_prefix_table_startup(self):
+        # Exercise the actual builder on a tiny vocabulary without CUDA or tokenizer downloads.
+        import runpy
+        ranks = {b"a": 0, b"ab": 1, b"abc": 2, b"ac": 3, b"b": 4}
+        tokenizer = NS(get_encoding=lambda _: NS(_mergeable_ranks=ranks))
+        with patch.dict(sys.modules, {"tiktoken": tokenizer}):
+            scope = runpy.run_path(str(runner.ROOT/"track_1_short/model/prefix_prediction.py"))
+        path = runner.ROOT/"train_gpt_rtx.py"
+        tree = ast.parse(path.read_text())
+        calls = [ast.unparse(node) for node in ast.walk(tree) if isinstance(node, ast.Call)
+                 and getattr(node.func, "id", None) in ("build_prefix_table_bucket", "initialize_local_prefix_table")]
+        self.assertEqual(calls, ["initialize_local_prefix_table(model, sampled)"] * 2)
+        model = NS(vocab_size=6, prefix_table=torch.zeros(6, dtype=torch.int64))
+        tables = []
+        scope["initialize_local_prefix_table"](model, NS(set_prefix_table=tables.append))
+        self.assertEqual(model.prefix_table.tolist(), [-1, 0, 1, 0, -1, -1])
+        np.testing.assert_array_equal(tables[0], model.prefix_table.numpy())
+
     def exercise(self, device, step):
         f = Fixture(device)
         f.advance(step)

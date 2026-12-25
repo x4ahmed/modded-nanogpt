@@ -53,7 +53,7 @@ from track_1_short.distributed import setup_distributed
 from track_1_short.exact_levers import LEVERS as EXACT_LEVERS, MLP_GRAD_IN_PLACE
 from track_1_short.model.gpt import GPT
 from track_1_short.model.moe import MOE_EXPERTS, MOE_HIDDEN, MOE_TOPK
-from track_1_short.model.prefix_prediction import build_prefix_table_bucket
+from track_1_short.model.prefix_prediction import initialize_local_prefix_table
 from track_1_short.ngram_table import NGRAM_DIM, NGRAM_VOCAB_SIZE, is_update_step
 from track_1_short.optim.anvil import anvil_bank_update
 from track_1_short.perf.kernels import cplm, mlp_g3, moe_mlp, sampled_head
@@ -342,16 +342,17 @@ def main():
                 or 2 * MLP_SLOT_OF_LAYER[10] != 6 or args.train_seed is None
                 or optimizer.banks["mlp_bank"].grad.shape != (16, 2816, 768)):
             raise RuntimeError("Pulse replay requires seeded, single-GPU #422 with its original schedule")
-        model.prefix_table.copy_(build_prefix_table_bucket(model.vocab_size, bucket=0))
-        sampled.set_prefix_table(model.prefix_table.cpu().numpy())
-        run_probe(trainer, loader, tables, args.train_seed, print0)
-        torch.cuda.synchronize()
-        gc.enable()
-        ok = memory.verdict()
-        flush_log()
-        dist.destroy_process_group()
-        if not ok:
-            raise RuntimeError("Insufficient replay headroom")
+        try:
+            uncompiled.limit_yarn_rebuild(mb_tokens)
+            initialize_local_prefix_table(model, sampled)
+            run_probe(trainer, loader, tables, args.train_seed, print0)
+            torch.cuda.synchronize()
+            if not memory.verdict():
+                raise RuntimeError("Insufficient replay headroom")
+        finally:
+            gc.enable()
+            flush_log()
+            dist.destroy_process_group()
         return
     canon_mask_builder = BackgroundCanonicalMask(model.vocab_size, owner=True, print0=print0)
     # The mask's H2D goes out in chunks between the steps after the last intermediate validation (record #404).
@@ -368,9 +369,7 @@ def main():
     torch.cuda.synchronize()
     t0 = time.perf_counter()
     canon_mask_builder.start()
-    # Prefix-token table: one process builds every bucket (the record splits them across ranks).
-    model.prefix_table.copy_(build_prefix_table_bucket(model.vocab_size, bucket=0, num_buckets=1))
-    sampled.set_prefix_table(model.prefix_table.cpu().numpy())
+    initialize_local_prefix_table(model, sampled)
     for step in range(total_steps + 1):
         last_step = step == total_steps
         training_manager.advance_schedule(step)

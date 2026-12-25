@@ -43,3 +43,9 @@ def build_prefix_table_bucket(vocab_size: int, bucket: int, num_buckets: int) ->
         stack.append(b)
         stack_ids.append(tid)
     return torch.from_numpy(table)
+
+
+def initialize_local_prefix_table(model, sampled):
+    """The single-GPU port builds the full vocabulary for both loss paths."""
+    model.prefix_table.copy_(build_prefix_table_bucket(model.vocab_size, bucket=0, num_buckets=1))
+    sampled.set_prefix_table(model.prefix_table.cpu().numpy())
