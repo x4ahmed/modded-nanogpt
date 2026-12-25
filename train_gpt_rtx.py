@@ -321,6 +321,21 @@ def main():
     uncompiled.quantize_moe_full()
     model.train()
 
+    pulse = None
+    if rtx.ADAPTIVE_PULSE != "off":
+        import json
+        from track_1_short.model.gpt import MLP_SLOT_OF_LAYER
+        from track_1_short.portable.adaptive_pulse import AdaptivePulse, MATRIX, LAST
+        if (optimizer.world_size != 1 or 2 * MLP_SLOT_OF_LAYER[10] != MATRIX
+                or optimizer.banks["mlp_bank"].grad.shape != (16, 2816, 768)
+                or schedule.total_steps != 1049):
+            raise RuntimeError("Pulse requires the single-GPU #422 layer 10 schedule and layout")
+        pulse = AdaptivePulse(rtx.ADAPTIVE_PULSE, args.train_seed, optimizer.bank_update, device)
+        pulse_losses = []
+        optimizer.bank_update = pulse
+        print0(f"RTX_ADAPTIVE_PULSE mode={pulse.mode} layer=10 matrix=6 scale=0.90 duration=2 window=361-410",
+               console=True)
+
     ########################################
     #        Training and validation       #
     ########################################
@@ -393,7 +408,16 @@ def main():
 
         stage, _ = schedule.lookup(step)
         batches = loader.next_step(stage.batch_size // mb_tokens, stage.train_max_seq_len)
-        loss_window += trainer.train_step(step, batches, tables)
+        step_loss = trainer.train_step(step, batches, tables)
+        loss_window += step_loss
+        if pulse is not None and 360 <= step + 1 <= LAST + 16:
+            pulse_losses.append(step_loss.detach() / stage.batch_size)
+            if pulse.update != step + 1:
+                raise RuntimeError("ANVIL and trainer steps disagree")
+            if step + 1 == LAST + 16:
+                audit = pulse.audit()
+                audit["loss_from_360"] = torch.stack(pulse_losses).cpu().tolist()
+                print0("PULSE_AUDIT " + json.dumps(audit, allow_nan=False), console=True)
         tokens_window += stage.batch_size
         if full_run:
             tail_averages.tick(step)
