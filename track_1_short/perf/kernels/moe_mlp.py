@@ -378,12 +378,14 @@ def _grouped_mm_impl(a_f8, b_rows, tile_expert, dequant, dq2, n_per_expert):
 
 @triton.jit
 def grouped_dw_kernel(a_desc, b_desc, c_desc, offs_ptr, scale_a_ptr, scale_b_ptr, acc_flag_ptr, H, N,
+                      DIRECT: tl.constexpr,
                       E: tl.constexpr, BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr,
                       BLOCK_SIZE_K: tl.constexpr, NUM_SMS: tl.constexpr):
     """c[e*H + h, n] = sum over expert e's 128-aligned row segment of a[h, k] b[n, k], times both scales.
     a [H, M] and b [N, M] are the transposed fp8 activations (K-major, as fp8 wgmma wants both operands);
     an expert with an empty segment runs no K iteration and stores zeros. c += instead of c = when the device
-    flag acc_flag[0] is nonzero (a gradient summed over steps)."""
+    flag acc_flag[0] is nonzero (a gradient summed over steps). DIRECT instead adds every BF16-rounded
+    result to the portable trainer's FP32 buffer, cleared once per optimizer update."""
     start_pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(H, BLOCK_SIZE_M)
     num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
@@ -405,15 +407,23 @@ def grouped_dw_kernel(a_desc, b_desc, c_desc, offs_ptr, scale_a_ptr, scale_b_ptr
             b = b_desc.load([offs_bn, k])
             accumulator = tl.dot(a, b.T, accumulator)
         accumulator *= scale
-        acc = tl.reshape(accumulator, (BLOCK_SIZE_M, 2, BLOCK_SIZE_N // 2))
-        acc = tl.permute(acc, (0, 2, 1))
-        acc0, acc1 = tl.split(acc)
         offs_cm = expert * H + offs_am
-        if add_old:
-            acc0 += c_desc.load([offs_cm, offs_bn]).to(tl.float32)
-            acc1 += c_desc.load([offs_cm, offs_bn + BLOCK_SIZE_N // 2]).to(tl.float32)
-        c_desc.store([offs_cm, offs_bn], acc0.to(tl.bfloat16))
-        c_desc.store([offs_cm, offs_bn + BLOCK_SIZE_N // 2], acc1.to(tl.bfloat16))
+        if DIRECT:
+            # One CTA owns each full tile. Pointer I/O avoids a second TMA staging buffer.
+            rows = offs_cm + tl.arange(0, BLOCK_SIZE_M)
+            cols = offs_bn + tl.arange(0, BLOCK_SIZE_N)
+            dst = c_desc + rows[:, None] * N + cols[None, :]
+            rounded = accumulator.to(tl.bfloat16).to(tl.float32)
+            tl.store(dst, tl.load(dst) + rounded)
+        else:
+            acc = tl.reshape(accumulator, (BLOCK_SIZE_M, 2, BLOCK_SIZE_N // 2))
+            acc = tl.permute(acc, (0, 2, 1))
+            acc0, acc1 = tl.split(acc)
+            if add_old:
+                acc0 += c_desc.load([offs_cm, offs_bn]).to(tl.float32)
+                acc1 += c_desc.load([offs_cm, offs_bn + BLOCK_SIZE_N // 2]).to(tl.float32)
+            c_desc.store([offs_cm, offs_bn], acc0.to(tl.bfloat16))
+            c_desc.store([offs_cm, offs_bn + BLOCK_SIZE_N // 2], acc1.to(tl.bfloat16))
 
 
 DW_BLOCK_M, DW_BLOCK_N = (128, 128) if MOE_G3_BWD_PTX else (128, 256)
@@ -421,7 +431,8 @@ DW_BLOCK_M, DW_BLOCK_N = (128, 128) if MOE_G3_BWD_PTX else (128, 256)
 
 def _grouped_weight_grad_impl(a_t, b_t, offs, scale_a, scale_b, n_experts, out, acc_flag):
     """[E, H, N] bf16: expert e's a_t[:, seg_e] @ b_t[:, seg_e].T * scale_a * scale_b (zeros if seg_e is empty), written
-    into `out` ([E*H, N] bf16 contiguous); when acc_flag[0] != 0 (int32 [1] on the device) it is added to out's contents.
+    into out ([E*H, N] contiguous). FP32 output always adds BF16-rounded dW. BF16 output only accumulates
+    when acc_flag[0] != 0 (int32 [1] on the device).
     a_t [H, M], b_t [N, M] fp8 (e4m3 or e5m2) contiguous; offs [E] int32, the 128-aligned segment ends."""
     H, M = a_t.shape
     N, M2 = b_t.shape
@@ -431,29 +442,31 @@ def _grouped_weight_grad_impl(a_t, b_t, offs, scale_a, scale_b, n_experts, out, 
     assert offs.dtype == torch.int32 and offs.numel() == E
     assert BLOCK_M % BLOCK_K == 0, "segments are BLOCK_M-aligned: a K step must not cross into the next expert"
     _check_scalars(scale_a, scale_b)
-    assert out.shape == (E * H, N) and out.dtype == torch.bfloat16 and out.is_contiguous()
+    direct = out.dtype == torch.float32
+    assert out.shape == (E * H, N) and (direct or out.dtype == torch.bfloat16) and out.is_contiguous()
     assert acc_flag.dtype == torch.int32 and acc_flag.numel() == 1
     a_desc = TensorDescriptor.from_tensor(a_t, [DW_BLOCK_M, BLOCK_K])
     b_desc = TensorDescriptor.from_tensor(b_t, [DW_BLOCK_N, BLOCK_K])
-    c_desc = TensorDescriptor.from_tensor(out, [DW_BLOCK_M, DW_BLOCK_N // 2])
+    c_desc = out if direct else TensorDescriptor.from_tensor(out, [DW_BLOCK_M, DW_BLOCK_N // 2])
     num_sms = 264
     grid = (min(num_sms, E * (H // DW_BLOCK_M) * (N // DW_BLOCK_N)),)
 
     def launch(stages):
         grouped_dw_kernel[grid](a_desc, b_desc, c_desc, offs, scale_a, scale_b, acc_flag, H, N,
-                                E=E, BLOCK_SIZE_M=DW_BLOCK_M, BLOCK_SIZE_N=DW_BLOCK_N, BLOCK_SIZE_K=BLOCK_K,
+                                DIRECT=direct, E=E, BLOCK_SIZE_M=DW_BLOCK_M, BLOCK_SIZE_N=DW_BLOCK_N, BLOCK_SIZE_K=BLOCK_K,
                                 NUM_SMS=num_sms, num_stages=stages, num_warps=4)
 
-    _launch_with_stage_retry(("dw", E), 5, launch)
+    _launch_with_stage_retry(("dw_direct" if direct else "dw", E), 5, launch)
     return out.view(E, H, N)
 
 
 @torch.library.custom_op("nanogpt_moe::dw_into_bank", mutates_args={"bank_grad"})
 def dw_into_bank(a_t: torch.Tensor, b_t: torch.Tensor, offs: torch.Tensor, scale_a: torch.Tensor,
                  scale_b: torch.Tensor, bank_grad: torch.Tensor, slot: int, acc_flag: torch.Tensor) -> None:
-    """grouped_weight_grad written into bank_grad[slot:slot + E] ([L, H, N] bf16, the expert bank's gradient):
+    """Write dW to bank_grad[slot:slot + E] ([L, H, N] bf16 or direct fp32).
+    FP32 accumulates each BF16-rounded dW in place. In both paths
     the backward hands autograd no weight gradient, so nothing stacks the layers' dW into the bank's. When
-    acc_flag[0] != 0 the dW is added to what is there (a gradient summed over a slow bank's period)."""
+    acc_flag[0] != 0 the BF16 path also adds the previous value before rounding (slow banks)."""
     E = offs.numel()
     L, H, N = bank_grad.shape
     assert 0 <= slot and slot + E <= L and bank_grad.is_contiguous()
@@ -466,7 +479,7 @@ def _(a_t, b_t, offs, scale_a, scale_b, bank_grad, slot, acc_flag) -> None:
     return None
 
 
-def prime_grouped_stage_cache(n_experts, topk=1, g3_k=None):
+def prime_grouped_stage_cache(n_experts, topk=1, g3_k=None, direct=False):
     """Resolve num_stages for every variant on one-tile inputs. Call once, before torch.compile. `topk` must be 1 (the
     only routing the kernels support). `g3_k`: the model width D (the up GEMM's K) -- the Gluon kernels compile per K, so
     priming them here keeps the JIT out of the first training step; their output is checked bit by bit against the Triton
@@ -492,7 +505,8 @@ def prime_grouped_stage_cache(n_experts, topk=1, g3_k=None):
                                forward=False, post_scale=one, amax=amax, aux=z(E4M3, BLOCK_M, BLOCK_N), dpre_scale=one)
     offs = torch.full((n_experts,), BLOCK_K, device=dev, dtype=torch.int32)
     _grouped_weight_grad_impl(z(E4M3, DW_BLOCK_M, BLOCK_K), z(E5M2, DW_BLOCK_N, BLOCK_K), offs, one, one, n_experts,
-                              out=torch.zeros(n_experts * DW_BLOCK_M, DW_BLOCK_N, device=dev, dtype=torch.bfloat16),
+                              out=torch.zeros(n_experts * DW_BLOCK_M, DW_BLOCK_N, device=dev,
+                                              dtype=torch.float32 if direct else torch.bfloat16),
                               acc_flag=torch.ones(1, device=dev, dtype=torch.int32))
     grouped_mm(z(E4M3, BLOCK_M, BLOCK_K), z(E4M3, MM_BLOCK_N, BLOCK_K), tile_expert, one, one, MM_BLOCK_N)
     grouped_mm(z(E5M2, BLOCK_M, BLOCK_K), z(E4M3, MM_BLOCK_N, BLOCK_K), tile_expert, one, one, MM_BLOCK_N)

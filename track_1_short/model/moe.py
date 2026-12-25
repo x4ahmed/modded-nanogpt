@@ -27,6 +27,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
+from track_1_short.portable.config import MOE_FUSED_ACCUM
 from track_1_short.perf.kernels import moe_mlp
 from track_1_short.perf.kernels.mlp import quantize_mlp_weights_dual, quantize_weights_dual_ntiles
 from track_1_short.perf.kernels.moe_mlp import RoutedFP8MoE, transpose_copy_batched
@@ -68,6 +69,7 @@ class MoEMixin:
                 self.moe_bank[k * 2 * E + E:(k + 1) * 2 * E].zero_()
         # Router: small random init, so the top-1 choice starts spread instead of all on one expert.
         self.moe_router = nn.Parameter(0.01 * torch.randn(n, E, model_dim))
+        grad_dtype = torch.float32 if MOE_FUSED_ACCUM else torch.bfloat16
         L, h, d, dev = n * 2 * E, MOE_HIDDEN, model_dim, self.device
         nt = quantize_weights_dual_ntiles(h, d)
         f32 = torch.float32
@@ -86,8 +88,8 @@ class MoEMixin:
                 ("_moe_g_amax", torch.zeros(n, 1, dtype=f32, device=dev)),   # written by the e5m2 gather, unread
                 # the backward writes the experts' dW here, slot by slot (moe_mlp.py dw_into_bank): StepGraphs
                 # hands it to ANVIL as moe_bank.grad, so autograd never stacks a bank-sized gradient
-                ("moe_bank_grad", torch.zeros(L, h, d, dtype=torch.bfloat16, device=dev)),
-                ("moe_grad_accumulate", torch.zeros(1, dtype=torch.int32, device=dev))):   # 0: every backward overwrites
+                ("moe_bank_grad", torch.zeros(L, h, d, dtype=grad_dtype, device=dev)),
+                ("moe_grad_accumulate", torch.zeros(1, dtype=torch.int32, device=dev))):   # BF16 path. Direct FP32 always adds.
             self.register_buffer(name, buf, persistent=False)
         # The matrices this rank owns, [lo, hi): the optimizer's shard of moe_bank (rank r updates [r*c, (r+1)*c)).
         c = L // self.world_size

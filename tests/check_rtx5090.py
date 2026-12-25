@@ -36,7 +36,7 @@ class Tee:
 def configure(args):
     # Stale debug flags must not turn this into a different execution path.
     for key in list(os.environ):
-        if key.startswith("RTX_"):
+        if key.startswith("RTX_") and key != "RTX_MOE_FUSED_ACCUM":
             del os.environ[key]
     os.environ.pop("NUM_SCHEDULED_ITERATIONS", None)
     os.environ.update(PORTABLE="1", TRAIN_SEED=str(args.seed), RTX_MAX_STEPS="2",
@@ -73,6 +73,9 @@ def run_check(args):
     try:
         sys.argv[0] = str(ROOT / "train_gpt_rtx.py")
         import train_gpt_rtx as trainer
+        fused = os.environ.get("RTX_MOE_FUSED_ACCUM", "0") == "1"
+        if trainer.rtx.MOE_FUSED_ACCUM != fused:
+            raise RuntimeError("The smoke check is using the wrong expert accumulation mode")
     finally:
         sys.argv[0] = entry_path
 
@@ -118,7 +121,13 @@ def run_check(args):
     original_release = trainer.GradAccumulator.release
 
     def checked_release(accumulator, do_adam):
+        if fused and len(accumulator.direct) != 1:
+            raise RuntimeError("Missing direct expert gradient buffer")
         original_release(accumulator, do_adam)
+        if fused:
+            [(bank, buf)] = accumulator.direct.items()
+            if bank.grad is None or not bank.grad.any().item() or buf.any().item():
+                raise RuntimeError("Direct expert gradient did not reach the optimizer or clear on release")
         for i, param in enumerate(accumulator.params):
             finite(f"accumulated gradient {i}", param.grad)
 
