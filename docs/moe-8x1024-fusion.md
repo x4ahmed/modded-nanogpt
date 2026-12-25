@@ -1,5 +1,9 @@
 # Direct accumulation on the original 8 x 1024 model
 
+**Status (2026-12-25)** Fused accumulation saved 1.057% on average across
+two RTX 5090 pairs. Both losses rose by less than 0.0001. Use fused
+8 x 1024 as the RTX reference when comparing expert shapes.
+
 ## Acceptance criteria
 
 Branch directly from pr422-moe-baseline f369135. Both arms use the original
@@ -51,3 +55,30 @@ interval difference for diagnosis only. Keep the unadjusted total for
 decisions. MOE_RANGE shows where differences accumulate. MOE_DRIFT compares
 the same settings across batches by seed and is only a noise diagnostic.
 The recorded step times are approximate wall times, not GPU kernel events.
+
+## RTX 5090 result (2026-12-25)
+
+The batch above used fresh #422 port controls (f369135). Candidate 1c663c5
+is inferred from the launch branch because the excerpt omits commit lines.
+Seed 999 ran control first. Seed 1000 ran candidate first.
+
+| Seed | Baseline loss / s | Candidate loss / s | Loss delta | Time delta |
+| --- | --- | --- | --- | --- |
+| 999 | 3.296819 / 707.515 | 3.296846 / 701.995 | +0.000027 | −5.520 s (−0.780%) |
+| 1000 | 3.295919 / 708.462 | 3.295989 / 699.011 | +0.000070 | −9.451 s (−1.334%) |
+| Mean ± sample SD | | | +0.0000485 ± 0.0000304 | −7.486 ± 2.780 s (−1.057 ± 0.392%) |
+
+Paired SE and t were 0.0000215 and +2.26 for loss, 1.966 s and −3.81
+for time, 0.277 percentage points and −3.82 for relative time. Two pairs
+give only one degree of freedom. The console mean loss rounds to +0.000048.
+
+- Fusion saved 264.22 µs per microbatch in the profile, projecting 4.656 s
+  over 17,620 microbatches. The full-run saving exceeded this by about 2.83 s.
+- It won 33/42 and 42/42 windows. Removing the largest difference left
+  5.084 and 8.601 s saved. Windows within each run are correlated.
+- Earlier fused 16 x 768 beat stock #422 in 39/42 and 41/42 windows.
+  With fusion on both sides, it won 26/42 and 4/42 against 8 x 1024 and
+  took 0.540% longer overall. Changing shape alone also took 0.849% longer.
+  The original 2.151% saving cannot be assigned to expert count.
+- These isolated pairs miss the 2% speed target. The eight-GPU implementation
+  already uses the gradient buffer in place. No H100 speedup was measured.
