@@ -34,11 +34,14 @@ class Tee:
 
 
 def configure(args):
+    pulse_dir = os.environ.get("RTX_PULSE_DIR")
     # Stale debug flags must not turn this into a different execution path.
     for key in list(os.environ):
         if key.startswith("RTX_"):
             del os.environ[key]
     os.environ.pop("NUM_SCHEDULED_ITERATIONS", None)
+    if pulse_dir:
+        os.environ["RTX_PULSE_DIR"] = str(Path(pulse_dir) / "smoke")
     os.environ.update(PORTABLE="1", TRAIN_SEED=str(args.seed), RTX_MAX_STEPS="2",
                       RTX_MICROBATCH_TOKENS="16384", RTX_NGRAM_DIVISOR="32",
                       RTX_VAL_SEQ_LEN=str(args.val_seq_len), RTX_EVAL_CE_SLAB_ROWS="4096",

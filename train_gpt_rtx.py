@@ -108,6 +108,7 @@ class Trainer:
         self.value_embeds = value_embeds
         self.grads = grads
         self.device = device
+        self.pulse_probe = None
 
     def train_step(self, step: int, batches, tables: LocalTables) -> torch.Tensor:
         """One optimizer step over the step's microbatches; returns the summed training loss (device).
@@ -136,6 +137,8 @@ class Trainer:
             self.grads.collect()
             loss_sum += loss.detach()
         self.grads.release(do_adam)
+        if self.pulse_probe is not None:
+            self.pulse_probe.observe(step, loss_sum)
         deferred = tm.step_optimizers(step, tables, frozenset())
         assert not deferred
         # The record refreshes the fp8 weight caches right before the next forward (deferred_gathers.py);
@@ -321,6 +324,12 @@ def main():
     uncompiled.quantize_moe_full()
     model.train()
 
+    if rtx.PULSE_DIR:
+        from track_1_short.portable.pulse_probe import PulseProbe
+        trainer.pulse_probe = PulseProbe(rtx.PULSE_DIR, args.train_seed, total_steps,
+                                         training_manager, sampled.counts)
+        print0("PULSE_PROBE banks=4 timing=pre_update lr=unchanged", console=True)
+
     ########################################
     #        Training and validation       #
     ########################################
@@ -406,11 +415,18 @@ def main():
                    f"train_time:{approx_ms:.0f}ms step_avg:{approx_ms / (step + 1):.2f}ms", console=True)
             loss_window.zero_()
             tokens_window = 0
+            if trainer.pulse_probe is not None:
+                trainer.pulse_probe.flush()
 
     gc.enable()
     print0(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
            f"reserved: {torch.cuda.max_memory_reserved() // 1024 // 1024} MiB", console=True)
-    memory.verdict()
+    headroom_ok = memory.verdict()
+    if trainer.pulse_probe is not None:
+        trainer.pulse_probe.finish()
+        print0(f"PULSE_TRACE steps={total_steps} stem={trainer.pulse_probe.stem}", console=True)
+        if not headroom_ok:
+            raise RuntimeError("Pulse trace below the RTX headroom requirement")
     print0(f"final_val_loss={val_loss.item():.6f} training_time_ms={training_time_ms:.0f} "
            f"peak_memory_allocated={gib(torch.cuda.max_memory_allocated())}", console=True)
     flush_log()

@@ -13,10 +13,12 @@ under PORTABLE and default to values sized for one 32 GB RTX 5090:
   RTX_WARMUP_MICROBATCHES  microbatches per warmup step (default 2: compiles every graph and exercises
                          the accumulation path; the warmup is untimed and its state is discarded).
   RTX_MAX_STEPS          stop after this many optimizer steps (smoke tests); the run then validates.
+  RTX_PULSE_DIR          optional directory for the read-only, per-update ANVIL trace
 """
 import os
 
 PORTABLE = os.environ.get("PORTABLE") == "1"
+PULSE_DIR = os.environ.get("RTX_PULSE_DIR")
 
 # The record's world: gradients are averaged over 8 ranks, so a step's summed microbatch gradients
 # are scaled by 1/8, whatever the number of microbatches.
