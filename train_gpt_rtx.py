@@ -345,7 +345,7 @@ def main():
         try:
             uncompiled.limit_yarn_rebuild(mb_tokens)
             initialize_local_prefix_table(model, sampled)
-            run_probe(trainer, loader, tables, args.train_seed, print0)
+            run_probe(trainer, loader, tables, args.train_seed, print0, timing=rtx.PULSE_TIMING)
             torch.cuda.synchronize()
             if not memory.verdict():
                 raise RuntimeError("Insufficient replay headroom")

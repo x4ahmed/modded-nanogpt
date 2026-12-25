@@ -148,6 +148,41 @@ class Detector:
         return False
 
 
+class TimingPairs:
+    """Choose online using only the unchanged trajectory. No loss-dependent selection."""
+    def __init__(self, seed):
+        self.prefer = "reversal" if seed % 2 else "outside"
+        self.selected = {first: {} for first, _ in WINDOWS}
+
+    def select(self, t, history):
+        first = next((lo for lo, hi in WINDOWS if lo+3 <= t < hi), None)
+        if first is None or len(history) != 4:
+            return None
+        cos, share, valid = zip(*history)
+        if not all(valid):
+            return None
+        if mean(cos) < -.8 and mean(share) > .55:
+            kind = "reversal"
+        elif mean(cos) >= -.6:
+            kind = "outside"
+        else:
+            return None
+        pair = self.selected[first]
+        if kind in pair:
+            return None
+        if pair:
+            distance = t - next(iter(pair.values()))
+            if distance < HORIZON + 4 or distance % 4:
+                return None
+        elif t < first + 11 and kind != self.prefer:
+            return None
+        pair[kind] = t
+        return kind
+
+    def starts(self):
+        return [f"{p.get('reversal',0)}/{p.get('outside',0)}" for p in self.selected.values()]
+
+
 class Intervention:
     """Count only the layer bank callbacks. Record rates immediately before ANVIL reads them."""
     def __init__(self, original, scale, initial):
@@ -184,7 +219,7 @@ class Intervention:
         return dict(base=base[:, MATRIX].tolist(), applied=actual[:, MATRIX].tolist(), signals=self.signals)
 
 
-def replay(trainer, tables, step, future, seed, log):
+def replay(trainer, tables, step, future, seed, log, timing=False):
     tm = trainer.training_manager
     opt = tm.optimizer
     horizon = len(future)
@@ -195,7 +230,7 @@ def replay(trainer, tables, step, future, seed, log):
     bank = opt.banks["mlp_bank"]
     before = precise_weight(bank)
     original = opt.bank_update
-    names = list(RATES)
+    names = ["control_a", "control_b", "deep"] if timing else list(RATES)
     if seed % 2 == 0:
         names[2:] = reversed(names[2:])
     arms = {}
@@ -208,7 +243,7 @@ def replay(trainer, tables, step, future, seed, log):
             probe = Intervention(original, RATES[name], initial)
             opt.bank_update = probe
             trainer.finish_step(step, tables)
-            # First update has exactly the same incoming gradient in all five arms.
+            # First update has exactly the same incoming gradient in all arms.
             # Confirm that the staged pulse changed the actual full-precision weights.
             update_norm = torch.linalg.vector_norm(precise_weight(bank)-before).item()
             check(math.isfinite(update_norm), "Nonfinite first update")
@@ -237,10 +272,11 @@ def replay(trainer, tables, step, future, seed, log):
     return arms
 
 
-def run_probe(trainer, loader, tables, seed, print0):
+def run_probe(trainer, loader, tables, seed, print0, timing=False):
     tm = trainer.training_manager
     pending = {}
     detector = Detector()
+    pairs = TimingPairs(seed) if timing else None
 
     def log(message):
         print0(message, console=True)
@@ -251,7 +287,8 @@ def run_probe(trainer, loader, tables, seed, print0):
             pending[step] = loader.next_step(stage.batch_size // loader.microbatch_tokens, stage.train_max_seq_len)
         return pending[step]
 
-    log(f"RTX_PULSE_REPLAY seed={seed} layer=10 matrix=6 duration=2 horizon={HORIZON} validation=off")
+    suffix = " mode=timing scale=0.75" if timing else ""
+    log(f"RTX_PULSE_REPLAY seed={seed} layer=10 matrix=6 duration=2 horizon={HORIZON} validation=off{suffix}")
     for step in range(WINDOWS[-1][1]-1):
         t = step+1
         tm.advance_schedule(step)
@@ -259,14 +296,22 @@ def run_probe(trainer, loader, tables, seed, print0):
         del pending[step]
         loss = trainer.accumulate_step(step, batches)
         hit = detector.observe(t, released(trainer))
-        if hit or t in (4, 386):
+        if timing:
+            selected = pairs.select(t, detector.history)
+            hit = selected == "reversal"
+            take = selected is not None
+        else:
+            take = hit or t == 386
+        if take or t == 4:
             # Hold exactly the same Batch objects, including CPU targets, for every replay.
             # The loader advances once. Pending batches feed the unchanged continuation too.
             horizon = 2 if t == 4 else HORIZON
             future = [get_batches(s) for s in range(step+1, step+horizon+1)]
-            arms = replay(trainer, tables, step, future, seed, log)
-            row = dict(seed=seed, t=t, reversal=hit, fixed=t==386, history=list(detector.history),
+            arms = replay(trainer, tables, step, future, seed, log, timing=timing)
+            row = dict(seed=seed, t=t, reversal=hit, fixed=not timing and t==386, history=list(detector.history),
                        trigger_loss=float(loss.detach())/tm.schedule.lookup(step)[0].batch_size, arms=arms)
+            if timing:
+                row["condition"] = selected if t != 4 else "smoke"
             log("REPLAY_DATA " + json.dumps(row, allow_nan=False))
             if t == 4:
                 log(f"REPLAY_SMOKE seed={seed} restore=exact rates=pass")
@@ -274,7 +319,12 @@ def run_probe(trainer, loader, tables, seed, print0):
         trainer.finish_step(step, tables)
         if t % 25 == 0:
             log(f"REPLAY_PROGRESS seed={seed} step={t}/657")
-        if WINDOWS[-1][0] in detector.hits:
+        if timing and len(pairs.selected[WINDOWS[-1][0]]) == 2:
             break
+        if not timing and WINDOWS[-1][0] in detector.hits:
+            break
+    if timing:
+        log(f"REPLAY_DONE seed={seed} pairs={','.join(pairs.starts())} mode=timing")
+        return
     starts = [detector.hits.get(first, 0) for first, _ in WINDOWS]
     log(f"REPLAY_DONE seed={seed} starts={','.join(map(str,starts))} fixed=386")

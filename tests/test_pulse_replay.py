@@ -106,12 +106,12 @@ class Fixture:
         return loss
 
 
-def simulate(seed):
+def simulate(seed, timing=False):
     f = Fixture()
     counter = iter(range(1000))
     loader = NS(microbatch_tokens=1, next_step=lambda *args: [next(counter)])
     lines = ["RTX_MOE pr=422 experts=8 hidden=1024 topk=1"]
-    pr.run_probe(f, loader, None, seed, lambda msg, console: lines.append(msg))
+    pr.run_probe(f, loader, None, seed, lambda msg, console: lines.append(msg), timing=timing)
     return f, lines
 
 
@@ -242,21 +242,85 @@ class ReplayTests(unittest.TestCase):
             runner.validate(records[1],1003)
 
     def test_launch_bundle(self):
-        logs = [simulate(seed)[1] for seed in runner.SEEDS]
+        self.launch_bundle(False)
+
+    def test_timing_bundle(self):
+        # Alternate strong and weak four-sample windows. Keep the actual checkpoint machinery.
+        original = pr.Detector.observe
+        def alternate(detector, t, grad):
+            for first, last in pr.WINDOWS:
+                if first-1 <= t < last:
+                    phase = (t-first+1)//20
+                    if (phase%2 == 0) != (current_seed%2 == 1):
+                        grad = grad.abs()
+            return original(detector, t, grad)
+        logs = []
+        with patch.object(pr.Detector, "observe", alternate):
+            for current_seed in runner.TIMING_SEEDS:
+                f, lines = simulate(current_seed, True)
+                self.assertEqual(f.sampled.builder.sweep_offset,632)
+                logs.append(lines)
+        self.launch_bundle(True,logs)
+
+    def launch_bundle(self, timing, logs=None):
+        if logs is None:
+            logs = [simulate(seed)[1] for seed in runner.SEEDS]
         def fake_process(*args, **kwargs):
-            self.assertEqual(kwargs["env"]["RTX_PULSE_REPLAY"],"1")
+            self.assertEqual(kwargs["env"]["RTX_PULSE_REPLAY"],"timing" if timing else "1")
             return contextlib.nullcontext(NS(stdout=io.StringIO("\n".join(logs.pop(0))), wait=lambda:0))
         with tempfile.TemporaryDirectory() as tmp, patch.object(runner,"ROOT",Path(tmp)), \
                 patch.object(runner.subprocess,"check_output",side_effect=[
                     "experiment/pulse-replay","","sha",runner.BASE,"sha","","sha",""]), \
                 patch.object(runner.subprocess,"Popen",fake_process), patch.object(runner.subprocess,"run") as smoke:
-            runner.main()
+            runner.main(timing)
             self.assertNotIn("RTX_PULSE_REPLAY",smoke.call_args.kwargs["env"])
             with ZipFile(next(Path(tmp).glob("logs/*.zip"))) as z:
                 self.assertIsNone(z.testzip())
                 self.assertEqual(len(z.namelist()),3)
                 stats = json.loads(z.read("summary.json"))
-                self.assertEqual(stats["reversal"]["8"]["means"]["control_gap"],0)
+                if timing:
+                    self.assertEqual(stats["pair_counts"],[3,3])
+                    self.assertEqual(stats["8"]["means"]["reversal_gap"],0)
+                    for seed in runner.TIMING_SEEDS:
+                        r = json.loads(z.read(f"seed-{seed}.json"))
+                        self.assertEqual(len(r["checkpoints"]),7)
+                        self.assertEqual(set(r["checkpoints"][1]["arms"]),{"control_a","control_b","deep"})
+                        self.assertEqual(r["checkpoints"][1]["reversal"],bool(seed%2))
+                        self.assertFalse(any(x["fixed"] for x in r["checkpoints"]))
+                else:
+                    self.assertEqual(stats["reversal"]["8"]["means"]["control_gap"],0)
+
+    def test_timing_selection(self):
+        policy = pr.TimingPairs(1005)
+        choice = lambda t, cos, share=.65, valid=1: policy.select(t, [(cos,share,valid)]*4)
+        for args in [(363,-1),(364,-.8),(365,-.9,.55),(366,-.81,.56,0),(367,-.6)]:
+            self.assertIsNone(choice(*args))
+        self.assertEqual(choice(368,-.81),"reversal")
+        for t in (384,385,387,389):
+            self.assertIsNone(choice(t,-.5))
+        self.assertEqual(choice(392,-.6),"outside")
+        self.assertIsNone(choice(396,-.6))
+        self.assertIsNone(choice(528,0))
+        self.assertEqual(choice(529,0),"outside")
+        self.assertEqual(choice(549,-1),"reversal")
+        self.assertIsNone(choice(658,-1))
+        self.assertEqual(policy.starts(),["368/392","549/529","0/0"])
+        for bad in (380,385):
+            with self.assertRaises(RuntimeError):
+                runner.timing_pairs([{},dict(t=364,condition="reversal"),dict(t=bad,condition="outside")],1005)
+
+    def test_timing_missing_pair_and_seed_weighting(self):
+        def row(t,x):
+            return dict(t=t,deltas={h:dict(deep=x,control_gap=.01) for h in ("4","8","9-16","16")})
+        a = dict(seed=1005,starts=[dict(reversal=364,outside=384),dict(outside=536),{}],
+                 checkpoints=[row(364,-.3),row(384,-.1),row(536,200.)])
+        b = dict(seed=1006,starts=[dict(outside=364,reversal=384),dict(outside=521,reversal=541),{}],
+                 checkpoints=[row(364,-.1),row(384,-.1),row(521,-.1),row(541,-.1)])
+        out = runner.timing_summary([a,b])
+        self.assertEqual(out["pair_counts"],[1,2])
+        self.assertAlmostEqual(out["8"]["means"]["difference"],-.1)
+        b["starts"] = [{},{},{}]
+        self.assertNotIn("8",runner.timing_summary([a,b]))
 
     def test_guardrails(self):
         with patch.dict(os.environ, {"RTX_MAX_STEPS":"10","NUM_SCHEDULED_ITERATIONS":"20","RTX_PULSE_REPLAY":"1"}):

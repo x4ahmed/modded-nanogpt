@@ -1,5 +1,55 @@
 # Same-state pulse replay on the single-GPU #422 port
 
+## Timing follow-up (pending)
+
+Run `python -u tools/run_pulse_replay.py --timing` on this branch for
+fresh seeds 1005 and 1006. The original command stays available. This
+diagnostic asks whether the identical 25% dip helps more during a strong
+reversal than outside the trigger. Keep the two-update layer 10 pulse,
+the original schedule, two no-pulse controls, and the 16-batch horizon.
+The early smoke is excluded. No parameter change persists on the trunk.
+
+Use the same three 50-update windows. In each, take one strong reversal
+(four-step mean cosine below −0.80 and share above 55%) and one weaker
+or absent reversal (cosine at least −0.60, any share). Both require four
+valid observations. Skip intermediate cases. This tests the combined
+rule. The gradient share can differ between conditions. Prefer a strong
+reversal first on seed 1005 and the other condition first on 1006 for
+the first eight eligible start positions. After that take either.
+Use the first opposite case at least 20 updates later with matching
+step modulo four. This separates the four-step histories and follow-ups
+and matches Adam and sparse-table cadence. Keep all misses visible.
+
+Primary measure is the next-eight loss change versus duplicate controls
+at a reversal minus the same change at its matched comparison. Negative
+favors triggering. Average complete pairs within seed, then weight seeds
+equally. Also report 1–4, 9–16 and 1–16. If either seed has no complete
+pair, the result is inconclusive. Look for agreement across seeds and
+compare to control variation before testing full training. Verify threshold
+boundaries, spacing, misses, rates and summary signs with local tests.
+
+```bash
+source ~/venvs/nanogpt/bin/activate &&
+cd ~/speed-run/modded-nanogpt &&
+git fetch origin &&
+git switch experiment/pulse-replay &&
+git pull --ff-only &&
+mkdir -p logs &&
+set -o pipefail &&
+python -u tools/run_pulse_replay.py --timing 2>&1 | tee "logs/pulse-timing-$(date -u +%Y%m%dT%H%M%SZ).txt"
+```
+
+Read TIMING_PAIR and TIMING_MISS for coverage, TIMING_SUMMARY for the
+loss contrast and REPLAY_BUNDLE for the pulse-timing ZIP. For batches=8
+look for a negative reversal delta and a negative difference on both
+seeds, with effects larger than duplicate control variation.
+
+67 tests passed locally including simulated timing and original launches.
+On the archived 999/1000 pilot traces the two order preferences produced
+11 complete pairs in 12 window checks. This only tests sampling coverage.
+
+## Original checkpoint experiment
+
 **Status (2026-12-25)** Complete. The 25% reduction beat both controls
 over the next eight batches at all six reversals. The mean advantage
 nearly disappeared over batches 9–16. Only two training trajectories
