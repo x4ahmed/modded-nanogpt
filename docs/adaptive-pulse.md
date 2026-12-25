@@ -138,11 +138,13 @@ Run on the allocated RTX 5090 from the experiment checkout.
 bash tools/run_adaptive_pulse.sh --sweep
 ```
 
-Batch `20261225T132159724910Z`. Expected code bdb18b8 against #422
-f369135 based on the launcher. Source is the pasted console summary.
-The ZIP is needed to verify the exact commits, individual traces and
-absolute results for seed 1002. Seed 1001 stock ran at 3.294776 in
-707.711 s and adaptive at 3.294648 in 714.616 s.
+Batch `20261225T132159724910Z`. The user-provided ZIP confirms bdb18b8
+against #422 f369135. All 18 reports of W&B imports indicate success.
+
+| Seed | Stock loss / s | Adaptive loss / s | Fixed loss / s | Observe loss / s |
+|---|---|---|---|---|
+| 1001 | 3.294776 / 707.711 | 3.294648 / 714.616 | 3.294362 / 718.787 | 3.294578 / 717.029 |
+| 1002 | 3.298429 / 705.400 | 3.297863 / 718.611 | 3.297320 / 719.441 | 3.298064 / 708.014 |
 
 Each cell is the run minus its own seed's fresh stock control.
 Loss is in millinats (0.001 loss). Times are percentage changes.
@@ -168,9 +170,50 @@ Means follow PULSE_SWEEP. SD is the sample deviation of printed deltas.
   variation. The fixed implementation still computed the detector.
 - Repeat beat random3 by 0.463 and 0.853 mnat but trailed observe by
   0.109 mnat on average. Random3 lost to stock twice.
-- Inspect the first four gradient observations and pre-pulse losses in
-  `pulse-sweep-20261225T132159724910Z.zip`. On seed 1002, adaptive,
-  deep and repeat first fired on 364, 380 and 367 despite identical
-  eligibility rules. Differences arise before dose can explain them.
-  Check threshold margins and the next 4/8/16 losses against observe
-  before deciding whether a fixed pulse without detection deserves testing.
+
+### Trace audit
+
+Run `python tools/audit_pulse_sweep.py logs/pulse-sweep-20261225T132159724910Z.zip`.
+SHA256 `9ab842cf24ccfad2b656209169c26c4cc1e0ff2fb283574de31f1b1e426270b7`.
+All 28 windows passed. Replaying the four-step rule and seeded controls
+reproduced every start. Recorded rates for 22 pulses matched their intended
+scales on both updates and recovered on the third.
+
+At 364 on seed 1002, the four-step cosine and share were −0.916 and
+77.4% for adaptive, −0.716 and 59.0% for deep, −0.455 and 47.6% for repeat.
+Deep missed the cosine threshold. Repeat missed both. Their first starts
+were 364, 380 and 367 respectively. Differences were present at the first
+logged loss on update 360, before any pulse. The cause is unresolved.
+
+Training loss differences in millinats on aligned updates appear below.
+The trigger batch is computed before its optimizer update. Pre averages
+the four batches through that batch. Post averages begin one batch later.
+Change is next 8 minus pre. A negative change favors the first arm.
+
+| Comparison | Seed | Start | Pre | Next 4 | Next 8 | Next 16 | Change |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Adaptive − random | 1001 | 364 | −3.131 | −3.900 | −3.000 | −3.929 | +0.131 |
+| Adaptive − random | 1002 | 364 | +0.767 | +0.441 | −0.808 | −0.241 | −1.575 |
+| Adaptive − observe | 1001 | 364 | −9.161 | −3.490 | −3.753 | −3.673 | +5.408 |
+| Adaptive − observe | 1002 | 364 | +4.349 | −0.163 | +0.845 | +0.674 | −3.504 |
+| Fixed − observe | 1001 | 386 | −1.665 | −3.315 | −3.475 | −0.289 | −1.810 |
+| Fixed − observe | 1002 | 386 | +1.746 | +1.730 | −1.653 | −1.715 | −3.399 |
+
+- Adaptive already led random on 1001. Random fired at 367 inside
+  the comparison period on that seed. The two random modes received the
+  same first pulse on each seed, yet their next-eight training losses
+  differed by −3.293 and +5.723 mnat before any further pulses.
+- For fixed versus observe, repeat the change calculation with hypothetical
+  starts 364–378, before either arm changed rate. These 15 overlapping
+  windows span −2.743 to +2.960 and −3.981 to +4.150 mnat respectively.
+  Both observed changes fall inside these ranges. This is a scale check,
+  not a significance test. At updates 403–426 fixed averaged +1.073 and
+  +0.591 mnat worse than observe despite slightly better final validation.
+- The adaptive run's next-eight mean gradient cosine was more negative
+  than observe on both seeds (−0.664 vs −0.595 and −0.742 vs −0.658).
+  There is no consistent evidence of weaker reversals or faster progress.
+- Before more full runs, replay the same model, optimizer, RNG, data and
+  schedule state just before intervention on identical batches. Compare
+  duplicate no-pulse replays first to measure residual variation, then
+  compare 0.90× against 1.00× for two updates across several checkpoints.
+  The ZIP contains summaries only. This test needs a fresh checkpoint.
