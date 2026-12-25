@@ -1,5 +1,9 @@
 # Tall expert ANVIL on the original 8 x 1024 model
 
+**Status (2026-12-25)** The t128 kernel was fastest on RTX 5090. The
+profile projects 0.662 s saved per run. Full-run savings varied widely.
+Measure the native H100 shape before budgeting a full training pair.
+
 ## Acceptance criteria
 
 Branch directly from pr422-moe-baseline f369135. Both arms use the original
@@ -58,3 +62,35 @@ interval difference for diagnosis only. Keep the unadjusted total for
 decisions. MOE_RANGE shows where differences accumulate. MOE_DRIFT compares
 the same settings across batches by seed and is only a noise diagnostic.
 The recorded step times are approximate wall times, not GPU kernel events.
+
+## RTX 5090 result (2026-12-25)
+
+The batch above used fresh #422 port controls (f369135) and stock
+accumulation in both arms. Candidate db98a98 is inferred from the launch
+branch because the excerpt omits commit lines. Seed 999 ran control first.
+Seed 1000 ran candidate first.
+
+| Seed | Baseline loss / s | Candidate loss / s | Loss delta | Time delta |
+| --- | --- | --- | --- | --- |
+| 999 | 3.297347 / 707.816 | 3.297587 / 706.460 | +0.000240 | −1.356 s (−0.192%) |
+| 1000 | 3.295392 / 715.290 | 3.295921 / 701.053 | +0.000529 | −14.237 s (−1.990%) |
+| Mean ± sample SD | | | +0.0003845 ± 0.0002044 | −7.7965 ± 9.108 s (−1.091 ± 1.272%) |
+
+Paired SE and t were 0.0001445 and +2.66 for loss, 6.441 s and −1.21
+for time, 0.899 percentage points and −1.21 for relative time. Two pairs
+give only one degree of freedom. The runner reported +0.000385 and −7.796 s.
+
+- Four modes matched stock over two synthetic updates on 80 matrices.
+  Median times in µs were stock 8797.89, t64 8488.06, t128 8159.42,
+  t64k128 8539.62 and p128 8604.85. The independent recheck saved
+  630.86 µs per update (8810.06 to 8179.20), about 0.093% of training.
+- t128 won 24/42 and 40/42 windows. Omitting the largest difference
+  left 0.913 and 13.004 s saved. The seed 1000 control ran 6.828 s
+  slower than the same setup in the fusion batch, including 1.121 s in
+  steps 701–725. Seed 999 drift was +0.301 s. Keep the paired totals.
+- On fused 16 x 768 the earlier t128 test won 38/42 and 41/42 windows,
+  but the unchanged model also varied by 16.966 and 6.479 s across batches.
+  Sustained timing drift can affect many windows together.
+- The result misses the 2% target. The two independent treatments cannot
+  be added. Compare stock #422 and t128 at 10 matrices per H100 rank,
+  including exactness and full optimizer timing, before a training pool.
