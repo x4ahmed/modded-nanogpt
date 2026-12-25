@@ -1,5 +1,10 @@
 # Same-state pulse replay on the single-GPU #422 port
 
+**Status (2026-12-25)** Complete. The 25% reduction beat both controls
+over the next eight batches at all six reversals. The mean advantage
+nearly disappeared over batches 9–16. Only two training trajectories
+were sampled. Final validation and speed remain untested.
+
 ## Plan and acceptance criteria
 
 Branch directly from pr422-moe-baseline f369135. RTX_PULSE_REPLAY defaults
@@ -77,10 +82,68 @@ REPLAY_BUNDLE gives the ZIP path. No W&B upload.
 The 64 local tests passed, including a small synthetic CPU and CUDA
 optimizer, real bank scalar staging for 16×2816×768 synthetic CUDA
 gradients, schedule and data checks, and a simulated two-seed launcher.
-The full compiled #422 optimizer and memory footprint require the 5090.
+The rerun exercised the full compiled #422 optimizer on a 5090.
 
 The first RTX attempt (20261225T181357Z, seed 1003) finished warmup
 but stopped before update 1. Replay omitted num_buckets when building
 the prefix table. Both paths now use the same single-bucket initializer.
 The regression reproduced the original TypeError and checks the model
-and sampler tables on a small vocabulary. Rerun the whole launcher.
+and sampler tables on a small vocabulary.
+
+## RTX 5090 results (2026-12-25)
+
+Verified the ZIP for batch `20261225T182658Z` (aca73cf on f369135).
+SHA256 `9e6e5d00dc1b86350090f88bd3439c2387f5fe0ef74512e541f8c44b7e77b676`.
+Both restore smokes passed. Recomputed all saved loss summaries from
+the traces, checked rates, recovery and sampled cursors, and verified
+first-update norm ratios within 0.0001 of the intended multipliers.
+The earlier traceback is from the separate 181357Z launch.
+
+Lower is better. Units are millinats of per-token training loss, relative
+to the mean of two unmodified replays. The gap is the absolute difference
+between those controls. To beat both controls the delta must be below
+minus half the gap. This comparison is descriptive.
+
+| Seed | Trigger | Control gap | −10% | −25% | +10% |
+|---|---:|---:|---:|---:|---:|
+| 1003 | 364 | 0.2421 | −0.2252 | −0.7818 | −0.0092 |
+| 1003 | 532 | 0.0520 | −0.0679 | −0.0795 | +0.2495 |
+| 1003 | 617 | 0.0739 | −0.2172 | −0.1363 | +0.3755 |
+| 1004 | 373 | 0.0116 | −0.2100 | −0.1936 | +0.2076 |
+| 1004 | 530 | 0.1891 | −0.1871 | −0.5030 | −0.4249 |
+| 1004 | 612 | 0.2019 | +0.1163 | −0.1046 | +0.1168 |
+| Fixed 1003 | 386 | 0.0731 | −0.5937 | −0.2990 | +0.2580 |
+| Fixed 1004 | 386 | 0.2916 | −0.0324 | −0.0809 | +0.1269 |
+
+The table above covers the primary eight batches. Below, batches
+9–16 are evaluated separately to check whether the early gain lasts.
+
+| Events | Batches | Control gap | −10% | −25% | +10% |
+|---|---|---:|---:|---:|---:|
+| Reversal | 1–4 | 0.0976 | −0.1053 | −0.3277 | +0.1491 |
+| Reversal | 1–8 | 0.1284 | −0.1319 | −0.2998 | +0.0859 |
+| Reversal | 9–16 | 0.2548 | −0.0870 | −0.0053 | +0.2003 |
+| Reversal | 1–16 | 0.1778 | −0.1094 | −0.1525 | +0.1431 |
+| Fixed | 1–4 | 0.1746 | −0.3641 | −0.3237 | +0.0267 |
+| Fixed | 1–8 | 0.1823 | −0.3131 | −0.1900 | +0.1924 |
+| Fixed | 9–16 | 0.2148 | −0.3498 | +1.3604 | −0.4521 |
+| Fixed | 1–16 | 0.1986 | −0.3314 | +0.5852 | −0.1298 |
+
+- The 25% dip averaged −0.3325 and −0.2671 mnat for the two seeds
+  over batches 1–8. It beat both controls six times, with five gains
+  larger than the entire control gap. Mean gradient cosine moved from
+  −0.6263 to −0.5588. It was less negative at all six events.
+- Over batches 9–16 the seed means were +0.3689 and −0.3795 mnat.
+  Their near-zero average hides disagreement. The change in mean
+  cosine also reversed direction. The 16-batch cumulative gain includes
+  the initial eight batches.
+- Fixed 0.90× beat both controls over 16 batches on each seed (−0.3387
+  and −0.3241 mnat). At 386 the four-step cosine was −0.7034 for 1003
+  and −0.9190 for 1004. The second qualified as a reversal and its
+  replay overlaps the end of the earlier 373 window. This comparison
+  cannot isolate the value of the trigger.
+- Recommended next diagnostic on fresh seeds: compare identical two-update
+  dips at qualifying reversals and nearby non-qualifying points in the
+  same stage, with separate duplicate controls and non-overlapping
+  follow-up periods. Test whether the trigger adds value before investing
+  in longer training or a controller.
