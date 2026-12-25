@@ -665,13 +665,20 @@ class TrainerWiringTests(unittest.TestCase):
     def step_body(self):
         tree = ast.parse(TRAINER)
         trainer = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Trainer")
-        return ast.unparse(next(m for m in trainer.body if isinstance(m, ast.FunctionDef) and m.name == "train_step"))
+        methods = {m.name: m for m in trainer.body if isinstance(m, ast.FunctionDef)}
+        self.assertEqual([ast.unparse(stmt) for stmt in methods["train_step"].body[1:]], [
+            "loss_sum = self.accumulate_step(step, batches)",
+            "self.finish_step(step, tables)",
+            "return loss_sum",
+        ])
+        return ast.unparse(methods["accumulate_step"]) + "\n" + ast.unparse(methods["finish_step"])
 
     def test_train_step_order(self):
         body = self.step_body()
         order = ["sampled_head.STEP_ROWS = tm.schedule.lookup(step)[0].batch_size // rtx.VIRTUAL_WORLD",
                  "build_training_window_masks(", "short_window.enter_backward()", "loss.backward()",
-                 "self.grads.collect()", "tm.step_optimizers(", "self.uncompiled.quantize_attn_fp8()",
+                 "self.grads.collect()", "self.grads.release(do_adam)", "def finish_step(", "tm.step_optimizers(",
+                 "self.uncompiled.quantize_attn_fp8()",
                  "self.uncompiled.build_moe_cols()", "self.uncompiled.quantize_mlp_fp8(refresh_lm=do_adam)"]
         positions = [body.find(item) for item in order]
         self.assertTrue(all(p >= 0 for p in positions), dict(zip(order, positions)))

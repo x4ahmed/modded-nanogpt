@@ -112,6 +112,11 @@ class Trainer:
     def train_step(self, step: int, batches, tables: LocalTables) -> torch.Tensor:
         """One optimizer step over the step's microbatches; returns the summed training loss (device).
         `tables` decides whether this step is an update event of the n-gram table and value_embeds."""
+        loss_sum = self.accumulate_step(step, batches)
+        self.finish_step(step, tables)
+        return loss_sum
+
+    def accumulate_step(self, step, batches):
         tm, model = self.training_manager, self.model
         do_adam = tm.is_adam_step(step)
         windows = tm.get_forward_args()
@@ -136,6 +141,11 @@ class Trainer:
             self.grads.collect()
             loss_sum += loss.detach()
         self.grads.release(do_adam)
+        return loss_sum
+
+    def finish_step(self, step, tables):
+        tm = self.training_manager
+        do_adam = tm.is_adam_step(step)
         deferred = tm.step_optimizers(step, tables, frozenset())
         assert not deferred
         # The record refreshes the fp8 weight caches right before the next forward (deferred_gathers.py);
@@ -145,7 +155,6 @@ class Trainer:
         self.uncompiled.quantize_attn_fp8()
         self.uncompiled.build_moe_cols()
         self.uncompiled.quantize_mlp_fp8(refresh_lm=do_adam)
-        return loss_sum
 
 
 def main():
@@ -326,6 +335,24 @@ def main():
     ########################################
     loader = MicrobatchLoader(args.train_files, mb_tokens, staging)
     tables = LocalTables(ngram, value_embeds, is_update_step)
+    if rtx.PULSE_REPLAY:
+        from track_1_short.model.gpt import MLP_SLOT_OF_LAYER
+        from track_1_short.portable.pulse_replay import run_probe
+        if (not full_run or schedule.total_steps != 1049 or optimizer.world_size != 1
+                or 2 * MLP_SLOT_OF_LAYER[10] != 6 or args.train_seed is None
+                or optimizer.banks["mlp_bank"].grad.shape != (16, 2816, 768)):
+            raise RuntimeError("Pulse replay requires seeded, single-GPU #422 with its original schedule")
+        model.prefix_table.copy_(build_prefix_table_bucket(model.vocab_size, bucket=0))
+        sampled.set_prefix_table(model.prefix_table.cpu().numpy())
+        run_probe(trainer, loader, tables, args.train_seed, print0)
+        torch.cuda.synchronize()
+        gc.enable()
+        ok = memory.verdict()
+        flush_log()
+        dist.destroy_process_group()
+        if not ok:
+            raise RuntimeError("Insufficient replay headroom")
+        return
     canon_mask_builder = BackgroundCanonicalMask(model.vocab_size, owner=True, print0=print0)
     # The mask's H2D goes out in chunks between the steps after the last intermediate validation (record #404).
     canon_upload_from = max((s for s in range(total_steps) if s % args.val_loss_every == 0),
