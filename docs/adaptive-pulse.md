@@ -1,5 +1,51 @@
 # Adaptive pulse on the #422 RTX port
 
+## One-command extended screen
+
+Keep the original adaptive, random and unchanged #422 comparison as primary.
+The extended batch uses one fresh stock control per seed, 1001 and 1002,
+in reverse orders. Each arm uses 1049 updates. All changes target only
+layer 10 matrix 6 for two updates at a time. RTX_ADAPTIVE_PULSE defaults
+to off. Additional modes are exploratory.
+
+| Mode | Effective rate | Start rule |
+| --- | --- | --- |
+| observe | unchanged | log all three windows without changing any rate |
+| fixed | 0.90× | update 386, near the middle of the eligible range |
+| deep | 0.75× | first reversal, test stronger damping |
+| boost | 1.10× | first reversal, test the opposite direction |
+| repeat | 0.90× | first reversal independently in each pilot window |
+| random3 | 0.90× | one independent uniform start per window using a private RNG |
+
+The windows are 361–410, 518–567 and 609–658. Each resets its four-sample
+history, uses the preceding gradient and allows starts from offset 3 to
+48. Misses stay in the results. Compare repeat with random3 for timing
+only when counts match. A start one step apart overlaps the other pulse.
+Check RTX_ADAPTIVE_PULSE startup, PULSE_AUDIT and exact LR recovery per
+window in synthetic tests and full runs. Compare final validation against
+stock and observe. Use aligned training losses and gradient traces around
+each event to examine short-lived effects. If an exploratory arm leads,
+confirm it separately on fresh seeds before considering a shorter schedule.
+
+Run the command below with `bash tools/run_adaptive_pulse.sh --sweep`
+in place of `bash tools/run_adaptive_pulse.sh` and use a pulse-sweep log
+name. This includes the original six runs. Run only one launcher at a time.
+The first order is stock, adaptive, random, fixed, observe, deep, boost,
+repeat, random3. The second order is its reverse. Both smoke tests and
+the synthetic checks run before the 18 full runs. Allow at least 3.6 hours
+for timed training at 720 seconds per run, plus compilation and uploads.
+
+PULSE_ARM reports starts (0 for no action) and per-seed deltas.
+PULSE_TIMING identifies misses or overlapping pulses. PULSE_SWEEP reports
+averages for each mode. PULSE_BUNDLE prints the ZIP of seed reports and
+summary. Each signal row contains cosine, squared gradient share and
+validity. Local differences use the same updates as observe, four batches
+through the trigger and the next 4, 8 and 16 batches. Observe records all
+three windows while single-pulse modes record only the first. Later
+interventions can inherit an earlier change. Timing relative to stock
+includes instrumentation. A short-lived improvement alone cannot
+establish a gain in final quality or training speed.
+
 ## Pilot design and acceptance criteria
 
 Start from pr422-moe-baseline f369135. Keep the 1,049 updates and validation

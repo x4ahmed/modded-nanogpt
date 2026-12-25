@@ -13,13 +13,13 @@ under PORTABLE and default to values sized for one 32 GB RTX 5090:
   RTX_WARMUP_MICROBATCHES  microbatches per warmup step (default 2: compiles every graph and exercises
                          the accumulation path; the warmup is untimed and its state is discarded).
   RTX_MAX_STEPS          stop after this many optimizer steps (smoke tests); the run then validates.
-  RTX_ADAPTIVE_PULSE     off (default), adaptive or random. Only affects layer 10's dense MLP input.
+  RTX_ADAPTIVE_PULSE     off (default) or a layer 10 pulse study mode. See docs/adaptive-pulse.md.
 """
 import os
 
 PORTABLE = os.environ.get("PORTABLE") == "1"
 ADAPTIVE_PULSE = os.environ.get("RTX_ADAPTIVE_PULSE", "off")
-if ADAPTIVE_PULSE not in ("off", "adaptive", "random"):
+if ADAPTIVE_PULSE not in ("off", "adaptive", "random", "fixed", "observe", "deep", "boost", "repeat", "random3"):
     raise ValueError(f"Unknown RTX_ADAPTIVE_PULSE={ADAPTIVE_PULSE}")
 
 # The record's world: gradients are averaged over 8 ranks, so a step's summed microbatch gradients

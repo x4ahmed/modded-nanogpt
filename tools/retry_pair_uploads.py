@@ -16,7 +16,7 @@ def retry(folder, dry_run=False):
         report = json.loads(path.read_text())
         if report["status"] != "complete":
             raise ValueError(f"Unfinished pair in {path}")
-        for key in ("baseline", "candidate", "random"):
+        for key in report.get("order", ("baseline", "candidate", "random")):
             if key == "random" and key not in report:
                 continue
             arm = report[key]

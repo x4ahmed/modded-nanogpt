@@ -42,13 +42,49 @@ def simulate(mode="adaptive", seed=1001, flips_from=361, device="cpu", full=Fals
     for t, actual in enumerate(torch.stack(seen).cpu(), 359):
         expected = torch.tensor([1.0 / t, 2.0 / t] * 5 + [0.] * 6)
         if t in (audit["start"], audit["start"] + 1):
-            expected[MATRIX] *= .9
+            expected[MATRIX] *= {"deep": .75, "boost": 1.1}.get(mode, .9)
         torch.testing.assert_close(actual.flatten(), expected, rtol=0, atol=0)
     assert torch.all(grad[MATRIX] == sign)
     return audit
 
 
+def series(mode, seed, device="cpu"):
+    pulse = AdaptivePulse(mode, seed, lambda bank: None, device)
+    rates = torch.empty(16, 1, 1, device=device)
+    grad = torch.zeros(16, 1, 1, device=device, dtype=torch.bfloat16)
+    bank = SimpleNamespace(label="mlp_bank", grad=grad, eff_lr=rates)
+    reports = []
+    for t in range(1, 675):
+        rates.fill_(1)
+        # Early reversal, flat middle window, last possible reversal.
+        grad[MATRIX].fill_((-1)**t if t <= 410 or t >= 654 else -1)
+        pulse(bank)
+        row = pulse.record_loss(t, torch.tensor(float(t)), 1)
+        if row:
+            reports.append(row)
+    return reports
+
+
 class PulseTests(unittest.TestCase):
+    def test_sweep_modes(self):
+        for mode, start, scale in (("fixed", 386, .9), ("deep", 364, .75), ("boost", 364, 1.1)):
+            row = simulate(mode, weak=mode == "fixed")
+            self.assertEqual(row["start"], start)
+            self.assertAlmostEqual(row["applied"][0] / row["base"][0], scale)
+            self.assertEqual(simulate(mode, weak=True)["start"], 386 if mode == "fixed" else 0)
+
+    def test_independent_windows_and_losses(self):
+        rng = random.Random(1002)
+        starts = [rng.randint(t+3, t+48) for t in (361, 518, 609)]
+        for mode, expected in (("repeat", [364, 0, 657]), ("random3", starts), ("observe", [0]*3)):
+            rows = series(mode, 1002)
+            self.assertEqual([r["start"] for r in rows], expected)
+            self.assertEqual([r["first_flag"] for r in rows], [364, 0, 657])
+            for row, first in zip(rows, (361, 518, 609)):
+                self.assertEqual(len(row["signal"]), 50)
+                self.assertEqual(row[f"loss_from_{first-1}"], list(range(first-1, first+66)))
+                self.assertEqual(row["count"], 2 if row["start"] else 0)
+
     def test_two_updates_first_and_last(self):
         for begin in (361, 386, 406):
             audit = simulate(flips_from=begin)
@@ -101,7 +137,8 @@ class PulseTests(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "no CUDA runtime")
     def test_full_size_staged_cuda(self):
-        for mode, start in (("adaptive", 364), ("random", 367)):
+        for mode, start in (("adaptive", 364), ("random", 367), ("fixed", 386), ("deep", 364),
+                            ("boost", 364), ("observe", 0), ("repeat", 364), ("random3", 367)):
             audit = simulate(mode, device="cuda", full=True)
             self.assertEqual(audit["start"], start)
-            print(f"PULSE_CHECK mode={mode} start={start} duration=2 recovery=yes other_slots=unchanged")
+            print(f"PULSE_CHECK mode={mode} start={start} duration={audit['count']} recovery=yes other_slots=unchanged")

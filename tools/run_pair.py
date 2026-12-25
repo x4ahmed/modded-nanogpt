@@ -5,6 +5,7 @@ is the pinned pr422-moe-baseline commit, the full run is 981 + 48 + 20 = 1049 up
 
 --pulse-control adds one random-timing arm per seed. The two comparisons share the fresh control.
 The reversed order is random, adaptive, baseline. The separate PULSE_SUMMARY compares both controls.
+--pulse-sweep adds six exploratory arms to each triplet. Keep the primary screen unchanged.
 
 Start on a clean checkout of a branch that descends from the pinned pr422-moe-baseline. For each
 seed, arms use the same frozen settings and --alternate-order reverses every second pair; time and
@@ -31,6 +32,7 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import re
 import shlex
 import subprocess
@@ -46,6 +48,12 @@ SCHEDULED = "NUM_SCHEDULED_ITERATIONS"
 GATES = (("tests/check_rtx5090.py", "--seed", "{seed}"),)
 UPLOADER = "tools/upload_wandb.py"
 LABEL = re.compile(r"[a-z0-9][a-z0-9.-]*")
+EXTRAS = ("fixed", "observe", "deep", "boost", "repeat", "random3")
+MULTI = ("observe", "repeat", "random3")
+
+
+def pulse_scale(mode):
+    return {"boost": 1.10, "deep": .75, "observe": 1.}.get(mode, .90)
 
 
 def pair_names(label, seed):
@@ -151,28 +159,45 @@ def read_pulse(lines, mode, seed):
     rows = [json.loads(line.removeprefix("PULSE_AUDIT ")) for line in lines if line.startswith("PULSE_AUDIT ")]
     if mode == "off" and not rows:
         return None
-    if mode not in ("random", "adaptive") or len(rows) != 1:
-        raise RuntimeError(f"Expected a single audited pulse window for {mode}")
-    a = rows[0]
-    if len(a["loss_from_360"]) != 67 or not all(map(math.isfinite, a["loss_from_360"])):
+    windows = (361, 518, 609) if mode in MULTI else (361,)
+    if mode not in ("random", "adaptive", *EXTRAS) or len(rows) != len(windows):
+        raise RuntimeError(f"Expected {len(windows)} audited pulse windows for {mode}")
+    rng = random.Random(seed)
+    for a, first in zip(rows, windows):
+        validate_window(a, mode, first, rng)
+    if len(rows) > 1:
+        rows[0]["later"] = rows[1:]
+    return rows[0]
+
+
+def validate_window(a, mode, first, rng):
+    losses = a.get(f"loss_from_{first - 1}", [])
+    if len(losses) != 67 or not all(map(math.isfinite, losses)):
         raise RuntimeError("Missing or non-finite local pulse losses")
+    if a.get("first", 361) != first:
+        raise RuntimeError("Unexpected pulse window order")
     start = a["start"]
     if a["mode"] != mode or a["matrix"] != 6 or not a["recovery"]:
         raise RuntimeError(f"Wrong pulse target or recovery: {a}")
-    if mode == "adaptive":
+    if mode in ("adaptive", "repeat", "deep", "boost"):
         if start != a["first_flag"] or bool(start) != bool(a["flags"]):
             raise RuntimeError(f"Pulse missed its first eligible window: {a}")
         if start and not (a["cosine"] < -0.8 and a["share"] > 0.55):
             raise RuntimeError(f"Invalid reversal trigger: {a}")
-    else:
-        import random
-        if start != random.Random(seed).randint(364, 409):
-            raise RuntimeError(f"Random pulse start mismatch: {a}")
+    elif mode == "observe":
+        if start or a["count"]:
+            raise RuntimeError("Unexpected pulse in logging control")
+    elif mode == "fixed":
+        if start != 386:
+            raise RuntimeError("Fixed pulse start mismatch")
+    elif start != rng.randint(first + 3, first + 48):
+        raise RuntimeError(f"Random pulse start mismatch: {a}")
     if start == 0 and a["count"] == 0:
         return a
-    if not (364 <= start <= 409 and a["count"] == 2):
+    if not (first + 3 <= start <= first + 48 and a["count"] == 2):
         raise RuntimeError(f"Pulse outside target interval: {a}")
-    for lr, actual, scale in zip(a["base"], a["applied"], (0.9, 0.9, 1.0), strict=True):
+    rate = pulse_scale(mode)
+    for lr, actual, scale in zip(a["base"], a["applied"], (rate, rate, 1.0), strict=True):
         if not (math.isfinite(lr) and lr > 0 and math.isclose(actual, lr * scale, rel_tol=2e-7)):
             raise RuntimeError(f"Incorrect effective learning rate: {a}")
     return a
@@ -192,7 +217,8 @@ def proof_lines(env):
     lines = [f"RTX_MOE pr=422 experts={s['moe_experts']} hidden={s['moe_hidden']} topk=1"]
     mode = env.get("RTX_ADAPTIVE_PULSE", "off")
     if mode != "off":
-        lines.append(f"RTX_ADAPTIVE_PULSE mode={mode} layer=10 matrix=6 scale=0.90 duration=2 window=361-410")
+        windows = "361-410,518-567,609-658" if mode in MULTI else "361-410"
+        lines.append(f"RTX_ADAPTIVE_PULSE mode={mode} layer=10 matrix=6 scale={pulse_scale(mode):.2f} duration=2 window={windows}")
     if s["moe_shared"]:
         lines.append(f"RTX_MOE_SHARED hidden={s['moe_shared']} layers=1,3,5,6")
     if s["moe_aux_end"] is not None:
@@ -214,12 +240,69 @@ def paired_deltas(baseline, candidate):
                 time_change_percent=100 * (candidate["training_seconds"] / baseline["training_seconds"] - 1))
 
 
+def pulse_windows(arm):
+    first = arm["pulse"]
+    return [first, *first.get("later", [])]
+
+
+def sweep_result(report):
+    """Local changes vs logging-only on the same batches. Trigger batch precedes its update."""
+    control = report["observe"]
+    results = {}
+    for key in ("candidate", "random", *EXTRAS):
+        arm = report[key]
+        mode = arm["pulse"]["mode"]
+        rows = pulse_windows(arm)
+        starts = [row["start"] for row in rows]
+        local = []
+        for row, ref in zip(rows, pulse_windows(control)):
+            if not row["start"]:
+                continue
+            first = row["first"]
+            i = row["start"] - first + 1
+            losses = f"loss_from_{first - 1}"
+            diff = [x - y for x, y in zip(row[losses], ref[losses], strict=True)]
+            pre = sum(diff[i-3:i+1]) / 4
+            local.append(dict(start=row["start"], pre4=pre,
+                              **{f"next{h}": sum(diff[i+1:i+1+h]) / h for h in (4, 8, 16)}))
+        stock = paired_deltas(report["baseline"], arm)
+        observed = paired_deltas(control, arm)["loss_delta"]
+        results[mode] = dict(**stock, vs_observe=observed, starts=starts, local=local)
+        print(f"PULSE_ARM seed={report['seed']} mode={mode} starts={','.join(map(str, starts))} "
+              f"vs_stock={stock['loss_delta']:+.6f} vs_observe={observed:+.6f} "
+              f"time_change={stock['time_change_percent']:+.3f}%", flush=True)
+    for left, right in (("adaptive", "random"), ("adaptive", "fixed"), ("repeat", "random3")):
+        a, b = results[left], results[right]
+        pairs = list(zip(a["starts"], b["starts"], strict=True))
+        timing = ("miss" if any(not x for x, y in pairs) else
+                  "overlap" if any(abs(x - y) < 2 for x, y in pairs) else "separate")
+        print(f"PULSE_TIMING seed={report['seed']} {left}_vs_{right} timing={timing} "
+              f"loss_delta={a['loss_delta'] - b['loss_delta']:+.6f}", flush=True)
+    return results
+
+
+def sweep_summary(completed):
+    results = {}
+    n = len(completed)
+    for mode in completed[0]["sweep"]:
+        rows = [r["sweep"][mode] for r in completed]
+        avg = {k: sum(row[k] for row in rows) / n for k in ("loss_delta", "vs_observe", "time_change_percent")}
+        wins = sum(r["loss_delta"] < 0 for r in rows)
+        fired = sum(sum(bool(s) for s in r["starts"]) for r in rows)
+        results[mode] = dict(**avg, wins=wins, pulses=fired)
+        print(f"PULSE_SWEEP mode={mode} pulses={fired} mean_vs_stock={avg['loss_delta']:+.6f} "
+              f"mean_vs_observe={avg['vs_observe']:+.6f} lower_than_stock={wins}/{n} "
+              f"time_change={avg['time_change_percent']:+.3f}%", flush=True)
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check-baseline", action="store_true", help="Smoke-test the pinned control first.")
     parser.add_argument("--seeds", nargs="+", type=int, default=[999])
     parser.add_argument("--alternate-order", action="store_true", help="Run candidate first on even-numbered pairs.")
     parser.add_argument("--pulse-control", action="store_true", help="Add an equal random pulse within each seed.")
+    parser.add_argument("--pulse-sweep", action="store_true", help="Add all six exploratory pulse modes.")
     parser.add_argument("--label", help="W&B experiment label; default: branch name without experiment/.")
     parser.add_argument("--candidate-env", action="append", default=[], metavar="KEY=VALUE",
                         help="RTX_* setting for the gates and the candidate arm only (repeatable).")
@@ -233,6 +316,8 @@ def main():
         parser.error(f"{SCHEDULED}: an integer from 1 to {FULL_SCHEDULED}")
     if len(set(args.seeds)) != len(args.seeds) or any(seed < 0 for seed in args.seeds):
         parser.error("seeds must be distinct nonnegative integers")
+    if args.pulse_sweep and not args.pulse_control:
+        parser.error("--pulse-sweep requires --pulse-control")
     if args.pulse_control and candidate_env != {"RTX_ADAPTIVE_PULSE": "adaptive"}:
         parser.error("--pulse-control needs exactly --candidate-env RTX_ADAPTIVE_PULSE=adaptive")
     experiment = git("branch", "--show-current")
@@ -266,6 +351,9 @@ def main():
         if args.pulse_control:
             order.append("random")
             names["random"] = f"{label}-random-1gpu-seed-{seed}"
+        if args.pulse_sweep:
+            order.extend(EXTRAS)
+            names.update({k: f"{label}-{k}-1gpu-seed-{seed}" for k in EXTRAS})
         if args.alternate_order and index % 2:
             order.reverse()
         report = dict(experiment=experiment, label=label, seed=seed, status="running", order=order,
@@ -276,9 +364,9 @@ def main():
             for arm in order:
                 if arm == "baseline":
                     report[arm] = run_arm(BASELINE, BASELINE_COMMIT, seed, run_env(seed))
-                elif arm == "random":
+                elif arm != "candidate":
                     report[arm] = run_arm(experiment, candidate_commit, seed,
-                                          run_env(seed) | {"RTX_ADAPTIVE_PULSE": "random"})
+                                          run_env(seed) | {"RTX_ADAPTIVE_PULSE": arm})
                 else:
                     report[arm] = run_arm(experiment, candidate_commit, seed, run_env(seed) | candidate_env)
                 path.write_text(json.dumps(report, indent=2) + "\n")
@@ -301,6 +389,8 @@ def main():
                       f"vs_stock={report['loss_delta']:+.6f} vs_random={report['vs_random']['loss_delta']:+.6f} "
                       f"next8_vs_random={report.get('local_vs_random', {}).get('8', 'NA')}",
                       flush=True)
+            if args.pulse_sweep:
+                report["sweep"] = sweep_result(report)
         except BaseException as exc:
             report.update(status="failed", error=str(exc))
             raise
@@ -336,7 +426,16 @@ def main():
         print(f"PULSE_SUMMARY distinct={distinct}/{len(completed)} lower_than_both={wins}/{len(completed)} "
               f"mean_vs_stock={summary['mean_loss_delta']:+.6f} mean_vs_random={delta:+.6f} "
               f"screen={'PASS' if passed else 'MISS'}", flush=True)
+    if args.pulse_sweep:
+        summary["sweep"] = sweep_summary(completed)
     (folder / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    if args.pulse_sweep:
+        from zipfile import ZipFile, ZIP_DEFLATED
+        bundle = ROOT / "logs" / f"pulse-sweep-{folder.name}.zip"
+        with ZipFile(bundle, "x", ZIP_DEFLATED) as out:
+            for path in sorted(folder.glob("*.json")):
+                out.write(path, path.name)
+        print(f"PULSE_BUNDLE {bundle}", flush=True)
     print(f"PAIRED_SUMMARY label={label} seeds={','.join(map(str, args.seeds))} "
           f"mean_loss_delta={summary['mean_loss_delta']:+.6f} "
           f"mean_seconds_delta={summary['mean_seconds_delta']:+.3f} "

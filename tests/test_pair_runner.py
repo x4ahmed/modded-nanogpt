@@ -34,6 +34,62 @@ def fake_git(state):
 
 
 class PairedRunTests(unittest.TestCase):
+    def test_sweep_with_real_detector_and_mock_training(self):
+        from test_adaptive_pulse import series
+        from zipfile import ZipFile
+        state = {"branch": EXPERIMENT}
+        seen = []
+
+        def fake_run(command, **kwargs):
+            if command[0] != "bash":
+                return
+            env = kwargs["env"]
+            mode = env.get("RTX_ADAPTIVE_PULSE", "off")
+            seed = int(env["TRAIN_SEED"])
+            self.assertEqual(state["branch"], pair.BASELINE if mode == "off" else EXPERIMENT)
+            seen.append((mode, seed))
+            log = pair.proof_lines(env)
+            if mode != "off":
+                for row in series(mode, seed):
+                    if mode == "adaptive":
+                        row["loss_from_360"][5] -= 1
+                    log.append("PULSE_AUDIT " + json.dumps(row))
+            loss = 3.291 if mode == "adaptive" else 3.295
+            log.extend([f"step:1049/1049 val_loss:{loss}", f"final_val_loss={loss} training_time_ms=704000"])
+            (root / "logs" / f"arm-{seed}-{mode}.console.txt").write_text("\n".join(log))
+
+        argv = ["pair", "--check-baseline", "--alternate-order", "--seeds", "1001", "1002",
+                "--pulse-control", "--pulse-sweep", "--candidate-env", "RTX_ADAPTIVE_PULSE=adaptive"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (patch.object(pair, "ROOT", root), patch.object(pair, "git", fake_git(state)),
+                  patch.object(pair.subprocess, "run", fake_run), patch.object(pair, "upload", return_value=True) as up,
+                  patch.object(sys, "argv", argv)):
+                pair.main()
+            order = ["off", "adaptive", "random", "fixed", "observe", "deep", "boost", "repeat", "random3"]
+            self.assertEqual(seen, [(m, 1001) for m in order] + [(m, 1002) for m in reversed(order)])
+            self.assertEqual(len({call.args[1] for call in up.call_args_list}), 18)
+            self.assertEqual(state["branch"], EXPERIMENT)
+            with ZipFile(next(root.glob("logs/pulse-sweep-*.zip"))) as z:
+                self.assertIsNone(z.testzip())
+                summary = json.loads(z.read("summary.json"))
+                self.assertTrue(summary["screen_passed"])
+                self.assertEqual(summary["sweep"]["repeat"]["pulses"], 4)
+                self.assertEqual(summary["sweep"]["random3"]["pulses"], 6)
+                for seed in (1001, 1002):
+                    r = json.loads(z.read(f"seed-{seed}.json"))
+                    self.assertEqual(r["sweep"]["adaptive"]["local"][0]["next4"], -.25)
+                    self.assertEqual(r["sweep"]["repeat"]["starts"], [364, 0, 657])
+
+    def test_multi_audit_rejects_missing_or_foreign_windows(self):
+        from test_adaptive_pulse import series
+        lines = ["PULSE_AUDIT " + json.dumps(r) for r in series("random3", 1001)]
+        for bad in (lines[1:], lines[::-1], [lines[0]] * 3):
+            with self.assertRaises(RuntimeError):
+                pair.read_pulse(bad, "random3", 1001)
+        with self.assertRaises(RuntimeError):
+            pair.read_pulse(lines, "random3", 1002)
+
     def test_pulse_triplets(self):
         state = {"branch": EXPERIMENT}
         seen = []
