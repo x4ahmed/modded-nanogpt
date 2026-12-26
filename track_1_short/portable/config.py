@@ -17,6 +17,9 @@ under PORTABLE and default to values sized for one 32 GB RTX 5090:
 import os
 
 PORTABLE = os.environ.get("PORTABLE") == "1"
+if os.environ.get("RTX_CONTEXT_DEMAND", "0") not in ("0", "1"):
+    raise ValueError("RTX_CONTEXT_DEMAND must be 0 or 1")
+CONTEXT_DEMAND = PORTABLE and os.environ.get("RTX_CONTEXT_DEMAND") == "1"
 
 # The record's world: gradients are averaged over 8 ranks, so a step's summed microbatch gradients
 # are scaled by 1/8, whatever the number of microbatches.
