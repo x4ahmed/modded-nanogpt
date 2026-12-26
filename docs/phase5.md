@@ -1,6 +1,6 @@
 # Phase 5 · Architecture research
 
-**2026-12-26 · [Proposal 1 implemented](https://github.com/x4ahmed/modded-nanogpt/blob/eb17d1d/docs/context-demand.md), awaiting a paired RTX 5090 run.** Should two tokens with the
+**2026-12-26 · [All seven attention layers implemented](https://github.com/x4ahmed/modded-nanogpt/blob/3da65c6/docs/context-demand.md), awaiting a paired RTX 5090 run.** Should two tokens with the
 same amount of visible context use equally sharp attention? A familiar
 phrase and an unusual name may need different treatment. The first proposal
 lets the model learn the difference using information it already looks up.
@@ -33,7 +33,7 @@ reports perplexity of 18.49 with learned constants, 18.14 with token-specific
 control and 18.03 with further feedback. Most of the full gain over the
 backbone came from controls that worked even with constants.
 
-**Our adaptation.** At long-window layers 3 and 10, keep the visible tokens
+**Our adaptation.** At every attention layer (0, 1, 2, 3, 5, 8, 10), keep the visible tokens
 fixed. [SSMax](https://github.com/KellerJordan/modded-nanogpt/pull/409)
 already scales each query using the number of visible keys. Add a second
 term based on the token's existing signed bigram and trigram embedding.
@@ -41,14 +41,14 @@ This changes how concentrated the attention weights are. It cannot directly
 favor a nearby key over a distant one. That distinction is the main risk.
 
 - Compute one bounded score per token with a shared 768-weight projection
-  and tanh. Initialize the projection randomly and the 12 head coefficients
+  and tanh. Initialize the projection randomly and the 42 head coefficients
   to zero. Add coefficient × score inside the existing query-scale clamp.
   At initialization the model follows the original scaling rule.
 - Keep the mask, attention kernel interface and MoE routing fixed. The
   extra projection costs 768 multiply-adds per token. The main cost risk is
   reading the embedding again and reducing gradients in the backward pass.
   The port uses 1/32 of the full n-gram table, so collisions may affect transfer.
-- If it helps, compare against 12 learned constant offsets. If those work
+- If it helps, compare against 42 learned constant offsets. If those work
   equally well, the experiment gives no evidence that the n-gram signal matters.
 
 ### 2. Filter what each source token contributes
@@ -97,10 +97,10 @@ saving. Losing deep keys may also hurt retrieval. This is the riskiest option.
 
 ## First test
 
-Branch independently from `f369135`. For proposal 1, verify the disabled
-path, zero-coefficient equivalence, causal prefix invariance, gradient agreement
-and identical train/validation scaling. Confirm the coefficients move and
-the score varies across tokens. Profile both the forward and backward passes.
+Run `bash tools/run_context_demand.sh` on `experiment/context-demand-all`.
+Prioritize the loss change and record runtime for later analysis. The
+[two-layer version](https://github.com/x4ahmed/modded-nanogpt/blob/eb17d1d/docs/context-demand.md)
+remains available as an independent comparison.
 
 Run a fresh matched seed-999 pair on the same 5090 allocation, environment,
 data, schedule and full validation. Expand to seeds 1000–1003 only if
