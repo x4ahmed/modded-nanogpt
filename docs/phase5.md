@@ -1,0 +1,120 @@
+# Phase 5 · Architecture research
+
+**2026-12-26 · Research only.** Start by asking whether two tokens with the
+same amount of visible context should use equally sharp attention. A familiar
+phrase and an unusual name may need different treatment. The first proposal
+lets the model learn the difference using information it already looks up.
+All candidates below are independent hypotheses. No experiment has run.
+
+## What stays fixed
+
+The [RTX 5090 control](https://github.com/x4ahmed/modded-nanogpt/blob/f369135/docs/pr422-moe.md)
+is `pr422-moe-baseline` at `f369135`. It keeps #414's 1,049 updates,
+attention and training objective, with #422's top-1 MoE kernels and eight
+1,024-wide experts per routed layer. The five stages process about 289M
+tokens in total. [Upstream #422](https://github.com/KellerJordan/modded-nanogpt/pull/422)
+also includes H100-specific attention, projection and communication changes.
+Its 27.837 s result belongs to that full 8 × H100 stack.
+
+[Phase 4](phase4.md) included 33 matched pairs. Canon-B with reuse and
+fusion improved loss by 0.001540 but added 3.485% time across two pairs.
+Skipping the final MLP on a quarter of tokens using a MUDD gate cost 0.038601
+loss in a validation probe. The proposed n-gram predictor remained untested.
+These results favor trying a small change inside existing attention operations.
+
+## Ranked shortlist
+
+### 1. Let local context control attention sharpness
+
+[Context-Demand-Aware Control for N-gram Transformers](https://arxiv.org/pdf/2612.37972#page=9)
+uses a learned n-gram signal to control attention span, distance bias, residual
+updates and embedding recall. At 350M parameters and 20B tokens, Table 10
+reports perplexity of 18.49 with learned constants, 18.14 with token-specific
+control and 18.03 with further feedback. Most of the full gain over the
+backbone came from controls that worked even with constants.
+
+**Our adaptation.** At long-window layers 3 and 10, keep the visible tokens
+fixed. [SSMax](https://github.com/KellerJordan/modded-nanogpt/pull/409)
+already scales each query using the number of visible keys. Add a second
+term based on the token's existing signed bigram and trigram embedding.
+This changes how concentrated the attention weights are. It cannot directly
+favor a nearby key over a distant one. That distinction is the main risk.
+
+- Compute one bounded score per token with a shared 768-weight projection
+  and tanh. Initialize the projection randomly and the 12 head coefficients
+  to zero. Add coefficient × score inside the existing query-scale clamp.
+  At initialization the model follows the original scaling rule.
+- Keep the mask, attention kernel interface and MoE routing fixed. The
+  extra projection costs 768 multiply-adds per token. The main cost risk is
+  reading the embedding again and reducing gradients in the backward pass.
+  The port uses 1/32 of the full n-gram table, so collisions may affect transfer.
+- If it helps, compare against 12 learned constant offsets. If those work
+  equally well, the experiment gives no evidence that the n-gram signal matters.
+
+### 2. Filter what each source token contributes
+
+[Abstention and Noise Filtering](https://arxiv.org/pdf/2609.22005#page=5)
+reports a 0.0091 reduction in validation loss for a learned projection gate
+at 124M non-embedding parameters, averaged over three paired seeds on 1.6B
+FineWeb-Edu tokens. The gain over a model already using a sink logit was
+0.0054 when the gate was added. These numbers come from a different model
+and 48,800 AdamW updates.
+
+**Our adaptation.** On layers 1 and 8, give each head a scalar gate computed
+from its 64 projected value channels. Scale only that contextual value, then
+add the existing gated token embedding unchanged. This allows attention to
+retain token identity even when it suppresses contextual noise. The paper
+gates the whole value. [PR #117](https://github.com/KellerJordan/modded-nanogpt/pull/117)
+gated the attention output, and [#317](https://github.com/KellerJordan/modded-nanogpt/pull/317)
+reported overlap with XSA. Layer 1 still uses XSA, so check for redundancy.
+The two layers need 780 weights and biases in total. Fusing the reductions
+with the existing value addition is important for runtime.
+
+### 3. Reuse earlier keys and values to remove projection work
+
+[DepthGraft](https://arxiv.org/pdf/2611.03142#page=7) reconstructs deep
+keys and values from two earlier layers. Its evidence comes from 0.5B–16B
+models and downstream tasks. NanoGPT training speed remains an open question.
+
+**Our adaptation.** Start with one source. Layer 8 keeps its query and token
+embedding but reuses layer 1's keys and projected values before the layer 1
+token embedding is added. Both layers use six 64-wide heads for keys and
+values. Let gradients from both layers reach the shared projections.
+This removes 768 × 768 multiply-adds per token if the packed projection
+actually shrinks. That is about 1.4% of active attention and MLP projection
+work, excluding the output head, attention scores and other operations.
+The cost of keeping tensors alive and changing FP8 packing could erase the
+saving. Losing deep keys may also hurt retrieval. This is the riskiest option.
+
+## Other papers screened
+
+| Paper | Why it ranks lower |
+| --- | --- |
+| [GatedV](https://arxiv.org/abs/2611.02145) | Applying SiLU to values is a cheap alternative to the learned gate. The largest model was 26M and timing covered only the forward pass. |
+| [Invertible Query-Key Coupling](https://arxiv.org/pdf/2604.01683#page=8) | Improved QK-normalized attention at 150M, but the per-head networks added substantial training overhead. |
+| [Language Models Can Benefit from Domain-Specific Inductive Biases](https://arxiv.org/pdf/2611.03756#page=14) | The FineWeb experiments used a modified NanoGPT with a separate activation-learning phase and disabled mixed precision. |
+| [When Can Attention Heads Be Statically Defined?](https://arxiv.org/abs/2609.34650) | At 124M, replacing 25% of heads halfway through training increased perplexity by 0.77%, equivalent to about 0.0077 loss. Only the later updates accelerated. |
+
+## First test if selected
+
+Branch independently from `f369135`. For proposal 1, verify the disabled
+path, zero-coefficient equivalence, causal prefix invariance, gradient agreement
+and identical train/validation scaling. Confirm the coefficients move and
+the score varies across tokens. Profile both the forward and backward passes.
+
+Run a fresh matched seed-999 pair on the same 5090 allocation, environment,
+data, schedule and full validation. Expand to seeds 1000–1003 only if
+candidate minus control loss is below −0.002. At the 0.002 threshold,
+even 1% overhead on the published #422 run would cost 278 ms. A quality
+gain must pay for its overhead in a shorter matched-loss run. Neither a
+single seed nor a projection FLOP count establishes that.
+
+The novelty check covered 346 open and closed upstream PR titles and bodies
+through #455, the [record and rules](https://github.com/KellerJordan/modded-nanogpt#rules)
+and [local results](https://app.notion.com/p/3b70b758a24e80a48b1ad83a7b776d1b).
+No exact match surfaced for these adaptations. The search did not cover
+every diff or comment. Keep data streams and compile flags unchanged.
+For an eventual 8 × H100 claim, compare on the same hardware, count every
+run and meet mean loss ≤ 3.28 at one-sided p < 0.01. Recheck newer work
+such as [#453](https://github.com/KellerJordan/modded-nanogpt/pull/453)
+before investing in a record submission.
