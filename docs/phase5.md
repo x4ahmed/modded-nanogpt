@@ -1,7 +1,7 @@
 # Phase 5 · Architecture research
 
-**2026-12-26 · Research only.** Start by asking whether two tokens with the
-same amount of visible context should use equally sharp attention. A familiar
+**2026-12-26 · [Proposal 1 implemented](https://github.com/x4ahmed/modded-nanogpt/blob/eb17d1d/docs/context-demand.md), awaiting a paired RTX 5090 run.** Should two tokens with the
+same amount of visible context use equally sharp attention? A familiar
 phrase and an unusual name may need different treatment. The first proposal
 lets the model learn the difference using information it already looks up.
 All candidates below are independent hypotheses. No experiment has run.
@@ -95,7 +95,7 @@ saving. Losing deep keys may also hurt retrieval. This is the riskiest option.
 | [Language Models Can Benefit from Domain-Specific Inductive Biases](https://arxiv.org/pdf/2611.03756#page=14) | The FineWeb experiments used a modified NanoGPT with a separate activation-learning phase and disabled mixed precision. |
 | [When Can Attention Heads Be Statically Defined?](https://arxiv.org/abs/2609.34650) | At 124M, replacing 25% of heads halfway through training increased perplexity by 0.77%, equivalent to about 0.0077 loss. Only the later updates accelerated. |
 
-## First test if selected
+## First test
 
 Branch independently from `f369135`. For proposal 1, verify the disabled
 path, zero-coefficient equivalence, causal prefix invariance, gradient agreement
