@@ -1,6 +1,7 @@
 # Phase 5 · Context-dependent attention sharpness
 
-**2026-12-26 · Pending RTX 5090 measurement.** Independent branch
+**2026-12-26 · Seed 999 lowered loss by 0.001342 and added 2.804% time.**
+The improvement missed the threshold for additional seeds. Independent branch
 `experiment/context-demand-all` from `pr422-moe-baseline` at `f369135`.
 The original two-layer candidate remains on `experiment/context-demand` at `eb17d1d`.
 The [paper](https://arxiv.org/abs/2612.37972) controls span, locality,
@@ -30,14 +31,30 @@ or reorder their scores within a head.
   The table starts at zero so the two-update smoke gate uses a separate
   synthetic kernel check. The completion check applies to full runs only.
 
-## RTX 5090
+## RTX 5090 · All attention layers (2026-12-26)
 
-Run `bash tools/run_context_demand.sh` on the experiment branch. This checks
-both arms, then runs the frozen control and candidate with seed 999, 1,049
-updates and full validation. Compare final loss and time within the pair.
-Consider seeds 1000–1003 only for a loss change below −0.002. If successful,
-compare with constant offsets to isolate the value of the token signal.
-The reduced n-gram table on RTX may affect transfer to 8 × H100.
+Does a learned n-gram signal improve validation loss at 1,049 updates?
+
+```bash
+bash tools/run_context_demand.sh
+```
+
+### Result (2026-12-26, seed 999, candidate 3da65c6 inferred)
+
+| Seed | #422 port loss / s | All layers loss / s | Loss change | Time change |
+| --- | --- | --- | --- | --- |
+| 999 | 3.297001 / 700.580 | 3.295659 / 720.221 | −0.001342 | +19.641 s (+2.804%) |
+
+- The expansion rule required loss below 3.295001. The candidate finished
+  0.000658 above that boundary. One pair cannot establish repeatability.
+- This tests query scaling across all seven layers. It does not isolate
+  the value of the n-gram signal versus a constant per-head offset, compare
+  layer placements or test the paper's full controller.
+- The launcher pins the control to `f369135` and checks full validation and
+  activity in all seven layers. The supplied summary omitted commit hashes,
+  per-layer gains and step timings, so the cause of the slowdown is unknown.
+- The supplied `PAIR_COMPLETE` and `PAIRED_SUMMARY` refer to
+  `logs/pairs/20261226T211702474440Z/seed-999.json`, label `context-demand-all`.
 
 ## Verification on 2026-12-26
 
@@ -52,4 +69,3 @@ and compiled modes. A synthetic seven-layer test produced gradients for
 all 42 gains, the shared projection, SSMax slopes and signed n-gram lookup.
 Eager and compiled gradients differed by at most 1.11 × 10⁻⁷ in relative
 L2 norm. The 5090 launcher runs the kernel check with native FP8.
-No training speed or quality measurement is available yet.
