@@ -1,10 +1,14 @@
 # Phase 5 · Architecture research
 
-**2026-12-26 · [All seven attention layers implemented](https://github.com/x4ahmed/modded-nanogpt/blob/3da65c6/docs/context-demand.md), awaiting a paired RTX 5090 run.** Should two tokens with the
+**2026-12-26 · [All seven attention layers, seed 999](https://github.com/x4ahmed/modded-nanogpt/blob/803038f/docs/context-demand.md).**
+Loss fell by 0.001342 and time rose by 2.804%. The gain fell short of the
+0.002 threshold for more seeds.
+
+Should two tokens with the
 same amount of visible context use equally sharp attention? A familiar
 phrase and an unusual name may need different treatment. The first proposal
 lets the model learn the difference using information it already looks up.
-All candidates below are independent hypotheses. No experiment has run.
+The other proposals remain untested.
 
 ## What stays fixed
 
@@ -95,16 +99,23 @@ saving. Losing deep keys may also hurt retrieval. This is the riskiest option.
 | [Language Models Can Benefit from Domain-Specific Inductive Biases](https://arxiv.org/pdf/2611.03756#page=14) | The FineWeb experiments used a modified NanoGPT with a separate activation-learning phase and disabled mixed precision. |
 | [When Can Attention Heads Be Statically Defined?](https://arxiv.org/abs/2609.34650) | At 124M, replacing 25% of heads halfway through training increased perplexity by 0.77%, equivalent to about 0.0077 loss. Only the later updates accelerated. |
 
-## First test
+## First paired result · RTX 5090
 
-Run `bash tools/run_context_demand.sh` on `experiment/context-demand-all`.
-Prioritize the loss change and record runtime for later analysis. The
+| Experiment | Fresh #422 port loss / s | Candidate loss / s | Loss change | Time change |
+| --- | --- | --- | --- | --- |
+| N-gram control, all seven layers, seed 999 | 3.297001 / 700.580 | 3.295659 / 720.221 | −0.001342 | +19.641 s (+2.804%) |
+
+The candidate needed loss below 3.295001 to trigger seeds 1000–1003.
+One pair cannot establish a repeatable gain. The [Phase 4](phase4.md)
+Canon-B reuse and fusion test also traded lower loss for more time
+(−0.001540, +3.485% over two separate pairs). The
 [two-layer version](https://github.com/x4ahmed/modded-nanogpt/blob/eb17d1d/docs/context-demand.md)
 remains available as an independent comparison.
 
-Run a fresh matched seed-999 pair on the same 5090 allocation, environment,
-data, schedule and full validation. Expand to seeds 1000–1003 only if
-candidate minus control loss is below −0.002. At the 0.002 threshold,
+## Screening protocol
+
+Use fresh matched pairs on the same 5090 allocation, environment, data,
+schedule and full validation. At the 0.002 threshold,
 even 1% overhead on the published #422 run would cost 278 ms. A quality
 gain must pay for its overhead in a shorter matched-loss run. Neither a
 single seed nor a projection FLOP count establishes that.
