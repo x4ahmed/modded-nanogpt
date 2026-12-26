@@ -204,6 +204,10 @@ def main():
     # Every MoE kernel against torch on this card (a failing grouped GEMM moves to cuBLAS), before anything trains on them.
     assert model.moe_bank.size(1) == MOE_HIDDEN
     print0(f"RTX_MOE pr=422 experts={MOE_EXPERTS} hidden={model.moe_bank.size(1)} topk={MOE_TOPK}", console=True)
+    if rtx.CONTEXT_DEMAND:
+        params = model.demand_weight.numel() + model.demand_gain.numel()
+        layers = ",".join(map(str, model.demand_layers))
+        print0(f"RTX_CONTEXT_DEMAND layers={layers} heads={model.num_heads} params={params}", console=True)
     problem = check_moe_kernels(print0)
     assert problem is None, f"[moe] {problem}"
     print0(f"[kernels] dense G3 (Gluon) {mlp_g3._g3_ok[0]} ({mlp_g3.G3_FALLBACK_REASON}), grouped MoE G3 {moe_mlp.MOE_G3} "
@@ -374,6 +378,9 @@ def main():
                     val_loss += model(batch.inputs, batch.targets, batch.cum_seqlens, batch.ngram_ids, cfg,
                                       window_masks=masks).mean()
             val_loss /= len(val_batches)
+            if last_step and full_run and rtx.CONTEXT_DEMAND:
+                from track_1_short.portable.context_demand import check_learned_control
+                check_learned_control(uncompiled, batch, print0)
             del val_batches
             print0(f"step:{step}/{total_steps} val_loss:{val_loss.item():.6f} train_time:{training_time_ms:.0f}ms "
                    f"step_avg:{training_time_ms / max(step, 1):.2f}ms", console=True)

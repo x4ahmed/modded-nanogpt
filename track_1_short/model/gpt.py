@@ -31,6 +31,7 @@ from track_1_short.perf.kernels.mlp import (
 )
 from track_1_short.perf.kernels.ngram_embed import ngram_embedding
 from track_1_short.perf.kernels.qkv_rope import compute_ssmax_log_n
+from track_1_short.portable import context_demand
 from track_1_short.perf.kernels.value_embed import value_embed_lookup
 from track_1_short.perf.residual_fusion import rms_norm_with_head, scale, scale_add
 from track_1_short.portable import config as portable_config
@@ -209,6 +210,8 @@ class GPT(MoEMixin, nn.Module):
         self.init_mudd(num_layers, model_dim)
         self.init_mudd_gate(model_dim)
         self.init_cplm(model_dim)
+        if portable_config.CONTEXT_DEMAND:
+            context_demand.init_control(self, ATTN_LAYERS)
 
         # Auto-label parameters
         for name, param in self.named_parameters():
@@ -681,6 +684,11 @@ class GPT(MoEMixin, nn.Module):
         x0_bigram = ngram_embedding(self.ngram_cache, bigram_input_seq, self.ngram_sign_pool,
                                     self.ng_norm_map[input_seq], ngram_sink)[None]        # (1, seq, ngram_dim)
 
+        offsets = {}
+        if portable_config.CONTEXT_DEMAND:
+            offsets = dict(zip(ATTN_LAYERS, context_demand.head_offsets(
+                x0_bigram, self.demand_weight, self.demand_gain)))
+
         # Value embeddings - always computed (not precomputed)
         # Shifted .01 ... 234 structure on token value embeddings by @photomz
         # One plane per VALUE_EMBED_LAYERS entry, read at the input tokens. In plain torch:
@@ -796,6 +804,7 @@ class GPT(MoEMixin, nn.Module):
                     o_gain=post_lambdas_attn[i] if mu is None else None,
                     log_n=log_n_i,
                     ssmax_s=ssmax_s_by_layer[i],
+                    demand_offset=offsets[i] if portable_config.CONTEXT_DEMAND else None,
                     block_mask=block_masks[i],
                 )
                 qk_w, v_w, o_w = attn_weights[i]

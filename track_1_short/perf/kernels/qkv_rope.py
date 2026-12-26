@@ -77,7 +77,7 @@ def compute_ssmax_log_n(seqlens, tokens: int, cap):
 @triton.jit
 def _qk_norm_rope_forward_kernel(
     qk, factor1, factor2, out_q, out_k,
-    log_n_ptr, ssmax_s_ptr,
+    log_n_ptr, ssmax_s_ptr, offset_ptr,
     rows: tl.constexpr,
     num_heads: tl.constexpr,
     heads2: tl.constexpr,
@@ -90,6 +90,7 @@ def _qk_norm_rope_forward_kernel(
     PAIRED: tl.constexpr,
     KEY_OFFSET: tl.constexpr,
     USE_SSMAX: tl.constexpr,
+    USE_DEMAND: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
@@ -146,7 +147,10 @@ def _qk_norm_rope_forward_kernel(
         row_q_mask = (offs_m < rows) & is_q
         log_n = tl.load(log_n_ptr + token, mask=row_q_mask, other=0.0).to(tl.float32)
         s_h = tl.load(ssmax_s_ptr + logical_head, mask=row_q_mask, other=0.0).to(tl.float32)
-        tau = tl.maximum(0.25, 1.0 + s_h * log_n)
+        raw_tau = 1.0 + s_h * log_n
+        if USE_DEMAND:
+            raw_tau += tl.load(offset_ptr + logical_head * (rows // heads2) + token, mask=row_q_mask, other=0.0)
+        tau = tl.maximum(0.25, raw_tau)
         tl.store(out_q + output_ptrs, y * tau[:, None], mask=mask & is_q[:, None])
         tl.store(out_k + output_ptrs, y, mask=mask & (~is_q[:, None]))
     else:
@@ -155,7 +159,7 @@ def _qk_norm_rope_forward_kernel(
 
 
 def qk_norm_rope_forward(qk, factor1, factor2, num_heads, rotary_dim, paired, key_offset,
-                         log_n=None, ssmax_s=None, num_warps=2):
+                         log_n=None, ssmax_s=None, num_warps=2, demand_offset=None):
     """(q, k), each [tokens, heads, qk_dim] ([2 * tokens, heads / 2, qk_dim] when paired), from the
     packed [tokens, 2 * heads, qk_dim] QK projection. Dims from `rotary_dim` on are stationary (they are
     what the key offset shifts). Forward only: validation calls it directly, and the fp8 training path
@@ -166,6 +170,10 @@ def qk_norm_rope_forward(qk, factor1, factor2, num_heads, rotary_dim, paired, ke
     assert not (paired and key_offset)
     assert (log_n is None) == (ssmax_s is None), "log_n and ssmax_s must be passed together"
     use_ssmax = log_n is not None
+    if demand_offset is not None:
+        # Offsets use the original token and logical head, even when Q/K are packed as [2T, H/2, D].
+        assert use_ssmax and demand_offset.shape == (num_heads, tokens)
+        assert demand_offset.is_contiguous() and demand_offset.dtype == torch.float32
     # Shifted keys require an extra token-row load and favor smaller row tiles.
     block_m = 4 if key_offset else 8
     output_shape = (tokens * 2, num_heads // 2, qk_dim) if paired else (tokens, num_heads, qk_dim)
@@ -177,11 +185,13 @@ def qk_norm_rope_forward(qk, factor1, factor2, num_heads, rotary_dim, paired, ke
     _qk_norm_rope_forward_kernel[(triton.cdiv(rows, block_m),)](
         qk, factor1, factor2, out_q, out_k,
         log_n if use_ssmax else qk, ssmax_s if use_ssmax else qk,
+        demand_offset if demand_offset is not None else qk,
         rows=rows, num_heads=num_heads, heads2=heads2,
         qk_dim=qk_dim, rotary_dim=rotary_dim,
         stride_qkt=qk.stride(0), stride_qkh=qk.stride(1),
         factor_stride_t=factor1.stride(0), stride_out_t=out_q.stride(0),
         PAIRED=paired, KEY_OFFSET=key_offset, USE_SSMAX=use_ssmax,
+        USE_DEMAND=demand_offset is not None,
         BLOCK_M=block_m, BLOCK_D=triton.next_power_of_2(qk_dim), num_warps=num_warps,
     )
     return out_q, out_k
@@ -208,7 +218,7 @@ def _flip_adjacent_pairs(t, BLOCK_T: tl.constexpr, BLOCK_QK: tl.constexpr):
 def _qkv_norm_rope_pack_fp8_backward_kernel(
     grad_q, grad_k, grad_v, qk, factor1, factor2,
     grad_row, grad_transposed, grad_scale_ptr,
-    log_n_ptr, ssmax_s_ptr, grad_ssmax_s_ptr,
+    log_n_ptr, ssmax_s_ptr, grad_ssmax_s_ptr, offset_ptr, grad_offset_ptr,
     tokens: tl.constexpr,
     num_blocks: tl.constexpr,
     num_heads: tl.constexpr,
@@ -228,6 +238,7 @@ def _qkv_norm_rope_pack_fp8_backward_kernel(
     PAIRED: tl.constexpr,
     KEY_OFFSET: tl.constexpr,
     USE_SSMAX: tl.constexpr,
+    USE_DEMAND: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_QK: tl.constexpr,
     BLOCK_V: tl.constexpr,
@@ -302,8 +313,12 @@ def _qkv_norm_rope_pack_fp8_backward_kernel(
             dot_unscaled = tl.sum(grad_normalized * normalized, axis=1)
             correction = dot_unscaled / qk_dim
             raw_tau = 1.0 + s_h * log_n
+            if USE_DEMAND:
+                raw_tau += tl.load(offset_ptr + logical_head * tokens + token, mask=token_mask, other=0.0)
             tau = tl.maximum(0.25, raw_tau)
             d_tau = tl.where(token_mask & (raw_tau > 0.25), dot_unscaled, 0.0)
+            if USE_DEMAND:
+                tl.store(grad_offset_ptr + logical_head * tokens + token, d_tau, mask=token_mask)
             tl.store(grad_ssmax_s_ptr + logical_head * num_blocks + pid_t, tl.sum(d_tau * log_n, axis=0))
             dx = (rstd * tau)[:, None] * (grad_normalized - normalized * correction[:, None])
         else:
@@ -345,7 +360,7 @@ class PackedFP8QKVFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, qk_weight, v_weight, weight_f8, weight_f8_t, weight_scale, qkv_scale,
                 x_scale, grad_scale, factor1, factor2, num_heads, paired, key_offset, rotary_dim, x_f8, x_f8_t,
-                log_n=None, ssmax_s=None):
+                log_n=None, ssmax_s=None, demand_offset=None):
         assert (log_n is None) == (ssmax_s is None), "log_n and ssmax_s must be passed together"
         qk_dim = qk_weight.shape[0] // (2 * num_heads)
         v_dim = v_weight.shape[0] // num_heads
@@ -362,9 +377,10 @@ class PackedFP8QKVFunction(torch.autograd.Function):
             qk_flat, v_flat = qkv[:, :qk_features], qkv[:, qk_features:]
         qk = qk_flat.view(-1, 2 * num_heads, qk_dim)
         v = v_flat.view(-1, num_heads, v_dim)
-        q, k = qk_norm_rope_forward(qk, factor1, factor2, num_heads, rotary_dim, paired, key_offset, log_n, ssmax_s)
+        q, k = qk_norm_rope_forward(qk, factor1, factor2, num_heads, rotary_dim, paired, key_offset,
+                                    log_n, ssmax_s, demand_offset=demand_offset)
         ctx.save_for_backward(qk_weight, v_weight, x_f8_t, weight_f8_t, scaled_weight_scale,
-                              qkv_scale, x_scale, grad_scale, qk, factor1, factor2, log_n, ssmax_s)
+                              qkv_scale, x_scale, grad_scale, qk, factor1, factor2, log_n, ssmax_s, demand_offset)
         ctx.input_shape = x.shape
         ctx.num_heads, ctx.v_dim = num_heads, v_dim
         ctx.paired, ctx.key_offset, ctx.rotary_dim = paired, key_offset, rotary_dim
@@ -373,7 +389,7 @@ class PackedFP8QKVFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_q, grad_k, grad_v):
         (qk_weight, v_weight, x_f8_t, weight_f8_t, scaled_weight_scale, qkv_scale,
-         x_scale, grad_scale, qk, factor1, factor2, log_n, ssmax_s) = ctx.saved_tensors
+         x_scale, grad_scale, qk, factor1, factor2, log_n, ssmax_s, demand_offset) = ctx.saved_tensors
         num_heads, v_dim = ctx.num_heads, ctx.v_dim
         grad_v = grad_v.reshape(-1, num_heads, v_dim)
         tokens, heads2, qk_dim = qk.shape
@@ -391,9 +407,13 @@ class PackedFP8QKVFunction(torch.autograd.Function):
             if use_ssmax else torch.empty((1,), device=qk.device, dtype=torch.float32)
         )
         _check_bwd_factors(factor1, factor2)
+        # Never pass a saved QK tensor as a writable argument on the unaffected layers.
+        grad_offset = (torch.empty_like(demand_offset) if demand_offset is not None
+                       else torch.empty(0, device=qk.device, dtype=torch.float32))
         _qkv_norm_rope_pack_fp8_backward_kernel[(num_heads, num_blocks)](
             grad_q, grad_k, grad_v, qk, factor1, factor2, grad_f8, grad_f8_t, grad_scale,
             log_n if use_ssmax else qk, ssmax_s if use_ssmax else qk, grad_ssmax_s_buf,
+            demand_offset if demand_offset is not None else qk, grad_offset,
             tokens=tokens, num_blocks=num_blocks, num_heads=num_heads, qk_dim=qk_dim, rotary_dim=ctx.rotary_dim,
             v_dim=v_dim, qkv_dim=qkv_dim,
             stride_qkt=qk.stride(0), stride_qkh=qk.stride(1), factor_stride_t=factor1.stride(0),
@@ -401,6 +421,7 @@ class PackedFP8QKVFunction(torch.autograd.Function):
             stride_grad_k_t=grad_k.stride(0), stride_grad_k_h=grad_k.stride(1),
             stride_grad_v_t=grad_v.stride(0), stride_grad_v_h=grad_v.stride(1),
             PAIRED=ctx.paired, KEY_OFFSET=ctx.key_offset, USE_SSMAX=use_ssmax, BLOCK_T=block_t,
+            USE_DEMAND=demand_offset is not None,
             BLOCK_QK=triton.next_power_of_2(qk_dim), BLOCK_V=triton.next_power_of_2(v_dim),
             num_warps=4 if qk_dim <= 64 else 8,
         )
@@ -411,10 +432,10 @@ class PackedFP8QKVFunction(torch.autograd.Function):
         # checks the outgoing gradient's dtype.
         grad_qkv_scale = (grad_weight * torch.cat((qk_weight, v_weight))).sum().to(qkv_scale.dtype)
         grad_qk_weight, grad_v_weight = grad_weight.split((2 * num_heads * qk_dim, num_heads * v_dim))
-        # One slot per forward argument; only x, the two weights, qkv_scale, and optional ssmax_s carry gradients.
+        # SSMax slope and token offsets both receive the derivative through the same clamp.
         return (grad_input.view(ctx.input_shape), grad_qk_weight * qkv_scale, grad_v_weight * qkv_scale,
                 None, None, None, grad_qkv_scale, None, None, None, None, None, None, None, None, None, None,
-                None, grad_ssmax_s)
+                None, grad_ssmax_s, grad_offset if demand_offset is not None else None)
 
 
 PackedFP8QKV = PackedFP8QKVFunction.apply

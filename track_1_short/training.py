@@ -130,6 +130,12 @@ class TrainingManager():
             "moe_router", "moe_bank", "mlp_bank",
         ]
 
+        if hasattr(model, "demand_gain"):
+            for label in ("demand_weight", "demand_gain"):
+                self.param_table[label] = self.param_table["ssmax_scale"].copy()
+                self.scatter_order.append(label)
+                self.work_order.append(label)
+
         self.adam_defaults = adam_defaults = dict(
             lr=0.008,
             eps=1e-10,
