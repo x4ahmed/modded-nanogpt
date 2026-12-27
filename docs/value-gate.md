@@ -1,6 +1,9 @@
 # Phase 5 · Projection value gate
 
-**2026-12-27 · Built, not yet run on the RTX 5090.** Independent branch `experiment/value-gate`
+**Status 2026-12-27 · Missed the bar, not expanded.** Seed 999: loss −0.001563, time +31.999 s
+(+4.453%). Below the pre-registered 0.002, and slower than the +0.5–2% estimate. GatedV not run.
+
+Independent branch `experiment/value-gate`
 from `pr422-moe-baseline` at `f369135`. Knob `RTX_VALUE_GATE=1` (default off = the #422 port).
 
 [Abstention and Noise Filtering](https://arxiv.org/abs/2609.22005), Sec. 3.3, Eq. 6: each head
@@ -52,3 +55,18 @@ source ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt && git fetc
 Pre-registered: more seeds (1000–1003) only if loss beats the fresh control by more than 0.002.
 Report the time change separately. If it clears, compare GatedV (SiLU on values, no parameters)
 on its own branch from `f369135`.
+
+### Result (2026-12-27, seed 999, 2cf69e8)
+
+| Run | Baseline loss / s | Candidate loss / s | Loss delta | Time delta |
+| --- | --- | --- | --- | --- |
+| Value gate, 7 layers | 3.297341 / 718.611 | 3.295778 / 750.610 | −0.001563 | +32.0 s (+4.45%) |
+
+- Lower loss, but 0.000437 short of the 0.002 bar, so no seeds 1000–1003 (pre-registered).
+- About the same size as the context-demand row (−0.001342, +2.804%): both are one-seed gains inside
+  the ~0.001 same-seed noise. The paper's −0.0091 did not carry over to #422.
+- The time cost is 2–9x the estimate: the gate's per-token reduction over 128 channels and its
+  backward probably do not fuse with the attention prologue, adding passes over V on 7 layers.
+- At 20 s per millinat on the port this trade would need a far larger gain; not worth a faster kernel
+  unless more seeds showed a bigger effect.
+- Pair JSON on the cluster: `logs/pairs/20261227T001601169748Z/seed-999.json`.
