@@ -1,7 +1,6 @@
 # Phase 5 · Chorus n-gram value read
 
-**2026-12-27 · Seed 999 run: proj is the best Phase 5 loss gain (−0.004199) but misses its
-pre-registered price bar (needs ~5.9 mnat for +2.52% time). Identity misses its bar.**
+**2026-12-27 · Five seeds: proj gain confirmed, −0.003898 ± 0.000808 (5/5 lower), at +3.90% time. It does not pay as is (needs ~9.1 mnat at that cost); it pays if the time cost falls to about +1.7%. Next: the timing study.**
 Branch `experiment/chorus` from `pr422-moe-baseline` at
 `f369135`. Knob `RTX_CHORUS=identity|proj` (default off = the #422 port). Review and loss model:
 `docs/phase5.md` (main checkout), "Review · Chorus n-gram value path". Paper:
@@ -92,9 +91,28 @@ Read on the five pairs of this run; the first seed-999 pair stays a pilot, repor
 - Gain not confirmed (mean −0.002 or higher): Chorus stops; no timing work.
 - Next if confirmed: study the five candidate logs for where the extra time goes, then cut it.
 
+### Result (2026-12-27, seeds 999–1003, 1ff2f09, proj)
+
+| Seed | Baseline loss / s | Candidate loss / s | Loss delta | Time delta |
+| --- | --- | --- | --- | --- |
+| 999 | 3.297258 / 697.524 | 3.292310 / 725.249 | −0.004948 | +27.725 s (+3.975%) |
+| 1000 (candidate first) | 3.295533 / 699.372 | 3.292151 / 728.696 | −0.003382 | +29.324 s (+4.193%) |
+| 1001 | 3.295364 / 702.061 | 3.292415 / 727.634 | −0.002949 | +25.573 s (+3.643%) |
+| 1002 (candidate first) | 3.298269 / 699.770 | 3.293807 / 722.923 | −0.004462 | +23.153 s (+3.309%) |
+| 1003 | 3.295452 / 697.236 | 3.291701 / 727.650 | −0.003751 | +30.414 s (+4.362%) |
+| Mean ± SD | | | −0.003898 ± 0.000808 | +27.238 ± 2.921 s (+3.896 ± 0.424%) |
+
+- Gain confirmed as pre-registered: mean below −0.002 and lower on 5/5. t = −10.8, 95% CI −0.0049 to −0.0029.
+- Does not pay as is: at 0.43% per mnat, +3.90% time needs ~9.1 mnat; it gives 3.9 (43%). Break-even time cost
+  is about +1.68% (≈ 11.8 s), so about 15.5 s of the 27.2 s must go.
+- The time cost is higher than the seed-999 pilot's +2.52% (17.8 s); no order effect (candidate-first seeds
+  +4.19% and +3.31%). The pilot is reported apart, as pre-registered.
+- Rough 8xH100 estimate (own, untested): 0.62 × 3.90% of 27.8 s ≈ 0.67 s against 3.9 mnat × 120–250 ms =
+  0.47–0.97 s: marginal before any speed work.
+
 ## Where the extra time could go (code reading, 2026-12-27)
 
-The measured cost is about 1.2 ms per 16,384-token microbatch (≈20 s over ~16,800 microbatches), against
+The measured cost is about 1.6 ms per 16,384-token microbatch (27 s over ~16,800 microbatches, five seeds), against
 about 42 ms per microbatch for the control. Not a launch cost: the forward and backward are CUDA-graph
 replays, and the new Adam parameters join #422's flat replicated update (one fused launch).
 
