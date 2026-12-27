@@ -4,9 +4,11 @@
 per-token gated x0 and n-gram injections (close to LocalRecall), MUDD-gated attention writes (close
 to ResidualGate) and tuned sliding windows (a fixed SpanCtrl). The paper's own Table 10 credits most
 of its gain to learned constants. The faithful version would also replace #422's windows with full
-document attention, confounding any result. **Next: the projection value gate (item 2)** on
-[`experiment/value-gate`](https://github.com/x4ahmed/modded-nanogpt/blob/experiment/value-gate/docs/value-gate.md),
-all seven attention layers, 4,650 parameters. Not yet run.
+document attention, confounding any result.
+
+**2026-12-27 · [Projection value gate, seed 999](https://github.com/x4ahmed/modded-nanogpt/blob/experiment/value-gate/docs/value-gate.md).**
+All seven attention layers, 4,650 parameters. Loss −0.001563, time +31.999 s (+4.453%). Missed the
+0.002 bar and cost 2–9x the estimated time; not expanded. **Next: the ProRes grid** (seven pairs).
 
 **2026-12-26 · [All seven attention layers, seed 999](https://github.com/x4ahmed/modded-nanogpt/blob/803038f/docs/context-demand.md).**
 Loss fell by 0.001342 and time rose by 2.804%. The gain fell short of the
