@@ -34,6 +34,7 @@ from track_1_short.perf.kernels.qkv_rope import compute_ssmax_log_n
 from track_1_short.perf.kernels.value_embed import value_embed_lookup
 from track_1_short.perf.residual_fusion import rms_norm_with_head, scale, scale_add
 from track_1_short.portable import config as portable_config
+from track_1_short.portable import value_gate
 from track_1_short.sampled_softmax import SampledLoss
 
 # Layer topology (11 layers). Depth cut from record #360 (ANVIL2), one layer deeper: layers 7 and 9 are
@@ -209,6 +210,8 @@ class GPT(MoEMixin, nn.Module):
         self.init_mudd(num_layers, model_dim)
         self.init_mudd_gate(model_dim)
         self.init_cplm(model_dim)
+        if portable_config.VALUE_GATE:
+            value_gate.init_gate(self, ATTN_LAYERS, [self.attn_v_dim(layer) for layer in ATTN_LAYERS])
 
         # Auto-label parameters
         for name, param in self.named_parameters():
@@ -646,6 +649,10 @@ class GPT(MoEMixin, nn.Module):
         smear_lambda = self.scalars[2 * self.num_layers]
         skip_lambda = self.scalars[2 * self.num_layers + 1]
         ssmax_s_by_layer = [None] * self.num_layers
+        value_gates = [(None, None)] * self.num_layers
+        if portable_config.VALUE_GATE:
+            for layer, w, b in zip(ATTN_LAYERS, self.value_gate_w.unbind(0), self.value_gate_b.unbind(0)):
+                value_gates[layer] = (w, b)
         for layer, s_row in zip(ATTN_LAYERS, self.ssmax_scale.unbind(0)):
             ssmax_s_by_layer[layer] = s_row
         log_n_short, log_n_short_paired, log_n_long = compute_ssmax_log_n(seqlens, input_seq.size(0), self._ssmax_cap)
@@ -796,6 +803,8 @@ class GPT(MoEMixin, nn.Module):
                     o_gain=post_lambdas_attn[i] if mu is None else None,
                     log_n=log_n_i,
                     ssmax_s=ssmax_s_by_layer[i],
+                    value_gate_w=value_gates[i][0],
+                    value_gate_b=value_gates[i][1],
                     block_mask=block_masks[i],
                 )
                 qk_w, v_w, o_w = attn_weights[i]

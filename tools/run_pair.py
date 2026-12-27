@@ -15,8 +15,8 @@ arms, both logs are imported under the pair's names, from the branch name withou
 baseline-for-<label>-1gpu-seed-<seed> and <label>-1gpu-seed-<seed>. Upload runs after training, never
 on the clock; a failed upload keeps the local results and prints a retry command.
 
-On experiment/context-demand-all use --candidate-env RTX_CONTEXT_DEMAND=1. The control never inherits
-this setting. Require the candidate's startup line and final proof that all seven layers were active.
+On experiment/value-gate use --candidate-env RTX_VALUE_GATE=1. The control never inherits this
+setting. Require the candidate's startup line and final proof that all seven layers' gates learned.
 The one other key allowed is NUM_SCHEDULED_ITERATIONS=<n> (default 981): a fewer-steps control, the
 record's own rescaled schedule on the candidate arm, which must then finish 1049 + n - 981 updates.
 """
@@ -133,7 +133,7 @@ def run_arm(branch, commit, seed, env):
         if proof not in lines:
             raise RuntimeError(f"Missing architecture confirmation in {log}: {proof}")
     prefixes = ("RTX_MLP_GROWTH ", "RTX_MOE_INTERVAL ", "RTX_MOE_FUSED_ACCUM ", "RTX_MOE_ANVIL ",
-                "RTX_CONTEXT_DEMAND ", "CONTEXT_DEMAND_CHECK ")
+                "RTX_VALUE_GATE ", "VALUE_GATE_CHECK ")
     actual = [line for line in lines if line.startswith(prefixes)]
     if actual != [line for line in proof_lines(env) if line.startswith(prefixes)]:
         raise RuntimeError(f"Unexpected training configuration in {log}: {actual}")
@@ -165,9 +165,9 @@ def proof_lines(env):
         lines.append("RTX_MOE_FUSED_ACCUM enabled=1 rounding=bf16 sum=fp32")
     if env.get("RTX_MOE_ANVIL", "off") != "off":
         lines.append(f"RTX_MOE_ANVIL mode={env['RTX_MOE_ANVIL']} matrices=80 shape=1024x768")
-    if env.get("RTX_CONTEXT_DEMAND") == "1":
-        lines.extend(["RTX_CONTEXT_DEMAND layers=0,1,2,3,5,8,10 heads=6 params=810",
-                      "CONTEXT_DEMAND_CHECK score_varies=1 active_layers=0,1,2,3,5,8,10"])
+    if env.get("RTX_VALUE_GATE") == "1":
+        lines.extend(["RTX_VALUE_GATE layers=0,1,2,3,5,8,10 heads=6 params=4650 init_bias=4",
+                      "VALUE_GATE_CHECK learned=1 active_layers=0,1,2,3,5,8,10"])
     return lines
 
 
@@ -196,8 +196,8 @@ def main():
     if len(set(args.seeds)) != len(args.seeds) or any(seed < 0 for seed in args.seeds):
         parser.error("seeds must be distinct nonnegative integers")
     experiment = git("branch", "--show-current")
-    if experiment == "experiment/context-demand-all" and candidate_env != {"RTX_CONTEXT_DEMAND": "1"}:
-        parser.error("Use --candidate-env RTX_CONTEXT_DEMAND=1 alone on experiment/context-demand-all")
+    if experiment == "experiment/value-gate" and candidate_env != {"RTX_VALUE_GATE": "1"}:
+        parser.error("Use --candidate-env RTX_VALUE_GATE=1 alone on experiment/value-gate")
     if not experiment or experiment == BASELINE:
         raise RuntimeError(f"Expected an experiment branch. Current checkout: {experiment or 'detached HEAD'}")
     require_clean()

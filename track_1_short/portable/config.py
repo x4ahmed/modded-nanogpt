@@ -17,6 +17,10 @@ under PORTABLE and default to values sized for one 32 GB RTX 5090:
 import os
 
 PORTABLE = os.environ.get("PORTABLE") == "1"
+if os.environ.get("RTX_VALUE_GATE", "0") not in ("0", "1"):
+    raise ValueError("RTX_VALUE_GATE must be 0 or 1")
+# Projection value gate on every attention layer (portable/value_gate.py); default off = the #422 port.
+VALUE_GATE = PORTABLE and os.environ.get("RTX_VALUE_GATE") == "1"
 
 # The record's world: gradients are averaged over 8 ranks, so a step's summed microbatch gradients
 # are scaled by 1/8, whatever the number of microbatches.

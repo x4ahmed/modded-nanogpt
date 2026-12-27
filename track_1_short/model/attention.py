@@ -15,6 +15,7 @@ from torch import Tensor, nn
 
 from track_1_short.exact_levers import FA3_NO_SELECT
 from track_1_short.perf.kernels.qkv_rope import PackedFP8QKV, qk_norm_rope_forward
+from track_1_short.portable import value_gate
 from track_1_short.portable.config import PORTABLE
 
 # Record #360's FA3 build, patched to take unequal query/key and value head widths ((64, 128) and
@@ -198,6 +199,9 @@ class AttnArgs:
     # Centered Bias-Aware SSMax (fused into QK-norm + RoPE with zero extra HBM traffic on Q/K/V).
     log_n: torch.Tensor | None = None
     ssmax_s: torch.Tensor | None = None
+    # Projection value gate (portable/value_gate.py): this layer's [heads, 128] weights and [heads] bias. None = off.
+    value_gate_w: torch.Tensor | None = None
+    value_gate_b: torch.Tensor | None = None
     # PORTABLE only: this layer's FlexAttention BlockMask (portable/attention.py build_window_masks).
     block_mask: object | None = None
 
@@ -274,6 +278,10 @@ class CausalSelfAttention(nn.Module):
             )
             q, k = q[None], k[None]
         max_len = train_max_seq_len if self.training else self.val_max_seq_len
+        # Gate each source token's projected value per head, before the value embedding is added and
+        # before paired layers interleave their heads (v is still [.., T, H, v_dim] here).
+        if attn_args.value_gate_w is not None:
+            v = value_gate.apply(v, attn_args.value_gate_w, attn_args.value_gate_b)
 
         # A narrower V takes the leading v_dim dims of each head of aux_v: the same as adding at full
         # width and dropping the rest.

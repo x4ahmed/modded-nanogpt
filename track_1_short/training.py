@@ -130,6 +130,13 @@ class TrainingManager():
             "moe_router", "moe_bank", "mlp_bank",
         ]
 
+        if hasattr(model, "value_gate_w"):
+            # Projection value gate: SSMax's replicated Adam settings (no weight decay, as in the paper).
+            for label in ("value_gate_w", "value_gate_b"):
+                self.param_table[label] = self.param_table["ssmax_scale"].copy()
+                self.scatter_order.append(label)
+                self.work_order.append(label)
+
         self.adam_defaults = adam_defaults = dict(
             lr=0.008,
             eps=1e-10,

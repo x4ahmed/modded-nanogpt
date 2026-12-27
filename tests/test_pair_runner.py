@@ -38,9 +38,9 @@ class PairedRunTests(unittest.TestCase):
         import runpy
         from types import SimpleNamespace
         import shlex
-        flags = {"RTX_CONTEXT_DEMAND": "1"}
-        launch = (ROOT / "tools/run_context_demand.sh").read_text()
-        self.assertIn("--seeds 999 --label context-demand-all ", launch)
+        flags = {"RTX_VALUE_GATE": "1"}
+        launch = (ROOT / "tools/run_value_gate.sh").read_text()
+        self.assertIn("--seeds 999 --label value-gate ", launch)
         self.assertIn("set -euo pipefail", launch)
         self.assertNotIn("--fused-control", launch)
         args = shlex.split(launch.split("exec python -u ")[1])
@@ -54,20 +54,20 @@ class PairedRunTests(unittest.TestCase):
                 self.assertNotIn(key, pair.run_env(999))
         self.assertEqual(pair.proof_lines(flags), [
             'RTX_MOE pr=422 experts=8 hidden=1024 topk=1',
-            'RTX_CONTEXT_DEMAND layers=0,1,2,3,5,8,10 heads=6 params=810',
-            'CONTEXT_DEMAND_CHECK score_varies=1 active_layers=0,1,2,3,5,8,10',
+            'RTX_VALUE_GATE layers=0,1,2,3,5,8,10 heads=6 params=4650 init_bias=4',
+            'VALUE_GATE_CHECK learned=1 active_layers=0,1,2,3,5,8,10',
         ])
 
     def test_launcher_hands_off_before_any_checkout(self):
-        wrapper = (ROOT / "tools/run_context_demand.sh").read_text()
+        wrapper = (ROOT / "tools/run_value_gate.sh").read_text()
         self.assertNotIn("git switch", wrapper)
         self.assertIn("exec python -u tools/run_pair.py --check-baseline", wrapper)
 
-    def test_context_demand_pair_order_and_proof(self):
+    def test_value_gate_pair_order_and_proof(self):
         import shlex
-        launch = (ROOT / "tools/run_context_demand.sh").read_text()
+        launch = (ROOT / "tools/run_value_gate.sh").read_text()
         args = shlex.split(launch.split("exec python -u ")[1])
-        candidate = "experiment/context-demand-all"
+        candidate = "experiment/value-gate"
         for fault in ("missing", "leaked", None):
             state = {"branch": candidate}
             events = []
@@ -76,20 +76,20 @@ class PairedRunTests(unittest.TestCase):
                     return
                 env = kwargs["env"]
                 active = state["branch"] == candidate
-                self.assertEqual(env.get("RTX_CONTEXT_DEMAND"), "1" if active else None)
+                self.assertEqual(env.get("RTX_VALUE_GATE"), "1" if active else None)
                 events.append((command[0] == "bash", active, env["TRAIN_SEED"]))
                 if command[0] == "bash":
                     proof = pair.proof_lines(env)
                     if fault == "missing" and active:
                         proof.pop()
                     if fault == "leaked" and not active:
-                        proof.append("CONTEXT_DEMAND_CHECK unexpected")
+                        proof.append("VALUE_GATE_CHECK unexpected")
                     (root / "logs" / f"arm-{len(events)}.console.txt").write_text(
                         "\n".join(proof) + "\nstep:1049/1049 val_loss:3.29\n"
                         "final_val_loss=3.29 training_time_ms=710000\n")
             with (tempfile.TemporaryDirectory() as tmp, patch.object(pair, "ROOT", Path(tmp)) as root,
                   patch.object(pair, "git", fake_git(state)), patch.object(pair.subprocess, "run", run),
-                  patch.dict(os.environ, RTX_CONTEXT_DEMAND="1"), patch.object(sys, "argv", args)):
+                  patch.dict(os.environ, RTX_VALUE_GATE="1"), patch.object(sys, "argv", args)):
                 if fault:
                     with self.assertRaisesRegex(RuntimeError, "Missing architecture|Unexpected training"):
                         pair.main()
