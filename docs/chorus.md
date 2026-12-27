@@ -76,3 +76,18 @@ Two pairs (identity, then proj), about 1 h. Pre-registered:
   lever: at about +1.8% time, B would clear the bar.
 - Rough 8xH100 estimate (own, untested): 0.62x time transfer gives +1.6% of 27.8 s ≈ 0.44 s; 4.2 mnat at 120–250 ms/mnat
   is worth 0.50–1.05 s, if the loss gain holds with the full-size n-gram table.
+
+## RTX 5090 · proj, seeds 1000–1003 (pre-registered 2026-12-27)
+
+User decision: establish the proj result on five seeds before studying where the time goes. Identity is
+not run again. Seeds 1001 and 1003 run the candidate first (`--alternate-order`). About 2 h.
+
+```bash
+source ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt && git fetch origin && git switch experiment/chorus && git pull --ff-only && python -u tools/run_pair.py --seeds 1000 1001 1002 1003 --alternate-order --label chorus-proj --candidate-env RTX_CHORUS=proj 2>&1 | tee logs/pair-chorus-proj-seeds.console.txt
+```
+
+Read on all five seeds (999 plus these four):
+- Gain confirmed: mean loss change below −0.002 and lower loss on at least 4 of 5 seeds.
+- Pays as is: mean gain in mnat at least the mean time change divided by 0.43%.
+- Gain not confirmed (mean −0.002 or higher): Chorus stops; no timing work.
+- Next if confirmed: study the five candidate logs for where the extra time goes, then cut it.
