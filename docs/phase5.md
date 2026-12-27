@@ -249,6 +249,8 @@ paper's 32-channel per-head gate, or none); gate init (paper: z-path starts at 0
 for A, a gate bias that starts it small); half-width layers 1 and 8 (project to 384 or skip them);
 whether to add Chorus's token table U or conv to z (not planned: more parameters and kernels).
 
+**Built 2026-12-27** on [`experiment/chorus`](https://github.com/x4ahmed/modded-nanogpt/blob/experiment/chorus/docs/chorus.md): variants A and B on layers 2 and 8 (user), the value-embedding gate form, layer 8 projected to 384. Own choices: zero init (step 0 = control), Adam settings from `ve_gate_bank` and MUDD.
+
 ## First paired result · RTX 5090
 
 | Experiment | Fresh #422 port loss / s | Candidate loss / s | Loss change | Time change |
