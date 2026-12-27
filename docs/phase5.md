@@ -132,6 +132,28 @@ model-extracted summaries of the papers and need checking against the PDFs befor
 Recommendation: progressive residual warmup next (free, untouched upstream), then the Chorus
 n-gram value path. Open choices for either go to the user before any build.
 
+## Third screen (2026-12-27)
+
+What Phase 5 has taught us so far: paper gains shrank 3–6x or reversed on #422 (value gate, ProRes,
+context demand); one extra elementwise pass over V costs about 0.6% per layer on the port; holding
+any part of the model back during the first ~200 peak-LR steps costs loss; on the port 1 mnat is worth
+about 0.43% time (step-cut line).
+
+Upstream Track 1 since #422 (PR titles, 2026-12-27): #430 V/O momentum spectrum (27.604 s), #433
+(26.968 s), #435 (26.626 s), #436 skip n-gram Adam decay before the first update, #441/#442/#450
+CPU packing, int32 row ids, FP8 amax (−398 ms), #454 Schatten-4 polar pre-normalization, #453 stack
+of #436 + #442 + #450 + #441 + #454 at 25.922 s (n=16), #456 FP8 MLP epilogue (−0.88 s). The frontier
+is about 1.9 s (7%) ahead of our #422 base; an H100 PR from Phase 5 has to land on that chain.
+
+| Candidate | Evidence | Fit for #422 | Verdict |
+| --- | --- | --- | --- |
+| Start the learned layer scales near their trained values (own idea, from the ProRes result) | None yet; first check how far post/resid lambdas move in a control | Free; acts on the early-step sensitivity | Check the control's lambdas first |
+| Schatten-4 polar pre-normalization ([#454](https://github.com/KellerJordan/modded-nanogpt/pull/454)) | 8xH100 on master, n=6: −143 ms, −0.43 mnat at 1,194 steps | #422 already runs 4 maps (master ran 6), so only the −0.43 mnat is left | Too small to measure on the port (~9 pairs); H100 stack item only |
+| Centered mask-aware SSMax ([#409](https://github.com/KellerJordan/modded-nanogpt/pull/409)) | 8xH100, n=10 | #414/#422 already have SSMax | Already in the base |
+| [Affine-Scaled Attention](https://arxiv.org/abs/2602.23057) | Distillation runs, loss 2.82 vs 2.82 at 0.5B, no seeds or timing | A per-query scale on softmax weights | Weak evidence; skip |
+| Learning Less Is More (upper Q/K LR x0.25 early) | Gain nearly vanishes on modern models | Another early hold-back | ProRes predicts harm; skip |
+| Value gate on fewer layers | −0.0016 on 7 layers at +4.45% | Needs <= +0.7% time to pay | Low; the gain likely shrinks with the cost |
+
 ## Review · Progressive residual warmup (2026-12-27)
 
 **Idea.** [ProRes](https://arxiv.org/abs/2603.05369) (Eq. 2) multiplies each layer's branch output
