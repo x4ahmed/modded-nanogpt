@@ -143,3 +143,21 @@ seed: a is forward/backward cost, b per-step cost (optimizer and the like). Test
 ```bash
 cd ~/speed-run/modded-nanogpt && git pull --ff-only && python tools/stage_time.py $(grep -h PAIR_RESULT logs/pair-chorus-proj-seeds.console.txt | awk '{print $2}')
 ```
+
+#### Stage timing result (2026-12-27, five proj pairs)
+
+| Stage | Microbatches/step | Base ms/step | Extra ms/step | Extra ms/microbatch | Extra s |
+| --- | --- | --- | --- | --- | --- |
+| 1 (batch 8, seq 896) | 8 | 302.49 | +12.45 | +1.556 | +3.49 |
+| 2 (batch 16, seq 2048) | 16 | 616.32 | +26.70 | +1.669 | +8.41 |
+| 3 (batch 24, seq 3072) | 24 | 963.89 | +38.41 | +1.600 | +14.40 |
+| 4 (taper 20) | 20 | 849.32 | +15.10 | +0.755 | +0.89 |
+| 5 (extension 8) | 8 | 773.80 | −6.20 | −0.775 | −0.12 |
+
+Fit over all windows: +1.591 ms per microbatch (+28.0 s) and −0.74 ms per step (−0.8 s).
+- The whole cost is in the forward and backward: about 1.6 ms per 16,384-token microbatch, about 4% of a
+  ~40 ms microbatch. Nothing per step, so the optimizer is not the cause.
+- Flat across stages 1–3 while the sequence length grows 896 → 3072: the cost scales with tokens, not with
+  attention. Stages 4 and 5 have few whole windows (59 and 20 steps) and are noisy.
+- The code-reading estimate (0.3–0.4 ms elementwise + ~0.3 ms projection) covers less than half of 1.6 ms.
+  The rest needs a kernel profile of one microbatch, control vs candidate.
