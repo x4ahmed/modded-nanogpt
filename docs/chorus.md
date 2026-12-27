@@ -202,3 +202,34 @@ profiler did not see the kernels inside the CUDA-graph replays.
   (+0.75 ms, ≈ 2% of the port's microbatch) is the one that transfers. Untested.
 - Port break-even (+1.68%, 11.8 s) is below the kernel part alone (0.75 ms × 17,620 microbatches ≈ 13 s), so on
   the port Chorus pays only if the GEMMs shrink too.
+
+## Low-rank and FP8 variants (built 2026-12-27, pre-registered)
+
+User decisions (2026-12-27): test a low-rank and an fp8 projection on the 5090; rank 128; low-rank start
+U zero, V random; fp8 for the forward and both backward GEMMs; judge by loss plus GPU kernel time, because
+the port's idle gaps (no CUDA graphs) should mostly vanish on 8xH100.
+
+- `RTX_CHORUS=lowrank`: r = U (V z) on layers 2 and 8, rank 128. U_2 [768, 128], U_8 [384, 128] start at zero;
+  V_l [128, 768] start with orthonormal rows from a private generator (seed 2611), so the global RNG stream and
+  every other parameter's start stay the control's (own choice). 344,208 parameters. Adam as MUDD's projections.
+- `RTX_CHORUS=fp8`: proj's P with all three GEMMs through `torch._scaled_mm`: e4m3 z and P, e5m2 gradient, each
+  with a per-tensor scale from its current amax (own choice: z is not normed and P starts at zero, so #422's
+  fixed or delayed scales do not fit). z's fp8 copies are made once per forward and shared by both layers.
+  884,880 parameters, as proj.
+- CPU tests: `tests/test_chorus.py` 14 (13 + a GPU-only check of `_scaled_mm` against the emulation that runs
+  on the 5090); full suite 99/99. lowrank against fp64; fp8 emulation against the fp64 proj read (forward error
+  < 6%, gradients < 10%); both start at exactly the control and get a gradient at step 0.
+
+One command, about 5.5 h (four ~5 min profiles, then 10 pairs):
+
+```bash
+source ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt && git fetch origin && git switch experiment/chorus && git pull --ff-only && bash tools/run_chorus_variants.sh 2>&1 | tee logs/chorus-variants.console.txt
+```
+
+Pre-registered reading, each variant on its five pairs (seeds 999–1003), against proj's −0.003898 ± 0.000808:
+- Keeps the gain: mean below −0.002 and lower on at least 4 of 5. Matches proj: mean ≤ −0.0029.
+- Cost: kernel ms per microbatch over `off` in this batch's profiles × 17,620 microbatches, as a share of the
+  control's mean run time. Proj for reference: 0.747 ms → 13.2 s ≈ 1.9%, which needs 4.4 mnat; it gives 3.9.
+- Pays (kernel basis): gain in mnat at least cost / 0.43%.
+- Kill: mean above −0.001 (the gain is mostly gone), or a nonfinite read.
+- The measured port time is reported too, but it does not decide.

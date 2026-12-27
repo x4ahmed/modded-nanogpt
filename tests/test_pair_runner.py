@@ -41,7 +41,7 @@ class PairedRunTests(unittest.TestCase):
         self.assertIn("set -euo pipefail", batch)
         self.assertIn('--seeds 999 --label "chorus-$name"', batch)
         check = runpy.run_path(str(ROOT / "tests/check_rtx5090.py"))["configure"]
-        for mode, params in (("identity", 156), ("proj", 884880)):
+        for mode, params in (("identity", 156), ("proj", 884880), ("lowrank", 344208), ("fp8", 884880)):
             flags = {"RTX_CHORUS": mode}
             with patch.dict(os.environ, flags):
                 check(SimpleNamespace(seed=999, val_seq_len=65536))
@@ -49,7 +49,7 @@ class PairedRunTests(unittest.TestCase):
                 self.assertNotIn("RTX_CHORUS", pair.run_env(999))
             self.assertEqual(pair.proof_lines(flags), [
                 'RTX_MOE pr=422 experts=8 hidden=1024 topk=1',
-                f'RTX_CHORUS mode={mode} layers=2,8 heads=6 params={params}',
+                f'RTX_CHORUS mode={mode}{" rank=128" if mode == "lowrank" else ""} layers=2,8 heads=6 params={params}',
                 f'CHORUS_CHECK learned=1 mode={mode} layers=2,8',
             ])
         with patch.dict(os.environ, {}, clear=False):
@@ -67,9 +67,23 @@ class PairedRunTests(unittest.TestCase):
         self.assertIn('exec bash "$copy"', batch)  # runs from a copy outside the checkout
         self.assertNotIn("prores", batch.lower())
 
+    def test_variant_batch_is_pre_registered(self):
+        import re
+        batch = (ROOT / "tools/run_chorus_variants.sh").read_text()
+        self.assertIn("set -euo pipefail", batch)
+        self.assertEqual(dict(re.findall(r'\[([a-z0-9]+)\]="([^"]+)"', batch)), {"lowrank": "lowrank", "fp8": "fp8"})
+        self.assertEqual(re.search(r"^ORDER=\(([^)]*)\)", batch, re.M).group(1).split(), ["lowrank", "fp8"])
+        self.assertEqual(re.search(r"^PROFILES=\(([^)]*)\)", batch, re.M).group(1).split(), ["off", "proj", "lowrank", "fp8"])
+        self.assertIn("--seeds 999 1000 1001 1002 1003 --alternate-order", batch)
+        self.assertIn("RTX_MAX_STEPS=220 RTX_PROFILE_STEPS=200:210", batch)
+        self.assertIn("RTX_WANDB_UPLOAD=0", batch)
+        self.assertIn('exec bash "$copy"', batch)
+        self.assertLess(batch.index("profile_compare.py"), batch.index("tools/run_pair.py"))  # profiles first
+
     def test_chorus_branch_requires_one_mode_alone(self):
         for argv in (["pair"], ["pair", "--candidate-env", "RTX_CHORUS=off"],
                      ["pair", "--candidate-env", "RTX_CHORUS=both"],
+                     ["pair", "--candidate-env", "RTX_CHORUS=fp8", "--candidate-env", "RTX_CHORUS_RANK=64"],
                      ["pair", "--candidate-env", "RTX_CHORUS=proj", "--candidate-env", "RTX_MOE_HIDDEN=768"]):
             state = {"branch": "experiment/chorus"}
             with patch.object(pair, "git", fake_git(state)), patch.object(pair.subprocess, "run") as run, \

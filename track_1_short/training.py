@@ -135,8 +135,10 @@ class TrainingManager():
             # same without weight decay, the projection as MUDD's projections.
             settings = {"chorus_gate": dict(self.param_table["ve_gate_bank"]),
                         "chorus_scale": dict(self.param_table["ve_gate_bank"], wd_mul=0.0),
-                        "chorus_proj": dict(self.param_table["mudd_w1"])}
-            for label in ("chorus_gate", "chorus_scale", "chorus_proj"):
+                        "chorus_proj": dict(self.param_table["mudd_w1"]),
+                        "chorus_up": dict(self.param_table["mudd_w1"]),
+                        "chorus_down": dict(self.param_table["mudd_w1"])}
+            for label in ("chorus_gate", "chorus_scale", "chorus_proj", "chorus_up", "chorus_down"):
                 if hasattr(model, label):
                     self.param_table[label] = settings[label]
                     self.scatter_order.append(label)

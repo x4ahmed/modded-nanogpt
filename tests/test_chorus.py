@@ -42,7 +42,7 @@ class ChorusTests(unittest.TestCase):
                 return runpy.run_path(str(ROOT / "track_1_short/portable/config.py"))
         self.assertFalse(cfg(PORTABLE="1")["CHORUS"])
         self.assertFalse(cfg(RTX_CHORUS="proj")["CHORUS"])  # port knobs only under PORTABLE
-        for mode in ("identity", "proj"):
+        for mode in ("identity", "proj", "lowrank", "fp8"):
             c = cfg(PORTABLE="1", RTX_CHORUS=mode)
             self.assertTrue(c["CHORUS"])
             self.assertEqual(c["CHORUS_MODE"], mode)
@@ -134,7 +134,10 @@ class ChorusTests(unittest.TestCase):
         self.assertLess(gpt.index("self.init_cplm(model_dim)\n        if portable_config.CHORUS:"),
                         gpt.index("# Auto-label parameters"))
         self.assertIn("chorus_reads = chorus.weights(self) if portable_config.CHORUS else {}", gpt)
-        add = gpt.index("aux_v = aux_v + chorus.read(x0_bigram, ve_gate_head, *chorus_reads[i], self.head_dim)")
+        prep = gpt.index("chorus_prep = chorus.prepare(self, x0_bigram) if portable_config.CHORUS else None")
+        add = gpt.index("aux_v = aux_v + chorus.read(x0_bigram, ve_gate_head, *chorus_reads[i], self.head_dim, chorus_prep)")
+        self.assertLess(gpt.index("x0_bigram = ngram_embedding("), prep)
+        self.assertLess(prep, add)
         self.assertLess(gpt.index("aux_v = ve_gate_out * ve_view"), add)
         self.assertLess(gpt.index("elif ve[i] is not None:"), add)
         self.assertEqual(gpt.count("chorus.read("), 1)
@@ -144,9 +147,129 @@ class ChorusTests(unittest.TestCase):
         training = (ROOT / "track_1_short/training.py").read_text(encoding="utf-8")
         self.assertIn('"chorus_proj": dict(self.param_table["mudd_w1"])', training)
         self.assertIn('"chorus_scale": dict(self.param_table["ve_gate_bank"], wd_mul=0.0)', training)
+        for label in ("chorus_up", "chorus_down"):
+            self.assertIn(f'"{label}": dict(self.param_table["mudd_w1"])', training)
         trainer = (ROOT / "train_gpt_rtx.py").read_text(encoding="utf-8")
         self.assertIn("print0(chorus.startup_line(model), console=True)", trainer)
         self.assertIn("if last_step and full_run and rtx.CHORUS:", trainer)
+
+
+def rel(a, b):
+    return ((a.double() - b.double()).norm() / b.double().norm()).item()
+
+
+class LowRankAndFp8Tests(unittest.TestCase):
+    """lowrank (P = U V, rank 128) and fp8 (proj in fp8 GEMMs); user decisions 2026-12-27."""
+
+    def test_lowrank_init(self):
+        state = torch.random.get_rng_state()
+        m = stub("lowrank")
+        self.assertTrue(torch.equal(state, torch.random.get_rng_state()))   # private generator for V
+        self.assertEqual(chorus.used_params(m), 344_208)
+        self.assertEqual(chorus.labels(m), ("chorus_gate", "chorus_up", "chorus_down"))
+        self.assertEqual((tuple(m.chorus_up.shape), tuple(m.chorus_down.shape)), ((2, 768, 128), (2, 128, 768)))
+        self.assertEqual(m.chorus_up.abs().max().item(), 0.0)
+        for v in m.chorus_down.float():
+            torch.testing.assert_close(v @ v.T, torch.eye(128), atol=0.02, rtol=0)  # orthonormal rows (bf16)
+        self.assertFalse(torch.equal(m.chorus_down[0], m.chorus_down[1]))
+        self.assertTrue(torch.equal(m.chorus_down, stub("lowrank").chorus_down))  # same start every run
+        self.assertEqual(chorus.startup_line(m), "RTX_CHORUS mode=lowrank rank=128 layers=2,8 heads=6 params=344208")
+        torch.manual_seed(3)
+        z, head = torch.randn(1, 7, DIM).bfloat16(), torch.randn(1, 7, 6).bfloat16()
+        g, r = chorus.weights(m)[8]
+        self.assertEqual(tuple(r[1].shape), (384, 128))
+        out = chorus.read(z, head, g, r, HD)
+        self.assertEqual(out.abs().max().item(), 0.0)  # step 0 = control
+        (out.float() * torch.randn(out.shape)).sum().backward()
+        self.assertGreater(m.chorus_up.grad[1, :384].float().abs().sum().item(), 0)   # U learns first
+        self.assertEqual(m.chorus_up.grad[1, 384:].float().abs().sum().item(), 0)
+        self.assertEqual(m.chorus_down.grad.float().abs().sum().item(), 0)           # V waits for U
+
+    def test_lowrank_matches_fp64(self):
+        torch.manual_seed(4)
+        z, head, gate_w = torch.randn(2, 11, DIM), torch.randn(2, 11, 6), 0.5 * torch.randn(H, 12)
+        for v_dim in (128, 64):
+            up, down = 0.1 * torch.randn(H * v_dim, 128), torch.randn(128, DIM) / 28
+            got = chorus.read(z.double(), head.double(), gate_w.double(), ("lowrank", up.double(), down.double()), HD)
+            ref = reference(z, head, gate_w, up.double() @ down.double(), v_dim)
+            torch.testing.assert_close(got, ref, rtol=1e-10, atol=1e-10)
+
+    def test_quantize(self):
+        zero, s = chorus.quantize(torch.zeros(4, 16, dtype=torch.bfloat16), chorus.E4M3)
+        self.assertEqual((zero.float().abs().max().item(), zero.dtype), (0.0, chorus.E4M3))
+        self.assertGreater(s.item(), 0)   # clamped: no 0/0
+        torch.manual_seed(5)
+        x = torch.randn(64, 96)
+        for fmt, bound in ((chorus.E4M3, 0.04), (chorus.E5M2, 0.08)):
+            q, s = chorus.quantize(x, fmt)
+            self.assertEqual(q.dtype, fmt)
+            self.assertAlmostEqual(q.float().abs().max().item() * s.item(), x.abs().max().item(), places=4)
+            self.assertLess(rel(q.float() * s, x), bound)
+
+    def test_fp8_matches_proj(self):
+        """CPU emulation of the fp8 path (same quantization, fp32 product) against the fp64 proj read."""
+        torch.manual_seed(6)
+        m = stub("fp8")
+        self.assertEqual((chorus.used_params(m), chorus.labels(m)), (884_880, ("chorus_gate", "chorus_proj")))
+        self.assertIsNone(chorus.prepare(stub("proj"), torch.zeros(1, 4, DIM)))
+        z, head, gate_w = torch.randn(1, 32, DIM), torch.randn(1, 32, 6), 0.5 * torch.randn(H, 12)
+        for v_dim in (128, 64):
+            w = 0.05 * torch.randn(H * v_dim, DIM)
+            zb, wb = z.bfloat16().requires_grad_(), w.bfloat16().requires_grad_()
+            prep = chorus.prepare(m, zb)
+            got = chorus.read(zb, head.bfloat16(), gate_w.bfloat16(), ("fp8", wb), HD, prep)
+            zr, wr = z.double().requires_grad_(), w.double().requires_grad_()
+            ref = reference(zr, head, gate_w, wr, v_dim)
+            self.assertLess(rel(got, ref), 0.06)
+            seed = torch.randn(ref.shape, dtype=torch.float64)
+            (got.double() * seed).sum().backward()
+            (ref * seed).sum().backward()
+            self.assertLess(rel(wb.grad, wr.grad), 0.1)
+            self.assertLess(rel(zb.grad, zr.grad), 0.1)
+            if v_dim == 64:
+                self.assertEqual(got[..., 64:].abs().max().item(), 0.0)
+
+    def test_fp8_zero_start(self):
+        torch.manual_seed(7)
+        m = stub("fp8")
+        z, head = torch.randn(1, 16, DIM).bfloat16(), torch.randn(1, 16, 6).bfloat16()
+        g, r = chorus.weights(m)[2]
+        self.assertEqual(r[0], "fp8")
+        out = chorus.read(z, head, g, r, HD, chorus.prepare(m, z))
+        self.assertEqual(out.abs().max().item(), 0.0)  # step 0 = control
+        (out.float() * torch.randn(out.shape)).sum().backward()
+        self.assertGreater(m.chorus_proj.grad[0].float().abs().sum().item(), 0)
+        self.assertTrue(torch.isfinite(m.chorus_proj.grad.float()).all())
+
+    def test_check_learned_lowrank(self):
+        m = stub("lowrank")
+        with self.assertRaisesRegex(RuntimeError, "Inactive"):
+            chorus.check_learned(m, print)
+        with torch.no_grad():
+            m.chorus_up[:, :1].fill_(0.5)
+        lines = []
+        chorus.check_learned(m, lambda s, console=False: lines.append(s))
+        self.assertEqual(lines[-1], "CHORUS_CHECK learned=1 mode=lowrank layers=2,8")
+        with torch.no_grad():
+            m.chorus_down[1, 0, 0] = float("inf")
+        with self.assertRaisesRegex(RuntimeError, "nonfinite"):
+            chorus.check_learned(m, print)
+
+    @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 9),
+                         "needs a GPU with fp8 GEMMs (sm89+)")
+    def test_fp8_gpu_matches_emulation(self):
+        """On the GPU: _scaled_mm against the CPU emulation, forward and both gradients."""
+        torch.manual_seed(8)
+        z, w = torch.randn(256, DIM).bfloat16(), (0.05 * torch.randn(768, DIM)).bfloat16()
+        outs = []
+        for dev in ("cpu", "cuda"):
+            zd, wd = z.to(dev).requires_grad_(), w.to(dev).requires_grad_()
+            zf, zs = chorus.quantize(zd.detach(), chorus.E4M3)
+            y = chorus.F8Linear.apply(zd, wd, zf, zf.t().contiguous(), zs)
+            y.float().square().sum().backward()
+            outs.append([t.detach().float().cpu() for t in (y, zd.grad, wd.grad)])
+        for cpu, gpu in zip(*outs):
+            self.assertLess(rel(gpu, cpu), 0.02)
 
 
 if __name__ == "__main__":

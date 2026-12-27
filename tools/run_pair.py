@@ -15,7 +15,7 @@ arms, both logs are imported under the pair's names, from the branch name withou
 baseline-for-<label>-1gpu-seed-<seed> and <label>-1gpu-seed-<seed>. Upload runs after training, never
 on the clock; a failed upload keeps the local results and prints a retry command.
 
-On experiment/chorus use --candidate-env RTX_CHORUS=identity or RTX_CHORUS=proj. The control never
+On experiment/chorus use --candidate-env RTX_CHORUS=identity|proj|lowrank|fp8, alone. The control never
 inherits this setting. Require the candidate's startup line and final proof that both read layers learned.
 The one other key allowed is NUM_SCHEDULED_ITERATIONS=<n> (default 981): a fewer-steps control, the
 record's own rescaled schedule on the candidate arm, which must then finish 1049 + n - 981 updates.
@@ -167,8 +167,9 @@ def proof_lines(env):
         lines.append(f"RTX_MOE_ANVIL mode={env['RTX_MOE_ANVIL']} matrices=80 shape=1024x768")
     mode = env.get("RTX_CHORUS", "off")
     if mode != "off":
-        params = {"identity": 156, "proj": 884880}[mode]
-        lines.extend([f"RTX_CHORUS mode={mode} layers=2,8 heads=6 params={params}",
+        params = {"identity": 156, "proj": 884880, "lowrank": 344208, "fp8": 884880}[mode]
+        rank = " rank=128" if mode == "lowrank" else ""
+        lines.extend([f"RTX_CHORUS mode={mode}{rank} layers=2,8 heads=6 params={params}",
                       f"CHORUS_CHECK learned=1 mode={mode} layers=2,8"])
     return lines
 
@@ -198,8 +199,9 @@ def main():
     if len(set(args.seeds)) != len(args.seeds) or any(seed < 0 for seed in args.seeds):
         parser.error("seeds must be distinct nonnegative integers")
     experiment = git("branch", "--show-current")
-    if experiment == "experiment/chorus" and candidate_env not in ({"RTX_CHORUS": "identity"}, {"RTX_CHORUS": "proj"}):
-        parser.error("Use --candidate-env RTX_CHORUS=identity or RTX_CHORUS=proj alone on experiment/chorus")
+    chorus_modes = [{"RTX_CHORUS": m} for m in ("identity", "proj", "lowrank", "fp8")]
+    if experiment == "experiment/chorus" and candidate_env not in chorus_modes:
+        parser.error("Use --candidate-env RTX_CHORUS=identity|proj|lowrank|fp8 alone on experiment/chorus")
     if not experiment or experiment == BASELINE:
         raise RuntimeError(f"Expected an experiment branch. Current checkout: {experiment or 'detached HEAD'}")
     require_clean()

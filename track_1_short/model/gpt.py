@@ -684,6 +684,7 @@ class GPT(MoEMixin, nn.Module):
         # computed by one opaque kernel so x0_bigram is materialised once (perf/kernels/ngram_embed.py).
         x0_bigram = ngram_embedding(self.ngram_cache, bigram_input_seq, self.ngram_sign_pool,
                                     self.ng_norm_map[input_seq], ngram_sink)[None]        # (1, seq, ngram_dim)
+        chorus_prep = chorus.prepare(self, x0_bigram) if portable_config.CHORUS else None   # fp8 copies of z, once
 
         # Value embeddings - always computed (not precomputed)
         # Shifted .01 ... 234 structure on token value embeddings by @photomz
@@ -775,7 +776,7 @@ class GPT(MoEMixin, nn.Module):
                     ve_view = ve[i].view(B, T, self.num_heads, self.head_dim)
                     aux_v = ve_gate_out * ve_view
                     if i in chorus_reads:
-                        aux_v = aux_v + chorus.read(x0_bigram, ve_gate_head, *chorus_reads[i], self.head_dim)
+                        aux_v = aux_v + chorus.read(x0_bigram, ve_gate_head, *chorus_reads[i], self.head_dim, chorus_prep)
                     aux_v = aux_v.view(B, T, -1)
                 else:
                     aux_v = None
