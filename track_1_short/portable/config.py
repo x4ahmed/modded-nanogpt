@@ -22,6 +22,9 @@ CHORUS_MODE = os.environ.get("RTX_CHORUS", "off")
 if CHORUS_MODE not in ("off", "identity", "proj"):
     raise ValueError("RTX_CHORUS must be off, identity or proj")
 CHORUS = PORTABLE and CHORUS_MODE != "off"
+# Kernel profile of steps start:end into RTX_PROFILE_OUT (portable/profile_window.py); short runs only, default off.
+PROFILE_STEPS = os.environ.get("RTX_PROFILE_STEPS", "")
+PROFILE_OUT = os.environ.get("RTX_PROFILE_OUT", "")
 
 # The record's world: gradients are averaged over 8 ranks, so a step's summed microbatch gradients
 # are scaled by 1/8, whatever the number of microbatches.

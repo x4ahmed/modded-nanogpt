@@ -161,3 +161,19 @@ Fit over all windows: +1.591 ms per microbatch (+28.0 s) and −0.74 ms per step
   attention. Stages 4 and 5 have few whole windows (59 and 20 steps) and are noisy.
 - The code-reading estimate (0.3–0.4 ms elementwise + ~0.3 ms projection) covers less than half of 1.6 ms.
   The rest needs a kernel profile of one microbatch, control vs candidate.
+
+### Kernel profile (built 2026-12-27)
+
+`RTX_PROFILE_STEPS=start:end` (default off; needs `RTX_MAX_STEPS`, so never on a timed run) profiles that
+window of training steps, synchronized on both ends, and sums every GPU kernel by name into
+`RTX_PROFILE_OUT` (`track_1_short/portable/profile_window.py`). Inductor's kernel numbers are stripped so a
+moved kernel still matches. `tools/profile_compare.py` prints kernel and wall ms per microbatch for both
+profiles and the kernel groups that changed most: new, gone (a broken or replaced fusion) and changed.
+Tests: `tests/test_profile_window.py`. Steps 200–209 are in stage 1 (8 microbatches each, 80 in all).
+
+```bash
+source ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt && git pull --ff-only && for m in off proj; do RTX_CHORUS=$m RTX_WANDB_UPLOAD=0 RTX_MAX_STEPS=220 RTX_PROFILE_STEPS=200:210 RTX_PROFILE_OUT=logs/profile-chorus-$m.json TRAIN_SEED=999 bash run_rtx.sh; done && python tools/profile_compare.py logs/profile-chorus-off.json logs/profile-chorus-proj.json
+```
+
+Check first: in each `RTX_PROFILE` line, kernel_ms should be close to wall_ms. If it is far below, the
+profiler did not see the kernels inside the CUDA-graph replays.

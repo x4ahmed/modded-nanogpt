@@ -73,6 +73,7 @@ from track_1_short.portable.data import MicrobatchLoader, microbatch_cu_seqlens_
 from track_1_short.portable.grads import GradAccumulator
 from track_1_short.portable.kernel_checks import check_cplm_lut_matches_plain, check_moe_kernels
 from track_1_short.portable.memory import MemoryReport, gib
+from track_1_short.portable.profile_window import ProfileWindow
 from track_1_short.portable.sampled import PortableSampledSoftmax
 from track_1_short.portable.tables import LocalNgramTable, LocalTables, LocalValueEmbeds
 from track_1_short.sampled_softmax import ALL_CANDIDATE_COUNTS
@@ -338,6 +339,7 @@ def main():
     gc.disable()
     uncompiled.limit_yarn_rebuild(mb_tokens)
 
+    profile_window = ProfileWindow(rtx.PROFILE_STEPS, rtx.PROFILE_OUT, rtx.MAX_STEPS, print0)
     training_time_ms = 0
     loss_window = torch.zeros((), dtype=torch.float32, device=device)
     tokens_window = 0
@@ -398,8 +400,10 @@ def main():
             break
 
         stage, _ = schedule.lookup(step)
+        profile_window.before_step(step)
         batches = loader.next_step(stage.batch_size // mb_tokens, stage.train_max_seq_len)
         loss_window += trainer.train_step(step, batches, tables)
+        profile_window.after_step(step, stage.batch_size // mb_tokens)
         tokens_window += stage.batch_size
         if full_run:
             tail_averages.tick(step)
