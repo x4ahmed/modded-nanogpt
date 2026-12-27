@@ -125,6 +125,54 @@ model-extracted summaries of the papers and need checking against the PDFs befor
 Recommendation: progressive residual warmup next (free, untouched upstream), then the Chorus
 n-gram value path. Open choices for either go to the user before any build.
 
+## Review · Progressive residual warmup (2026-12-27)
+
+**Idea.** [ProRes](https://arxiv.org/abs/2603.05369) (Eq. 2) multiplies each layer's branch output
+by a fixed schedule α(l, t) = min(t / (T·l), 1), l = 1..L. Layer 1 switches on first, the deepest
+layer last, all are at 1 after T·L steps. Quality idea, no learned parameters.
+
+**Paper evidence.** AdamW, Llama-style Pre-LN, 100k steps, T = 1000 (untuned).
+C4 PPL 130M 14.67 → 14.30 (≈ −0.025 nats), 350M 12.36 → 11.74, 1.3B 10.32 → 9.86.
+Baselines that already scale depth gain less: LayerNorm Scaling 130M 14.45 → 14.22, Sandwich-LN
+14.55 → 14.50. 350M sweep (60k steps): total warmup 1k steps (1.7% of training) already gives
+15.21 → 14.60, best 12k–24k (20–40%) at 14.41, 48k worse. Linear beats sqrt, equal and reverse;
+reverse and stagewise-from-zero hurt. No Muon, no run under 60k steps, seeds not stated.
+
+**Against #422.**
+- No LR warmup: lr_mul starts at 1.0 and cools down over the last 80% of the main stages, so peak
+  LR lasts only the first ~200 steps. Muting deep layers then spends the high-LR window.
+- Already near identity at init: MLP c_proj starts at zero, and learned resid/post lambdas
+  rescale every branch. Attention O is random. Expect the smaller "already scaled" gains.
+- Muon/ANVIL and Adam updates are scale-invariant, so a small α slows a layer's forward share, not
+  its weight updates. Learned post-lambdas can partly compensate during the ramp.
+- Closest local result: progressive MLP width (+8.2 mnat). Early handicaps have hurt in 1,049 steps.
+
+**Cost.** α folds into existing scales: the attention o_gain (0-D), the MLP/MoE fold_p copy at
+quantization, and layer 10's MUDD mixes mu[9], mu[13]. No new kernels. Expected time change ≈ 0.
+α must be an address-stable buffer updated in place each step (CUDA graphs), like `_ssmax_cap`.
+
+**Loss model.** Central −0.0005, range −0.003 to +0.002. About a 1 in 5 chance of clearing the
+−0.002 bar. Being free, any repeatable gain would still pay at 8xH100.
+
+**Rules.** No data, validation or compile-flag change. The schedule depends only on the step.
+
+**Variants.**
+| Variant | Total warmup (11 layers) | Note |
+| --- | --- | --- |
+| A, paper ratio | T = 11, ~121 steps (12%) | The paper's main-run fraction |
+| B, short | T = 3, ~33 steps (3%) | Protects the peak-LR window |
+| C, long | T = 24, ~264 steps (25%) | The paper's best fraction, ends with stage 1 |
+| D, attention only | as A | MLP outputs already start at zero |
+
+**Open choices (to the user before any build):** warmup length (A, B, C or all three as one
+batch); layer index (physical depth 1–11 including the empty layers 4, 6, 7, 9, or counting only
+layers that have the branch); both branches or attention only; α at step 0 exactly 0 (paper) or
+1/(T·l) (avoids all-zero gradients in the first update); layer 10's MUDD-mixed branches and
+layer 8's parallel MLP included or not.
+
+**Pre-registration.** Seed 999 pair against fresh `f369135`. Expand to seeds 1000–1003 only if
+loss improves by more than 0.002 with no clear slowdown. Kill if loss is worse by more than 0.001.
+
 ## First paired result · RTX 5090
 
 | Experiment | Fresh #422 port loss / s | Candidate loss / s | Loss change | Time change |
