@@ -177,3 +177,18 @@ source ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt && git pull
 
 Check first: in each `RTX_PROFILE` line, kernel_ms should be close to wall_ms. If it is far below, the
 profiler did not see the kernels inside the CUDA-graph replays.
+
+#### Kernel profile result (2026-12-27, seed 999, steps 200–209, top 30 groups; header lines not yet seen)
+
+| Part | Delta ms per microbatch | What |
+| --- | --- | --- |
+| bf16 GEMMs (cutlass sm80 tiles, 6 more calls) | +0.57 | the projection: P_2 and P_8 forward, dz and dP backward |
+| Fused norm-backward reductions (2 gone, 1 new) | −0.03 | inductor regrouped them; no real cost |
+| One more norm-backward reduction (5 → 6) | +0.06 | extra gradient into the gate head / x0_bigram |
+| Gate and pad elementwise kernels | +0.07 | concat, sigmoid, pad, mul, their backward |
+| Rest of the top 30 | +0.04 | small, within noise |
+| **Top 30 sum** | **+0.71** | of the 1.6 ms the stage timing measured |
+
+- The projection is about a third of the cost, more than the code-reading guess (0.3 ms). Its 87 GFLOP per
+  microbatch run at about 150 TFLOPS, so the GEMMs are already efficient; only fewer or cheaper FLOPs help.
+- Open: whether the other ~0.9 ms is the tail of small kernels or idle GPU time (the compare header lines).
