@@ -1,6 +1,9 @@
 # Phase 5 · Progressive residual warmup (ProRes)
 
-**2026-12-27 · Built, not yet run.** Branch `experiment/prores` from `pr422-moe-baseline` at
+**Status 2026-12-27 · Closed: no variant helps.** Best is w32, neutral (−0.000265). Every longer
+ramp costs +0.006 to +0.008; ramping attention hurts most. Nothing to carry to 8xH100.
+
+Branch `experiment/prores` from `pr422-moe-baseline` at
 `f369135`. Review and loss model: `docs/phase5.md` (main checkout), "Review · Progressive residual
 warmup". Paper: [arXiv 2603.05369](https://arxiv.org/abs/2603.05369), Eq. 2–3.
 
@@ -60,3 +63,28 @@ depth-order test, attn vs mlp vs both as the branch test.
 The schedule depends only on the optimizer step. Upstream #422 runs the same 1,049 updates, so
 α(l, t) carries over unchanged and the fold points are the same model code. The cost should stay
 near zero on Hopper. A winner needs its own `-h100` branch and an interleaved pool.
+
+### Result (2026-12-27, seed 999, 5aeb2af)
+
+Five of seven pairs ran, in this order. After w126 and w32, the user stopped w262 partway through
+and dropped equal-w126.
+
+| Run | Baseline loss / s | Candidate loss / s | Loss delta | Time delta |
+| --- | --- | --- | --- | --- |
+| w126 | 3.297476 / 704.255 | 3.303879 / 694.731 | +0.006403 | −9.5 s (−1.35%) |
+| w32 | 3.297469 / 702.033 | 3.297204 / 696.610 | −0.000265 | −5.4 s (−0.77%) |
+| w63 | 3.297266 / 703.950 | 3.303282 / 701.224 | +0.006016 | −2.7 s (−0.39%) |
+| attn-w126 | 3.296648 / 701.736 | 3.304844 / 700.358 | +0.008196 | −1.4 s (−0.20%) |
+| mlp-w126 | 3.296668 / 723.643 | 3.299277 / 698.396 | +0.002609 | −25.2 s (−3.49%) |
+
+- Every pair passed `PRORES_CHECK final_alpha=1`. ProRes adds no compute, so the time deltas are
+  drift; the mlp-w126 control ran slowly (723.6 s).
+- The damage is a step, not a slope. A ramp ending at step 32 is neutral; ramps ending at 63 and 126
+  cost about the same (+0.0060, +0.0064). It sets in between steps 32 and 63, inside the
+  peak-learning-rate window (until step ~206).
+- Attention is the sensitive branch. Ramping attention alone (+0.0082) costs more than ramping both
+  branches together; ramping the MLP alone costs +0.0026. Muting attention while the MLP runs at
+  full strength seems to unbalance the residual stream.
+- The paper's −0.025 (130M Pre-LN, 100k AdamW steps) does not carry over to #422's 1,049-step run.
+  It fits progressive MLP width (+0.0082): holding parts of #422 back early costs loss.
+- Untested cause: the learned post-lambdas may grow during the ramp and overshoot when α reaches 1.
