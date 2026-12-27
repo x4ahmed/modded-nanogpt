@@ -123,7 +123,7 @@ model-extracted summaries of the papers and need checking against the PDFs befor
 | Rank | Paper | Idea for #422 | Paper result | Cost | Overlap with #422 |
 | --- | --- | --- | --- | --- | --- |
 | 1 | [Progressive Residual Warmup](https://arxiv.org/abs/2603.05369) | Scale each layer's branch by min(t/(T·l), 1) early in training; deeper layers switch on later | 130M Llama-style: C4 PPL 14.67 → 14.30 (≈ −0.025 nats), 50B tokens | No parameters; can fold into the existing post-lambdas | None found. Main risk: 1,049 steps need T rescaled (~10 steps), so layer 10 would warm up over ~10% of training |
-| 2 | [Chorus](https://arxiv.org/abs/2611.23386) | Feed the gated, projected n-gram vector into V (v ← v + g·P(z)) on value-embedding layers | vs residual-only n-gram tables (Engram): −0.014 BPB at 133M, 3 seeds | One projection per layer, about one extra V projection | #422 has token value embeddings and residual n-gram injection, never n-grams in V. Our table is 1/32 size |
+| 2 | [Chorus](https://arxiv.org/abs/2611.23386) | Feed the gated, projected n-gram vector into V (v ← v + g·P(z)) on value-embedding layers | vs Engram: −0.0097 BPB at 133M, 3 seeds (corrected from the PDF, see review) | One projection per layer, about one extra V projection | #422 has token value embeddings and residual n-gram injection, never n-grams in V. Our table is 1/32 size |
 | 3 | [Many Sites, Rich Gates](https://arxiv.org/abs/2612.13575) | Replace the scalar MUDD gate on n-gram injections with a per-channel GELU gate and output projection | −0.067 to −0.107 nats at 299M, but against a model with no n-gram tables | 2–3 768-wide matmuls per site | High: most of its gain is having tables at all, which #422 already does |
 | 4 | [Learning Less Is More](https://arxiv.org/abs/2605.10504) | Upper-half Q/K learning rate × 0.25 for the first ~4% of steps | −0.0187 at 270M, but only 0.018 PPL on a Llama-style model | Free (optimizer only) | Gain nearly vanishes on modern architectures |
 | 5 | [Symmetry Breaking](https://arxiv.org/abs/2601.22257) | Untrained per-batch random query and value biases | GPT-2 124M: about −0.03 with GELU (summary), large only with PReLU/ECD | Free | QK-norm and Muon untested; weak evidence |
@@ -181,6 +181,73 @@ layer 8's parallel MLP included or not.
 
 **Pre-registration.** Seed 999 pair against fresh `f369135`. Expand to seeds 1000–1003 only if
 loss improves by more than 0.002 with no clear slowdown. Kill if loss is worse by more than 0.001.
+
+## Review · Chorus n-gram value path (2026-12-27)
+
+**Idea.** [Chorus](https://arxiv.org/abs/2611.23386) (Chung and Du, v3) builds one shared n-gram
+vector z per token and reads it into the attention values of selected layers (Eq. 4):
+v ← v + g ⊙ P_l(s ⊙ z), with s = 2σ(A_l·norm(h)) a per-channel gate (d×d), P_l a per-layer d_v×d
+projection and g = 2σ(G_l·norm(h)[:32]) a per-head gate. It also injects z once at the input
+(Eq. 3). Paper: even layers; tables and gates zero-initialized, so gates start at 1 and the value
+path starts at 0. Quality idea; costs matmuls.
+
+**Paper evidence.** Validation BPB, 3 seeds, Muon backbone, 6k–10k updates of 524k targets, no
+token value embeddings in any comparison. FineWeb 133M (60M tables): plain 1.0823, Engram 1.0665,
+Chorus 1.0568 (−0.0097 vs Engram). 1B (one seed): Engram 0.9368, Chorus 0.9282. The gain over
+Engram holds from 20M to 9.6B table parameters. Ablations (ClimbMix 20.7M, one seed): input-only read
++0.0134, no layer-specific projection +0.0070, no channel gate s +0.0026, no conv +0.0014. Cost:
++11.4% MACs at 133M, wall-clock about 1.14x plain (summary numbers, not checked in the PDF).
+No short runs, no stacking on value embeddings.
+
+**Against #422.**
+- #422 already shares one hashed bigram + trigram table (2.0B parameters on the port, 65B on
+  8xH100) and adds it to the residual at layers 0, 1, 4, 5, 9 with per-token MUDD gates. That is
+  Engram-like, so the paper's Chorus vs Engram gap is the right anchor, not Chorus vs plain.
+- Layer 10 already has a crude value path: its MUDD value mix reads cache[0], the input residual that
+  holds the n-gram injection, with per-token gates. The test should target other layers.
+- Token value embeddings on layers 1, 2, 8, 10 already give V a gated per-token prior. The paper
+  removed these from every comparison.
+- Our z is the raw signed bigram + trigram sum, without Chorus's token table U, conv or a gate.
+  The paper credits U and the refinements with large parts of its gain.
+- Our track record: paper gains shrank 3–6x or reversed (value gate −0.0091 → −0.0016, ProRes
+  −0.025 → +0.006).
+
+**Cost.** Per read layer, the faithful form adds two 768×768 matmuls (A_l, P_l) per token, about
+1.2M multiply-adds. Four layers is about +5% of the model's matmul work outside the output head,
+likely +4–6% time. The value gate's +4.45% for elementwise work alone shows extra passes over V
+are not free. An identity read (P = I, no A) adds only an elementwise add into the existing aux_v
+path. The n-gram vector is already computed once per token, so no new table reads.
+
+**Price.** The port step-cut line (26 fewer steps: +4.3 mnat for −1.85%) values about 0.43% time per
+mnat. At +5% time, faithful Chorus would need about −0.012 to pay; at ≤ +1%, about −0.0023.
+
+**Loss model.** Central −0.0015, range +0.001 to −0.005, for the faithful form on two to four layers.
+Identity read: central −0.0005. About a 1 in 6 chance that either clears −0.002 at a price that pays.
+
+**Rules.** No data, validation or compile-flag change. New parameters are trained in the run.
+New per-step tensors need address-stable buffers for the CUDA graphs.
+
+**Variants.**
+| Variant | Read layers | Projection and gates | Est. time | Note |
+| --- | --- | --- | --- | --- |
+| A, identity | 2, 8 (value-embedding layers, no MUDD value path) | P = I; per-head gate on [h:6, z:6], like the ve gate | +0–0.5% | Nearly free; z added next to the token value embedding |
+| B, projected | 2, 8 | P_l zero-init + per-head gate (no A) | +1.5–2.5% | The paper's main lever (layer-specific projection) |
+| C, faithful | 0, 2, 8 (even attention layers except 10) | A_l, P_l, G_l as Eq. 4 | +4–6% | Closest to the paper; likely too slow to pay |
+| D, all value layers | 0, 1, 2, 3, 5, 8 | as B | +4–5% | Upper bound on the effect |
+
+Half-width value layers 1 and 8 (v_dim 64 per head, 384 total) need P_l of 384×768 or the first 384
+channels of z for A.
+
+**Recommendation.** Run A and B as one batch (two seed-999 pairs, about 1 h). A tells whether
+n-grams in V help at all; B whether a learned projection is worth its cost. C and D only if B clears
+the bar. Go: loss better than −0.002 at ≤ +1% time (A), or a gain of at least 1 mnat per 0.43% time
+(B). Kill: loss worse than +0.001.
+
+**Open choices (to the user before any build):** read layers (2 and 8, or 1, 2, 8, or the paper's
+even layers); identity, projection, or both as a batch; the gate (reuse the ve gate inputs, the
+paper's 32-channel per-head gate, or none); gate init (paper: z-path starts at 0 through zero-init P;
+for A, a gate bias that starts it small); half-width layers 1 and 8 (project to 384 or skip them);
+whether to add Chorus's token table U or conv to z (not planned: more parameters and kernels).
 
 ## First paired result · RTX 5090
 
