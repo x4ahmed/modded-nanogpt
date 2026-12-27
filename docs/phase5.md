@@ -273,6 +273,8 @@ whether to add Chorus's token table U or conv to z (not planned: more parameters
 
 **Built 2026-12-27** on [`experiment/chorus`](https://github.com/x4ahmed/modded-nanogpt/blob/experiment/chorus/docs/chorus.md): variants A and B on layers 2 and 8 (user), the value-embedding gate form, layer 8 projected to 384. Own choices: zero init (step 0 = control), Adam settings from `ve_gate_bank` and MUDD.
 
+**Seed 999 result 2026-12-27:** B proj −0.004199 at +2.524% time (best Phase 5 gain, about 3x the central guess above), but it needs ~5.9 mnat at the port price, so it misses its bar. A identity −0.001082 at +3.212%, misses. Identity costs more time than proj, so the fixed read path is the cost to cut. Table in docs/chorus.md on the branch.
+
 ## First paired result · RTX 5090
 
 | Experiment | Fresh #422 port loss / s | Candidate loss / s | Loss change | Time change |
