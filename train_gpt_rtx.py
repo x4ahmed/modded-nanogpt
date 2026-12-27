@@ -68,6 +68,7 @@ from track_1_short.perf.kernels.moe_mlp import prime_grouped_stage_cache
 from track_1_short.perf.kernels.sampled_cross_entropy import SAMPLED_CE_KERNELS, SAMPLED_CE_LUT_KERNELS
 from track_1_short.perf.pinned_batches import PinnedBatchStaging
 from track_1_short.portable import config as rtx
+from track_1_short.portable import prores
 from track_1_short.portable.attention import build_training_window_masks, build_window_masks, check_truncated_backward
 from track_1_short.portable.data import MicrobatchLoader, microbatch_cu_seqlens_rows, validation_batches
 from track_1_short.portable.grads import GradAccumulator
@@ -142,6 +143,8 @@ class Trainer:
         # with nothing in flight here, right after the update is the same point, in its order: attention, the
         # experts' column-major cache (their rows were quantized by the optimizer's publication), the MLP. lm_head
         # only changes on Adam steps, so only those refresh its fp8 copies.
+        if rtx.PRORES:  # the next step's alpha, before the refresh folds it into the MLP scales
+            prores.set_step(self.uncompiled, step + 1)
         self.uncompiled.quantize_attn_fp8()
         self.uncompiled.build_moe_cols()
         self.uncompiled.quantize_mlp_fp8(refresh_lm=do_adam)
@@ -204,6 +207,8 @@ def main():
     # Every MoE kernel against torch on this card (a failing grouped GEMM moves to cuBLAS), before anything trains on them.
     assert model.moe_bank.size(1) == MOE_HIDDEN
     print0(f"RTX_MOE pr=422 experts={MOE_EXPERTS} hidden={model.moe_bank.size(1)} topk={MOE_TOPK}", console=True)
+    if rtx.PRORES:
+        print0(prores.startup_line(model), console=True)
     problem = check_moe_kernels(print0)
     assert problem is None, f"[moe] {problem}"
     print0(f"[kernels] dense G3 (Gluon) {mlp_g3._g3_ok[0]} ({mlp_g3.G3_FALLBACK_REASON}), grouped MoE G3 {moe_mlp.MOE_G3} "
@@ -316,6 +321,8 @@ def main():
     sampled.reset()
     del initial_state
     uncompiled.rearm_fp8_bootstrap()
+    if rtx.PRORES:
+        prores.set_step(uncompiled, 0)
     uncompiled.quantize_attn_fp8()
     uncompiled.quantize_mlp_fp8(refresh_lm=True)
     uncompiled.quantize_moe_full()
@@ -374,6 +381,8 @@ def main():
                     val_loss += model(batch.inputs, batch.targets, batch.cum_seqlens, batch.ngram_ids, cfg,
                                       window_masks=masks).mean()
             val_loss /= len(val_batches)
+            if last_step and full_run and rtx.PRORES:
+                prores.check_final(uncompiled, print0)
             del val_batches
             print0(f"step:{step}/{total_steps} val_loss:{val_loss.item():.6f} train_time:{training_time_ms:.0f}ms "
                    f"step_avg:{training_time_ms / max(step, 1):.2f}ms", console=True)

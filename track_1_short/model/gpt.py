@@ -34,6 +34,7 @@ from track_1_short.perf.kernels.qkv_rope import compute_ssmax_log_n
 from track_1_short.perf.kernels.value_embed import value_embed_lookup
 from track_1_short.perf.residual_fusion import rms_norm_with_head, scale, scale_add
 from track_1_short.portable import config as portable_config
+from track_1_short.portable import prores
 from track_1_short.sampled_softmax import SampledLoss
 
 # Layer topology (11 layers). Depth cut from record #360 (ANVIL2), one layer deeper: layers 7 and 9 are
@@ -209,6 +210,9 @@ class GPT(MoEMixin, nn.Module):
         self.init_mudd(num_layers, model_dim)
         self.init_mudd_gate(model_dim)
         self.init_cplm(model_dim)
+        if portable_config.PRORES:
+            prores.init_schedule(self, portable_config.PRORES_STEPS, portable_config.PRORES_SHAPE,
+                                 portable_config.PRORES_BRANCHES, NO_ATTN_LAYERS, NO_MLP_LAYERS)
 
         # Auto-label parameters
         for name, param in self.named_parameters():
@@ -651,8 +655,10 @@ class GPT(MoEMixin, nn.Module):
         log_n_short, log_n_short_paired, log_n_long = compute_ssmax_log_n(seqlens, input_seq.size(0), self._ssmax_cap)
         resid_lambdas_attn = self.resid_lambdas[:, 0].bfloat16().unbind(0)
         resid_lambdas_mlp  = self.resid_lambdas[:, 1].bfloat16().unbind(0)
-        post_lambdas_attn = self.post_lambdas[:, 0].bfloat16().unbind(0)
-        post_lambdas_mlp  = self.post_lambdas[:, 1].bfloat16().unbind(0)
+        # ProRes: each branch's post-lambda carries its warmup alpha (exactly the post-lambda once alpha = 1).
+        post = self.post_lambdas * self._prores_alpha if portable_config.PRORES else self.post_lambdas
+        post_lambdas_attn = post[:, 0].bfloat16().unbind(0)
+        post_lambdas_mlp  = post[:, 1].bfloat16().unbind(0)
         ve_gates = [None] * self.num_layers
         for layer, gate in zip(VALUE_EMBED_GATE_LAYERS, self.ve_gate_bank.unbind(0)):
             ve_gates[layer] = gate
@@ -793,7 +799,8 @@ class GPT(MoEMixin, nn.Module):
                     xsa_alpha=xsa_alphas[i],
                     train_max_seq_len=train_max_seq_len,
                     # The post-lambda rides the output projection, except on the MUDD layer (mu[9] is per-token).
-                    o_gain=post_lambdas_attn[i] if mu is None else None,
+                    o_gain=post_lambdas_attn[i] if mu is None else (
+                        self._prores_alpha[i, 0].bfloat16() if portable_config.PRORES else None),
                     log_n=log_n_i,
                     ssmax_s=ssmax_s_by_layer[i],
                     block_mask=block_masks[i],
@@ -831,6 +838,8 @@ class GPT(MoEMixin, nn.Module):
                 mlp_out, aux = self._moe(i, mlp_in, moe_weights, fold_p)
                 moe_aux = moe_aux + aux
             if mu is not None:
+                if portable_config.PRORES:  # the MUDD layer's MLP output, which no post-lambda carries
+                    mlp_out = mlp_out * self._prores_alpha[i, 1].to(mlp_out.dtype)
                 x = mu[12] * x + mu[13] * mlp_out
             elif fold_p is not None:
                 x = scale(resid_lambdas_mlp[i], x) + mlp_out
@@ -999,7 +1008,8 @@ class GPT(MoEMixin, nn.Module):
         # Post-lambda folded into the down-projection scale (bf16-rounded, as the forward uses it): a slot folds
         # its layer's, the parallel slot layer 8's (_mlp_fold_src). The last layer's slot never folds (its
         # post-lambda is mu[13]): it reads the appended 1.
-        post_lambdas = self.post_lambdas[:, 1].bfloat16().float()
+        post_lambdas = self.post_lambdas[:, 1] * self._prores_alpha[:, 1] if portable_config.PRORES else self.post_lambdas[:, 1]
+        post_lambdas = post_lambdas.bfloat16().float()
         self._mlp_fold_p.copy_(torch.cat([post_lambdas, post_lambdas.new_ones(1)]).index_select(0, self._mlp_fold_src))
         torch.mul(self._mlp_down_scales, self._mlp_fold_p, out=self._mlp_down_scales_folded)
         torch.mul(self._mlp_dq_bwd, self._mlp_fold_p, out=self._mlp_dq_bwd_folded)

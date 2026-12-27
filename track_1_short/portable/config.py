@@ -17,6 +17,15 @@ under PORTABLE and default to values sized for one 32 GB RTX 5090:
 import os
 
 PORTABLE = os.environ.get("PORTABLE") == "1"
+# Progressive residual warmup (portable/prores.py); RTX_PRORES_STEPS=0 (default) = the #422 port.
+PRORES_STEPS = int(os.environ.get("RTX_PRORES_STEPS", "0"))
+PRORES_SHAPE = os.environ.get("RTX_PRORES_SHAPE", "linear")
+PRORES_BRANCHES = os.environ.get("RTX_PRORES_BRANCHES", "both")
+if PRORES_STEPS < 0 or PRORES_SHAPE not in ("linear", "equal") or PRORES_BRANCHES not in ("both", "attn", "mlp"):
+    raise ValueError("RTX_PRORES_STEPS >= 0, RTX_PRORES_SHAPE linear|equal, RTX_PRORES_BRANCHES both|attn|mlp")
+if PRORES_STEPS == 0 and ("RTX_PRORES_SHAPE" in os.environ or "RTX_PRORES_BRANCHES" in os.environ):
+    raise ValueError("RTX_PRORES_SHAPE / RTX_PRORES_BRANCHES need RTX_PRORES_STEPS > 0")
+PRORES = PORTABLE and PRORES_STEPS > 0
 
 # The record's world: gradients are averaged over 8 ranks, so a step's summed microbatch gradients
 # are scaled by 1/8, whatever the number of microbatches.

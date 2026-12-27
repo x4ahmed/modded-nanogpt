@@ -37,37 +37,52 @@ class PairedRunTests(unittest.TestCase):
     def test_production_settings(self):
         import runpy
         from types import SimpleNamespace
-        import shlex
-        flags = {"RTX_CONTEXT_DEMAND": "1"}
-        launch = (ROOT / "tools/run_context_demand.sh").read_text()
-        self.assertIn("--seeds 999 --label context-demand-all ", launch)
-        self.assertIn("set -euo pipefail", launch)
-        self.assertNotIn("--fused-control", launch)
-        args = shlex.split(launch.split("exec python -u ")[1])
-        self.assertEqual(args.count("--candidate-env"), 1)
+        flags = {"RTX_PRORES_STEPS": "126", "RTX_PRORES_SHAPE": "equal", "RTX_PRORES_BRANCHES": "attn"}
+        batch = (ROOT / "tools/run_prores_batch.sh").read_text()
+        self.assertIn("set -euo pipefail", batch)
+        self.assertIn("--seeds 999 --label \"prores-$name\"", batch)
         check = runpy.run_path(str(ROOT / "tests/check_rtx5090.py"))["configure"]
         with patch.dict(os.environ, flags):
             check(SimpleNamespace(seed=999, val_seq_len=65536))
             for key, value in flags.items():
-                self.assertEqual(args[args.index("--candidate-env") + 1], f"{key}={value}")
                 self.assertEqual(os.environ[key], value)
                 self.assertNotIn(key, pair.run_env(999))
         self.assertEqual(pair.proof_lines(flags), [
             'RTX_MOE pr=422 experts=8 hidden=1024 topk=1',
-            'RTX_CONTEXT_DEMAND layers=0,1,2,3,5,8,10 heads=6 params=810',
-            'CONTEXT_DEMAND_CHECK score_varies=1 active_layers=0,1,2,3,5,8,10',
+            'RTX_PRORES steps=126 shape=equal branches=attn layers=0,1,2,3,4,5,6,8,10 depth=9',
+            'PRORES_CHECK final_alpha=1 ramp_end_step=126',
         ])
+        self.assertEqual(pair.proof_lines({"RTX_PRORES_STEPS": "32"})[1],
+                         'RTX_PRORES steps=32 shape=linear branches=both layers=0,1,2,3,4,5,6,8,10 depth=9')
 
-    def test_launcher_hands_off_before_any_checkout(self):
-        wrapper = (ROOT / "tools/run_context_demand.sh").read_text()
-        self.assertNotIn("git switch", wrapper)
-        self.assertIn("exec python -u tools/run_pair.py --check-baseline", wrapper)
+    def test_batch_grid_is_pre_registered(self):
+        import re
+        batch = (ROOT / "tools/run_prores_batch.sh").read_text()
+        grid = dict(re.findall(r'\[([a-z0-9-]+)\]="([^"]+)"', batch))
+        self.assertEqual(grid, {
+            "w126": "126 linear both", "w32": "32 linear both", "w63": "63 linear both",
+            "w262": "262 linear both", "equal-w126": "126 equal both", "attn-w126": "126 linear attn",
+            "mlp-w126": "126 linear mlp"})
+        order = re.search(r"ORDER=\(([^)]*)\)", batch).group(1).split()
+        self.assertEqual(sorted(order), sorted(grid))
+        # Only the first pair re-checks the frozen control; every pair runs the candidate gate.
+        self.assertIn("(( first )) && check=(--check-baseline)", batch)
+        self.assertIn('exec bash "$copy"', batch)  # runs from a copy outside the checkout
 
-    def test_context_demand_pair_order_and_proof(self):
-        import shlex
-        launch = (ROOT / "tools/run_context_demand.sh").read_text()
-        args = shlex.split(launch.split("exec python -u ")[1])
-        candidate = "experiment/context-demand-all"
+    def test_prores_branch_requires_steps_and_only_prores_keys(self):
+        for argv in (["pair"], ["pair", "--candidate-env", "RTX_PRORES_SHAPE=equal"],
+                     ["pair", "--candidate-env", "RTX_PRORES_STEPS=0"],
+                     ["pair", "--candidate-env", "RTX_PRORES_STEPS=126", "--candidate-env", "RTX_MOE_HIDDEN=768"]):
+            state = {"branch": "experiment/prores"}
+            with patch.object(pair, "git", fake_git(state)), patch.object(pair.subprocess, "run") as run, \
+                    patch.object(sys, "argv", argv), self.assertRaises(SystemExit):
+                pair.main()
+            run.assert_not_called()
+
+    def test_prores_pair_order_and_proof(self):
+        candidate = "experiment/prores"
+        args = ["pair", "--check-baseline", "--seeds", "999", "--label", "prores-w126",
+                "--candidate-env", "RTX_PRORES_STEPS=126"]
         for fault in ("missing", "leaked", None):
             state = {"branch": candidate}
             events = []
@@ -76,20 +91,20 @@ class PairedRunTests(unittest.TestCase):
                     return
                 env = kwargs["env"]
                 active = state["branch"] == candidate
-                self.assertEqual(env.get("RTX_CONTEXT_DEMAND"), "1" if active else None)
+                self.assertEqual(env.get("RTX_PRORES_STEPS"), "126" if active else None)
                 events.append((command[0] == "bash", active, env["TRAIN_SEED"]))
                 if command[0] == "bash":
                     proof = pair.proof_lines(env)
                     if fault == "missing" and active:
                         proof.pop()
                     if fault == "leaked" and not active:
-                        proof.append("CONTEXT_DEMAND_CHECK unexpected")
+                        proof.append("PRORES_CHECK unexpected")
                     (root / "logs" / f"arm-{len(events)}.console.txt").write_text(
                         "\n".join(proof) + "\nstep:1049/1049 val_loss:3.29\n"
                         "final_val_loss=3.29 training_time_ms=710000\n")
             with (tempfile.TemporaryDirectory() as tmp, patch.object(pair, "ROOT", Path(tmp)) as root,
                   patch.object(pair, "git", fake_git(state)), patch.object(pair.subprocess, "run", run),
-                  patch.dict(os.environ, RTX_CONTEXT_DEMAND="1"), patch.object(sys, "argv", args)):
+                  patch.dict(os.environ, RTX_PRORES_STEPS="126"), patch.object(sys, "argv", args)):
                 if fault:
                     with self.assertRaisesRegex(RuntimeError, "Missing architecture|Unexpected training"):
                         pair.main()
