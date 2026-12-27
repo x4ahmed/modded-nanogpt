@@ -8,7 +8,12 @@ document attention, confounding any result.
 
 **2026-12-27 · [Projection value gate, seed 999](https://github.com/x4ahmed/modded-nanogpt/blob/experiment/value-gate/docs/value-gate.md).**
 All seven attention layers, 4,650 parameters. Loss −0.001563, time +31.999 s (+4.453%). Missed the
-0.002 bar and cost 2–9x the estimated time; not expanded. **Next: the ProRes grid** (seven pairs).
+0.002 bar and cost 2–9x the estimated time; not expanded.
+
+**2026-12-27 · [Progressive residual warmup grid, seed 999](https://github.com/x4ahmed/modded-nanogpt/blob/experiment/prores/docs/prores.md). Closed.**
+Five pairs. A ramp ending at step 32 was neutral (−0.000265); ramps ending at 63 or 126 cost
++0.0060 and +0.0064. Attention only cost +0.0082, MLP only +0.0026. Holding layers back during
+#422's peak-learning-rate steps costs loss, as progressive MLP width did.
 
 **2026-12-26 · [All seven attention layers, seed 999](https://github.com/x4ahmed/modded-nanogpt/blob/803038f/docs/context-demand.md).**
 Loss fell by 0.001342 and time rose by 2.804%. The gain fell short of the
