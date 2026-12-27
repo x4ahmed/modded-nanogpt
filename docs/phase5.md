@@ -170,6 +170,8 @@ layers that have the branch); both branches or attention only; α at step 0 exac
 1/(T·l) (avoids all-zero gradients in the first update); layer 10's MUDD-mixed branches and
 layer 8's parallel MLP included or not.
 
+**Built 2026-12-27** as a seven-pair grid on [`experiment/prores`](https://github.com/x4ahmed/modded-nanogpt/blob/experiment/prores/docs/prores.md) (user: test as many combinations as useful). Fixed: rank over the 9 non-empty layers, both MUDD-layer branches included, α starts at (t + 1).
+
 **Pre-registration.** Seed 999 pair against fresh `f369135`. Expand to seeds 1000–1003 only if
 loss improves by more than 0.002 with no clear slowdown. Kill if loss is worse by more than 0.001.
 
