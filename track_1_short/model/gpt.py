@@ -34,6 +34,7 @@ from track_1_short.perf.kernels.qkv_rope import compute_ssmax_log_n
 from track_1_short.perf.kernels.value_embed import value_embed_lookup
 from track_1_short.perf.residual_fusion import rms_norm_with_head, scale, scale_add
 from track_1_short.portable import config as portable_config
+from track_1_short.portable import chorus
 from track_1_short.sampled_softmax import SampledLoss
 
 # Layer topology (11 layers). Depth cut from record #360 (ANVIL2), one layer deeper: layers 7 and 9 are
@@ -209,6 +210,8 @@ class GPT(MoEMixin, nn.Module):
         self.init_mudd(num_layers, model_dim)
         self.init_mudd_gate(model_dim)
         self.init_cplm(model_dim)
+        if portable_config.CHORUS:
+            chorus.init_read(self, portable_config.CHORUS_MODE, [self.attn_v_dim(layer) for layer in chorus.LAYERS])
 
         # Auto-label parameters
         for name, param in self.named_parameters():
@@ -656,6 +659,7 @@ class GPT(MoEMixin, nn.Module):
         ve_gates = [None] * self.num_layers
         for layer, gate in zip(VALUE_EMBED_GATE_LAYERS, self.ve_gate_bank.unbind(0)):
             ve_gates[layer] = gate
+        chorus_reads = chorus.weights(self) if portable_config.CHORUS else {}
         xsa_alphas = [None] * self.num_layers
         x0_gates = [None] * self.num_layers
         bigram_gates = [None] * self.num_layers
@@ -769,7 +773,10 @@ class GPT(MoEMixin, nn.Module):
                     gate_in = torch.cat([ve_gate_head, ve[i][None, ..., :VALUE_EMBED_GATE_CHANNELS]], dim=-1)
                     ve_gate_out = 2 * torch.sigmoid(F.linear(gate_in, ve_gates[i])).view(B, T, self.num_heads, 1)
                     ve_view = ve[i].view(B, T, self.num_heads, self.head_dim)
-                    aux_v = (ve_gate_out * ve_view).view(B, T, -1)
+                    aux_v = ve_gate_out * ve_view
+                    if i in chorus_reads:
+                        aux_v = aux_v + chorus.read(x0_bigram, ve_gate_head, *chorus_reads[i], self.head_dim)
+                    aux_v = aux_v.view(B, T, -1)
                 else:
                     aux_v = None
 

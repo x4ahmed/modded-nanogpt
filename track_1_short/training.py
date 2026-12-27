@@ -130,6 +130,18 @@ class TrainingManager():
             "moe_router", "moe_bank", "mlp_bank",
         ]
 
+        if hasattr(model, "chorus_gate"):
+            # Chorus n-gram value read (portable/chorus.py): the gate as ve_gate_bank, the identity scale the
+            # same without weight decay, the projection as MUDD's projections.
+            settings = {"chorus_gate": dict(self.param_table["ve_gate_bank"]),
+                        "chorus_scale": dict(self.param_table["ve_gate_bank"], wd_mul=0.0),
+                        "chorus_proj": dict(self.param_table["mudd_w1"])}
+            for label in ("chorus_gate", "chorus_scale", "chorus_proj"):
+                if hasattr(model, label):
+                    self.param_table[label] = settings[label]
+                    self.scatter_order.append(label)
+                    self.work_order.append(label)
+
         self.adam_defaults = adam_defaults = dict(
             lr=0.008,
             eps=1e-10,

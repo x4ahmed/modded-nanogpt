@@ -17,6 +17,11 @@ under PORTABLE and default to values sized for one 32 GB RTX 5090:
 import os
 
 PORTABLE = os.environ.get("PORTABLE") == "1"
+# Chorus n-gram value read on attention layers 2 and 8 (portable/chorus.py); default off = the #422 port.
+CHORUS_MODE = os.environ.get("RTX_CHORUS", "off")
+if CHORUS_MODE not in ("off", "identity", "proj"):
+    raise ValueError("RTX_CHORUS must be off, identity or proj")
+CHORUS = PORTABLE and CHORUS_MODE != "off"
 
 # The record's world: gradients are averaged over 8 ranks, so a step's summed microbatch gradients
 # are scaled by 1/8, whatever the number of microbatches.
