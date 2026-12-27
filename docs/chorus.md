@@ -230,6 +230,31 @@ Pre-registered reading, each variant on its five pairs (seeds 999–1003), again
 - Keeps the gain: mean below −0.002 and lower on at least 4 of 5. Matches proj: mean ≤ −0.0029.
 - Cost: kernel ms per microbatch over `off` in this batch's profiles × 17,620 microbatches, as a share of the
   control's mean run time. Proj for reference: 0.747 ms → 13.2 s ≈ 1.9%, which needs 4.4 mnat; it gives 3.9.
-- Pays (kernel basis): gain in mnat at least cost / 0.43%.
+- Pays (kernel basis): gain in mnat at least cost / 0.43%. Loosened by the user (2026-12-27, before any variant
+  result), see below.
 - Kill: mean above −0.001 (the gain is mostly gone), or a nonfinite read.
 - The measured port time is reported too, but it does not decide.
+
+## Stacked GEMM and the looser pay rule (2026-12-27, pre-registered)
+
+User decisions (2026-12-27): the port's idle gaps should mostly vanish on 8xH100, so only kernel time is priced;
+cut the kernel part without touching the gain; add one GEMM for both layers.
+
+- `RTX_CHORUS=stacked`: proj's math with P_2 and P_8 stacked into one [1152, 768] weight, so both reads are one
+  GEMM forward and one each for dz and dP (3 GEMMs instead of 6). Same zero start, same Adam settings, 884,880
+  parameters. CPU test: equal to proj in fp64 (reads and all gradients to 1e-12). Suite 100/100.
+- Built after `tools/run_chorus_variants.sh` started; that batch (lowrank, fp8) runs unchanged.
+
+Pay rule for every Chorus variant (user, "within noise"):
+- Cost = profiled kernel ms per microbatch over `off` × 17,620 microbatches, as a share of the control's mean time;
+  break-even = cost / 0.43% in mnat. Idle time and port wall time do not count.
+- H100 candidate if break-even ≤ the top of the gain's 95% CI (mean + t(0.975, n−1) · SD / √n).
+- Proj by this rule: 0.747 ms → 1.88% → 4.38 mnat against a CI top of 3.90 + 2.776 · 0.81 / √5 = 4.90 mnat: passes.
+- stacked runs one pair (seed 999), as its math is proj's: it carries proj's 5-seed gain if its seed-999 change is
+  within 0.0015 of proj's seed-999 mean (−0.00457, two runs); its cost comes from its own profile.
+
+Run after the variant batch ends (do not pull while it runs: run_pair switches branches):
+
+```bash
+source ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt && git switch experiment/chorus && git pull --ff-only && RTX_CHORUS=stacked RTX_WANDB_UPLOAD=0 RTX_MAX_STEPS=220 RTX_PROFILE_STEPS=200:210 RTX_PROFILE_OUT=logs/profile-variants-stacked.json TRAIN_SEED=999 bash run_rtx.sh 2>&1 | tee logs/profile-variants-stacked.console.txt | grep -E "^(RTX_PROFILE|RTX_CHORUS) " && python tools/profile_compare.py logs/profile-variants-off.json logs/profile-variants-stacked.json --top 12 | tee logs/profile-stacked-compare.txt && python -u tools/run_pair.py --seeds 999 --label chorus-stacked --candidate-env RTX_CHORUS=stacked 2>&1 | tee logs/pair-chorus-stacked.console.txt
+```

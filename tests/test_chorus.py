@@ -42,7 +42,7 @@ class ChorusTests(unittest.TestCase):
                 return runpy.run_path(str(ROOT / "track_1_short/portable/config.py"))
         self.assertFalse(cfg(PORTABLE="1")["CHORUS"])
         self.assertFalse(cfg(RTX_CHORUS="proj")["CHORUS"])  # port knobs only under PORTABLE
-        for mode in ("identity", "proj", "lowrank", "fp8"):
+        for mode in ("identity", "proj", "lowrank", "fp8", "stacked"):
             c = cfg(PORTABLE="1", RTX_CHORUS=mode)
             self.assertTrue(c["CHORUS"])
             self.assertEqual(c["CHORUS_MODE"], mode)
@@ -254,6 +254,45 @@ class LowRankAndFp8Tests(unittest.TestCase):
             m.chorus_down[1, 0, 0] = float("inf")
         with self.assertRaisesRegex(RuntimeError, "nonfinite"):
             chorus.check_learned(m, print)
+
+    def test_stacked_equals_proj(self):
+        """stacked is proj's math in one GEMM: same reads, same gradients, the same parameter count."""
+        torch.manual_seed(9)
+        p, s = stub("proj"), stub("stacked")
+        self.assertEqual(tuple(s.chorus_proj.shape), (1152, 768))
+        self.assertEqual((chorus.used_params(s), chorus.labels(s)), (884_880, ("chorus_gate", "chorus_proj")))
+        self.assertEqual(chorus.startup_line(s), "RTX_CHORUS mode=stacked layers=2,8 heads=6 params=884880")
+        z0 = torch.randn(1, 4, DIM).bfloat16()
+        for layer, (g, r) in chorus.weights(s).items():   # zero start = control
+            self.assertEqual(chorus.read(z0, z0[..., :6], g, r, HD, chorus.prepare(s, z0)).abs().max().item(), 0.0)
+        p2, p8 = 0.05 * torch.randn(768, DIM), 0.05 * torch.randn(384, DIM)
+        gate = 0.5 * torch.randn(2, H, 12)
+        with torch.no_grad():
+            for m in (p, s):
+                m.chorus_gate.copy_(gate.double())
+            p.chorus_proj[0].copy_(p2.double()); p.chorus_proj[1, :384].copy_(p8.double())
+            s.chorus_proj.copy_(torch.cat([p2, p8]).double())
+        z, head = torch.randn(2, 9, DIM), torch.randn(2, 9, 6)
+        grads, outs = [], []
+        for m in (p, s):
+            m.double()
+            zz = z.double().requires_grad_()
+            prep = chorus.prepare(m, zz)
+            out = torch.stack([chorus.read(zz, head.double(), *chorus.weights(m)[l], HD, prep) for l in chorus.LAYERS])
+            (out * torch.linspace(-1, 1, out.numel(), dtype=torch.float64).view(out.shape)).sum().backward()
+            outs.append(out)
+            grads.append((zz.grad, m.chorus_gate.grad,
+                          torch.cat([m.chorus_proj.grad[0], m.chorus_proj.grad[1, :384]]) if m is p else m.chorus_proj.grad))
+        torch.testing.assert_close(outs[1], outs[0], rtol=1e-12, atol=1e-12)
+        for a, b in zip(*grads):
+            torch.testing.assert_close(b, a, rtol=1e-12, atol=1e-12)
+        lines = []
+        chorus.check_learned(s, lambda t, console=False: lines.append(t))
+        self.assertEqual(lines[-1], "CHORUS_CHECK learned=1 mode=stacked layers=2,8")
+        with torch.no_grad():
+            s.chorus_proj[768:].zero_()   # layer 8's rows idle
+        with self.assertRaisesRegex(RuntimeError, "Inactive"):
+            chorus.check_learned(s, print)
 
     @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 9),
                          "needs a GPU with fp8 GEMMs (sm89+)")

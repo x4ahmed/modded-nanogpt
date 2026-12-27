@@ -12,6 +12,8 @@ then 6 of the added vector; user decision 2026-12-27). The read r:
     lowrank:              r = U_l (V_l z), rank 128 (user decision 2026-12-27), U_2 [768, 128], U_8 [384, 128]
     fp8:                  proj's r = P_l z with the three GEMMs in fp8 (user decision 2026-12-27): e4m3 z and P,
                           e5m2 gradient, each scaled by its own current amax
+    stacked:              proj's math, with P_2 and P_8 stacked into one [1152, 768] weight (user decision
+                          2026-12-27), so both layers' reads are one GEMM forward and one each for dz and dP
 Layers 2 and 8 (user decision): value-embedding layers without MUDD's value path (layer 10 has one).
 
 Own choices (labelled, not from the paper): lam, P and U start at zero and G at zero (gate 1), so step 0
@@ -28,7 +30,7 @@ import torch.nn.functional as F
 from torch import nn
 
 LAYERS = (2, 8)
-MODES = ("identity", "proj", "lowrank", "fp8")
+MODES = ("identity", "proj", "lowrank", "fp8", "stacked")
 GATE_CHANNELS = 6  # #422's VALUE_EMBED_GATE_CHANNELS
 RANK = 128         # lowrank (user decision 2026-12-27)
 V_SEED = 2611      # lowrank's private generator for V
@@ -51,6 +53,8 @@ def init_read(model, mode, v_dims):
         gen = torch.Generator(device="cpu").manual_seed(V_SEED)
         rows = [torch.linalg.qr(torch.randn(dim, RANK, generator=gen, dtype=torch.float64))[0].T for _ in LAYERS]
         model.chorus_down = nn.Parameter(torch.stack(rows).to(dtype=bf16, device=dev))   # [2, RANK, 768]
+    elif mode == "stacked":
+        model.chorus_proj = nn.Parameter(torch.zeros(H * sum(v_dims), dim, dtype=bf16, device=dev))  # [1152, 768]
     else:
         model.chorus_proj = nn.Parameter(torch.zeros(len(LAYERS), H * max(v_dims), dim, dtype=bf16, device=dev))
 
@@ -71,14 +75,23 @@ def used_params(model):
     return n + sum(r * model.ngram_dim for r in rows)
 
 
+def _stacked_bounds(model):
+    """stacked: each layer's [start, end) rows of the stacked P."""
+    ends = torch.tensor([model.num_heads * d for d in model.chorus_v_dims]).cumsum(0).tolist()
+    return list(zip([0] + ends[:-1], ends))
+
+
 def weights(model):
-    """{layer: (gate [H, 12], read)}: read is lam [H] (fp32), P [H * v_dim, 768], ("lowrank", U, V) or ("fp8", P)."""
+    """{layer: (gate [H, 12], read)}: read is lam [H] (fp32), P [H * v_dim, 768], ("lowrank", U, V), ("fp8", P)
+    or ("stacked", start, end), the layer's columns of prepare()'s one GEMM."""
     mode, H = model.chorus_mode, model.num_heads
     if mode == "identity":
         reads = model.chorus_scale.unbind(0)
     elif mode == "lowrank":
         reads = [("lowrank", u[:H * d], v) for u, v, d in
                  zip(model.chorus_up.unbind(0), model.chorus_down.unbind(0), model.chorus_v_dims)]
+    elif mode == "stacked":
+        reads = [("stacked", a, b) for a, b in _stacked_bounds(model)]
     else:
         reads = [p[:H * d] for p, d in zip(model.chorus_proj.unbind(0), model.chorus_v_dims)]
         if mode == "fp8":
@@ -129,7 +142,10 @@ class F8Linear(torch.autograd.Function):
 
 
 def prepare(model, z):
-    """fp8 only: z's e4m3 copy, its transpose and scale, computed once per forward. Else None."""
+    """Once per forward. fp8: z's e4m3 copy, its transpose and scale. stacked: both layers' reads, z P^T
+    [B, T, 1152], in one GEMM. Else None."""
+    if model.chorus_mode == "stacked":
+        return F.linear(z, model.chorus_proj)
     if model.chorus_mode != "fp8":
         return None
     z_f8, z_s = quantize(z.detach().reshape(-1, z.size(-1)), E4M3)
@@ -144,7 +160,9 @@ def read(z, gate_head, gate_w, weight, head_dim, prep=None):
     H = gate_w.size(0)
     gate_in = torch.cat([gate_head, z[..., :GATE_CHANNELS]], dim=-1)
     g = 2 * torch.sigmoid(F.linear(gate_in, gate_w)).view(B, T, H, 1)
-    if isinstance(weight, tuple) and weight[0] == "lowrank":
+    if isinstance(weight, tuple) and weight[0] == "stacked":
+        flat = prep[..., weight[1]:weight[2]]
+    elif isinstance(weight, tuple) and weight[0] == "lowrank":
         _, up, down = weight
         flat = F.linear(F.linear(z, down), up)
     elif isinstance(weight, tuple):
@@ -175,6 +193,8 @@ def check_learned(model, print0):
         reads = [r.abs().amax() for r in model.chorus_scale]
     elif mode == "lowrank":
         reads = [u[:H * d].float().abs().amax() for u, d in zip(model.chorus_up, model.chorus_v_dims)]
+    elif mode == "stacked":
+        reads = [model.chorus_proj[a:b].float().abs().amax() for a, b in _stacked_bounds(model)]
     else:
         reads = [p[:H * d].float().abs().amax() for p, d in zip(model.chorus_proj, model.chorus_v_dims)]
     gates = [g.float().abs().amax() for g in model.chorus_gate]

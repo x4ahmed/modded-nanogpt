@@ -19,8 +19,8 @@ import os
 PORTABLE = os.environ.get("PORTABLE") == "1"
 # Chorus n-gram value read on attention layers 2 and 8 (portable/chorus.py); default off = the #422 port.
 CHORUS_MODE = os.environ.get("RTX_CHORUS", "off")
-if CHORUS_MODE not in ("off", "identity", "proj", "lowrank", "fp8"):
-    raise ValueError("RTX_CHORUS must be off, identity, proj, lowrank or fp8")
+if CHORUS_MODE not in ("off", "identity", "proj", "lowrank", "fp8", "stacked"):
+    raise ValueError("RTX_CHORUS must be off, identity, proj, lowrank, fp8 or stacked")
 CHORUS = PORTABLE and CHORUS_MODE != "off"
 # Kernel profile of steps start:end into RTX_PROFILE_OUT (portable/profile_window.py); short runs only, default off.
 PROFILE_STEPS = os.environ.get("RTX_PROFILE_STEPS", "")

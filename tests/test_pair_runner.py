@@ -41,7 +41,7 @@ class PairedRunTests(unittest.TestCase):
         self.assertIn("set -euo pipefail", batch)
         self.assertIn('--seeds 999 --label "chorus-$name"', batch)
         check = runpy.run_path(str(ROOT / "tests/check_rtx5090.py"))["configure"]
-        for mode, params in (("identity", 156), ("proj", 884880), ("lowrank", 344208), ("fp8", 884880)):
+        for mode, params in (("identity", 156), ("proj", 884880), ("lowrank", 344208), ("fp8", 884880), ("stacked", 884880)):
             flags = {"RTX_CHORUS": mode}
             with patch.dict(os.environ, flags):
                 check(SimpleNamespace(seed=999, val_seq_len=65536))
