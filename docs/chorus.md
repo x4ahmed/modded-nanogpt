@@ -91,3 +91,26 @@ Read on the five pairs of this run; the first seed-999 pair stays a pilot, repor
 - Pays as is: mean gain in mnat at least the mean time change divided by 0.43%.
 - Gain not confirmed (mean −0.002 or higher): Chorus stops; no timing work.
 - Next if confirmed: study the five candidate logs for where the extra time goes, then cut it.
+
+## Where the extra time could go (code reading, 2026-12-27)
+
+The measured cost is about 1.2 ms per 16,384-token microbatch (≈20 s over ~16,800 microbatches), against
+about 42 ms per microbatch for the control. Not a launch cost: the forward and backward are CUDA-graph
+replays, and the new Adam parameters join #422's flat replicated update (one fused launch).
+
+- Elementwise read path (both variants): concat, 12→6 gate matmul, sigmoid, scale, add into `aux_v`, and
+  their backward, including the gradient back into `x0_bigram`. Each pass over a [16384, 768] bf16 tensor is
+  25 MB. Estimate: 20–30 passes ≈ 0.3–0.4 ms. About a third of the cost.
+- Projection (B only): about 58 GFLOP per microbatch forward plus backward for both layers ≈ 0.3 ms.
+  Identity costs more than proj, so this is within pair noise.
+- Unexplained: about half. Candidates: inductor no longer fusing `aux_v` the way it did, and slow cuBLAS
+  shapes for the tiny gate matmul and its weight gradient (K = 16,384, 6×12 output). Needs a kernel profile.
+
+Ways around it, all computing the same function (own proposals, untested):
+1. One matmul for both layers: z is the same tensor on layers 2 and 8, so [P_2; P_8] z is one GEMM per
+   microbatch (and one for each gradient), run once before the layer loop.
+2. One fused Triton kernel for `aux_v = g_ve * ve + g_c * (P z)` and its backward: reads ve and P z once,
+   computes both gates in registers.
+3. Compute the Chorus gate in the same matmul as the value-embedding gate: same norm(h)[:6] input.
+4. Profile first: compare each stage's extra time in the five-seed logs (per microbatch vs per step),
+   then a torch-profiler trace of a few control and candidate steps.
