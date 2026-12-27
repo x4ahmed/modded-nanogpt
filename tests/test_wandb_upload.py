@@ -50,6 +50,44 @@ class UploadTests(unittest.TestCase):
         self.assertTrue(result["config"]["full_schedule"])
         self.assertFalse(result["summary"]["canonical_mask_fallback"])
 
+    def test_pr414_pair_logs_and_startup_diagnostics(self):
+        log = LOG.replace("rtx-local-v2", "rtx-pr414").replace("steps 2/1194", "steps 2/2")
+        log = log.replace("\nstep:1/2", "\nrtx-pr414: sampled lm_head dW (1 row in 4) on stages [1, 2]\nstep:1/2")
+        self.assertEqual(module.parse_log(log)["summary"]["completed_updates"], 2)
+        for bad in (log + "\n" + log, LOG + "\n" + log, log.replace("steps 2/2", "steps 2/2 (PREFLIGHT)"),
+                    log + "\nrtx-local-v2: one GPU (truncated)", log.replace("rtx-pr414", "rtx-other")):
+            with self.subTest(bad=bad[-60:]), self.assertRaises(ValueError):
+                module.parse_log(bad)
+
+    def test_retry_uses_saved_metadata_and_skips_successes(self):
+        import json
+        import sys
+        import tempfile
+        from unittest.mock import patch
+        with patch.object(sys, "path", [str(Path(spec.origin).parent), *sys.path]):
+            import retry_pair_uploads as retry
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(retry, "ROOT", Path(tmp)), \
+                patch.object(retry, "upload", side_effect=[False, True]) as upload:
+            logs = Path(tmp) / "logs"
+            logs.mkdir()
+            (logs / "arm.txt").write_text(LOG.replace("rtx-local-v2", "rtx-pr414"))
+            path = logs / "seed-1000.json"
+            arm = dict(wandb_uploaded=False, wandb_name="original", console_log="logs/arm.txt",
+                       seed=1000, commit="original-sha", training_seconds=281.93, final_val_loss=8.883883)
+            report = dict(seed=1000, status="complete", baseline={"wandb_uploaded": True}, candidate=arm)
+            path.write_text(json.dumps(report))
+            self.assertEqual(retry.retry(logs, dry_run=True), 0)
+            upload.assert_not_called()
+            self.assertEqual(retry.retry(logs), 1)
+            self.assertFalse(json.loads(path.read_text())["candidate"]["wandb_uploaded"])
+            self.assertEqual(retry.retry(logs), 0)
+            self.assertTrue(json.loads(path.read_text())["candidate"]["wandb_uploaded"])
+            self.assertEqual(retry.retry(logs), 0)
+            self.assertEqual(upload.call_count, 2)
+            self.assertEqual(upload.call_args.args[0]["commit"], "original-sha")
+            self.assertEqual(upload.call_args.args[1], "original")
+
     def test_sdk_contract(self):
         payload = module.parse_log(LOG)
         payload["config"]["source_sha256"] = "a" * 64

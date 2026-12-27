@@ -1,4 +1,4 @@
-"""Import one completed RTX-local-v2 log AFTER training. No GPU is needed."""
+"""Import one completed RTX log AFTER training. No GPU is needed."""
 import argparse
 import hashlib
 import json
@@ -7,8 +7,9 @@ from pathlib import Path
 import re
 
 
+HEADER_START = r"^(?:rtx-local-v2|rtx-pr414): one GPU "
 HEADER = re.compile(
-    r"^rtx-local-v2: one GPU \((.+)\), (\d+)-token microbatches .*?"
+    HEADER_START + r"\((.+)\), (\d+)-token microbatches .*?"
     r"n-gram table ([\d,]+) rows \(1/(\d+) .*?validation (\d+)-token forwards, "
     r"MLP tile \d+x\d+, eval CE slab (\d+) rows, steps (\d+)/(\d+)$")
 STEP = re.compile(r"^step:(\d+)/(\d+) (train_loss_per_token|val_loss):(\S+) "
@@ -27,9 +28,9 @@ def number(value):
 def parse_log(text):
     lines = text.splitlines()
     headers = [(i, HEADER.fullmatch(line)) for i, line in enumerate(lines)
-               if HEADER.fullmatch(line)]
-    if len(headers) != 1:
-        raise ValueError("Expected exactly one RTX-local-v2 run header (not preflight).")
+               if re.match(HEADER_START, line)]
+    if len(headers) != 1 or headers[0][1] is None:
+        raise ValueError("Expected exactly one rtx-local-v2 or rtx-pr414 run header (not preflight).")
     start, header = headers[0]
     gpu, mb, rows, divisor, val_seq, slab, planned, scheduled = header.groups()
     planned, scheduled = int(planned), int(scheduled)
@@ -42,8 +43,6 @@ def parse_log(text):
     summary = {"canonical_mask_fallback": False}
     previous = -1
     for line in lines[start + 1:]:
-        if line.startswith("rtx-local-v2:"):
-            raise ValueError("Multiple run headers: provide a single run log.")
         match = STEP.fullmatch(line)
         if match:
             step, total, metric, loss, elapsed, average = match.groups()
