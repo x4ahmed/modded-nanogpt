@@ -1,10 +1,11 @@
 # Phase 5 · Chorus n-gram value read
 
-**2026-12-27 · Built, not yet run.** Branch `experiment/chorus` from `pr422-moe-baseline` at
+**2026-12-27 · Seed 999 run: proj is the best Phase 5 loss gain (−0.004199) but misses its
+pre-registered price bar (needs ~5.9 mnat for +2.52% time). Identity misses its bar.**
+Branch `experiment/chorus` from `pr422-moe-baseline` at
 `f369135`. Knob `RTX_CHORUS=identity|proj` (default off = the #422 port). Review and loss model:
 `docs/phase5.md` (main checkout), "Review · Chorus n-gram value path". Paper:
 [arXiv 2611.23386](https://arxiv.org/abs/2611.23386), Eq. 4.
-
 ## What it does
 
 z is #422's hashed n-gram vector (`x0_bigram`: signed bigram + trigram rows, 768 wide), computed
@@ -58,3 +59,20 @@ Two pairs (identity, then proj), about 1 h. Pre-registered:
 - A, go to seeds 1000–1003: loss better than −0.002 at no more than +1% time.
 - B, go: a gain of at least 1 mnat per 0.43% of added time (the port's step-cut price).
 - Kill either: loss worse than +0.001.
+
+### Result (2026-12-27, seed 999, 1f8b63d)
+
+| Run | Baseline loss / s | Candidate loss / s | Loss delta | Time delta |
+| --- | --- | --- | --- | --- |
+| A identity (156 params) | 3.296632 / 698.879 | 3.295550 / 721.329 | −0.001082 | +22.450 s (+3.212%) |
+| B proj (884,880 params) | 3.297163 / 707.067 | 3.292964 / 724.915 | −0.004199 | +17.848 s (+2.524%) |
+
+- Both runs printed `CHORUS_CHECK learned=1`. Pair JSON for B: `logs/pairs/20261227T133550182743Z/seed-999.json`.
+- A misses its bar (gain under 0.002 and time over +1%). Not killed. Not expanded.
+- B is about 8x the paired noise (SD ~0.0005) and the largest loss gain of Phase 5, about 3x the review's central guess of −0.0015.
+  But at the port price it needs ~5.9 mnat for +2.52% time; it gave 4.2, about 70% of the bar. So: no go as pre-registered.
+- The 156-parameter identity read costs more time (+22 s) than proj (+18 s). The cost is the read path itself (gate, the read
+  of `x0_bigram` in layers 2 and 8, the extra Adam params), not the 768×768 projection. Cutting that fixed cost is the
+  lever: at about +1.8% time, B would clear the bar.
+- Rough 8xH100 estimate (own, untested): 0.62x time transfer gives +1.6% of 27.8 s ≈ 0.44 s; 4.2 mnat at 120–250 ms/mnat
+  is worth 0.50–1.05 s, if the loss gain holds with the full-size n-gram table.
