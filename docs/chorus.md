@@ -113,8 +113,9 @@ Read on the five pairs of this run; the first seed-999 pair stays a pilot, repor
 ## Where the extra time could go (code reading, 2026-12-27)
 
 The measured cost is about 1.6 ms per 16,384-token microbatch (27 s over ~16,800 microbatches, five seeds), against
-about 42 ms per microbatch for the control. Not a launch cost: the forward and backward are CUDA-graph
-replays, and the new Adam parameters join #422's flat replicated update (one fused launch).
+about 42 ms per microbatch for the control. Correction (2026-12-27, kernel profile): the port runs the compiled model without CUDA graphs (those are
+the 8xH100 path), so launches and host work can cost time here. The new Adam parameters join the flat
+replicated update.
 
 - Elementwise read path (both variants): concat, 12→6 gate matmul, sigmoid, scale, add into `aux_v`, and
   their backward, including the gradient back into `x0_bigram`. Each pass over a [16384, 768] bf16 tensor is
@@ -191,4 +192,13 @@ profiler did not see the kernels inside the CUDA-graph replays.
 
 - The projection is about a third of the cost, more than the code-reading guess (0.3 ms). Its 87 GFLOP per
   microbatch run at about 150 TFLOPS, so the GEMMs are already efficient; only fewer or cheaper FLOPs help.
-- Open: whether the other ~0.9 ms is the tail of small kernels or idle GPU time (the compare header lines).
+- Header lines: kernel time +0.747 ms per microbatch (30.203 → 30.949); 21 more kernels per microbatch
+  (77,350 → 79,060 over 80). Wall under the profiler +2.352 ms (48.59 → 50.94; the profiler slows every launch).
+- So of the 1.6 ms measured without the profiler, about 0.75 ms is GPU kernel work and about 0.85 ms is GPU idle
+  time. The port has no CUDA graphs: the host launches ~970 kernels per microbatch, and in the control the GPU
+  already sits idle about 7.6 ms of each ~37.8 ms microbatch (stage 1). Chorus's extra launches and Python work
+  widen those gaps.
+- On 8xH100 the record replays CUDA graphs, so the idle part should mostly vanish there; the kernel part
+  (+0.75 ms, ≈ 2% of the port's microbatch) is the one that transfers. Untested.
+- Port break-even (+1.68%, 11.8 s) is below the kernel part alone (0.75 ms × 17,620 microbatches ≈ 13 s), so on
+  the port Chorus pays only if the GEMMs shrink too.
