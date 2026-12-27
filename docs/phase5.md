@@ -107,6 +107,24 @@ saving. Losing deep keys may also hurt retrieval. This is the riskiest option.
 | [Language Models Can Benefit from Domain-Specific Inductive Biases](https://arxiv.org/pdf/2611.03756#page=14) | The FineWeb experiments used a modified NanoGPT with a separate activation-learning phase and disabled mixed precision. |
 | [When Can Attention Heads Be Statically Defined?](https://arxiv.org/abs/2609.34650) | At 124M, replacing 25% of heads halfway through training increased perplexity by 0.77%, equivalent to about 0.0077 loss. Only the later updates accelerated. |
 
+## Second screen (2026-12-27)
+
+Searched for 2026 architecture papers while the value-gate pair runs. Upstream PR titles through
+#453 show no match for any of these; diffs were not read. Several numbers below come from
+model-extracted summaries of the papers and need checking against the PDFs before a spec.
+
+| Rank | Paper | Idea for #422 | Paper result | Cost | Overlap with #422 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | [Progressive Residual Warmup](https://arxiv.org/abs/2603.05369) | Scale each layer's branch by min(t/(T·l), 1) early in training; deeper layers switch on later | 130M Llama-style: C4 PPL 14.67 → 14.30 (≈ −0.025 nats), 50B tokens | No parameters; can fold into the existing post-lambdas | None found. Main risk: 1,049 steps need T rescaled (~10 steps), so layer 10 would warm up over ~10% of training |
+| 2 | [Chorus](https://arxiv.org/abs/2611.23386) | Feed the gated, projected n-gram vector into V (v ← v + g·P(z)) on value-embedding layers | vs residual-only n-gram tables (Engram): −0.014 BPB at 133M, 3 seeds | One projection per layer, about one extra V projection | #422 has token value embeddings and residual n-gram injection, never n-grams in V. Our table is 1/32 size |
+| 3 | [Many Sites, Rich Gates](https://arxiv.org/abs/2612.13575) | Replace the scalar MUDD gate on n-gram injections with a per-channel GELU gate and output projection | −0.067 to −0.107 nats at 299M, but against a model with no n-gram tables | 2–3 768-wide matmuls per site | High: most of its gain is having tables at all, which #422 already does |
+| 4 | [Learning Less Is More](https://arxiv.org/abs/2605.10504) | Upper-half Q/K learning rate × 0.25 for the first ~4% of steps | −0.0187 at 270M, but only 0.018 PPL on a Llama-style model | Free (optimizer only) | Gain nearly vanishes on modern architectures |
+| 5 | [Symmetry Breaking](https://arxiv.org/abs/2601.22257) | Untrained per-batch random query and value biases | GPT-2 124M: about −0.03 with GELU (summary), large only with PReLU/ECD | Free | QK-norm and Muon untested; weak evidence |
+| 6 | [Depth-Attention](https://arxiv.org/abs/2606.05014) | Attention over earlier layers' values | −0.023 at 500M; +9–11% step time unfused | No parameters | High: MUDD (#259) already routes earlier layers into attention values |
+
+Recommendation: progressive residual warmup next (free, untouched upstream), then the Chorus
+n-gram value path. Open choices for either go to the user before any build.
+
 ## First paired result · RTX 5090
 
 | Experiment | Fresh #422 port loss / s | Candidate loss / s | Loss change | Time change |
