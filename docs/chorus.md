@@ -132,3 +132,14 @@ Ways around it, all computing the same function (own proposals, untested):
 3. Compute the Chorus gate in the same matmul as the value-embedding gate: same norm(h)[:6] input.
 4. Profile first: compare each stage's extra time in the five-seed logs (per microbatch vs per step),
    then a torch-profiler trace of a few control and candidate steps.
+
+### Stage timing script (2026-12-27)
+
+`tools/stage_time.py` splits a pair's extra time by training stage from the two console logs (cumulative
+`train_time` every 25 steps), and fits extra = a · microbatches + b · steps over every window of every
+seed: a is forward/backward cost, b per-step cost (optimizer and the like). Tests: `tests/test_stage_time.py`
+(stage bounds equal the trainer's schedule; planted costs come back). On the five-seed run:
+
+```bash
+cd ~/speed-run/modded-nanogpt && git pull --ff-only && python tools/stage_time.py $(grep -h PAIR_RESULT logs/pair-chorus-proj-seeds.console.txt | awk '{print $2}')
+```
