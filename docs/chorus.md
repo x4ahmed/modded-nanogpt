@@ -278,6 +278,22 @@ fp8 +0.558.
   per-microbatch work outside kernels that proj does not; a 30-step compile-log check (TORCH_LOGS=
   graph_breaks,recompiles) of off, proj, lowrank and fp8 comes next. The pair logs had no recompile-limit warnings.
 
+### Stage timing, lowrank and fp8 (2026-12-28, five pairs each)
+
+| Stage (microbatches/step) | Base ms/microbatch | lowrank extra ms/microbatch | fp8 extra ms/microbatch |
+| --- | --- | --- | --- |
+| 1 (8) | 38.5 / 39.2 | +1.750 | +3.499 |
+| 2 (16) | 38.6 / 39.5 | +3.438 | +2.670 |
+| 3 (24) | 40.0 / 40.4 | +2.643 | +2.444 |
+| 4 (taper 20) | 42.7 / 42.7 | +0.399 | +0.825 |
+| 5 (8) | 95.5 / 98.1 | +1.525 | +0.050 |
+
+- Fits: lowrank +2.80 ms/microbatch (−3.9 ms/step), fp8 +1.83 ms/microbatch (+11.4 ms/step); the per-step term
+  rests on few steps and is not trusted. Proj was flat at ~1.6 ms/microbatch in every stage.
+- The extra shrinks where the GPU has more work per microbatch (taper, 42.7 ms): extra host work hides behind a
+  busier GPU. That points to CPU dispatch with no device sync (a sync could not hide), which CUDA graphs should
+  remove on 8xH100. The compile-log check decides between dispatch and a graph break.
+
 ## Stacked GEMM and the looser pay rule (2026-12-27, pre-registered)
 
 User decisions (2026-12-27): the port's idle gaps should mostly vanish on 8xH100, so only kernel time is priced;
