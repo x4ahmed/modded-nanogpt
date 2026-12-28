@@ -1,6 +1,6 @@
 # Phase 5 · Chorus n-gram value read
 
-**2026-12-28 · Variant batch done. fp8 is the best Chorus so far: −0.004484 ± 0.000991 (5/5 lower), at +0.558 ms kernel per microbatch (−22% vs proj), needing 3.2 mnat: pays with 1.3 mnat to spare. lowrank −0.003282 ± 0.000783 also pays (needs 2.9). Both add ~2.5 ms per microbatch of host-side or idle time on the port (wall +6.2% / +6.5%); cause next (compile-log check), then stacked.**
+**2026-12-28 · Variants done. fp8 is the pick: −0.004484 ± 0.000991 (5/5 lower), +0.558 ms kernel per microbatch (−22% vs proj), needs 3.2 mnat: pays with 1.3 to spare. lowrank −0.003282 pays (needs 2.9). stacked keeps proj's gain (seed 999 −0.005023) but costs +1.067 ms kernel, more than proj: fails. lowrank and fp8 add ~2.5 ms per microbatch of host time on the port; no graph breaks, so nothing blocks one CUDA graph on 8xH100.**
 Branch `experiment/chorus` from `pr422-moe-baseline` at
 `f369135`. Knob `RTX_CHORUS=identity|proj` (default off = the #422 port). Review and loss model:
 `docs/phase5.md` (main checkout), "Review · Chorus n-gram value path". Paper:
@@ -334,4 +334,8 @@ source ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt && git swit
 
 - Within 0.0015 of proj's seed-999 mean (−0.00457): passes, so it carries proj's five-seed gain (−0.003898).
 - Port wall time like proj (+3.90%), not like lowrank or fp8 (+6.2–6.5%): no extra host time.
-- Kernel cost: from its profile (`logs/profile-stacked-compare.txt`), pending.
+- Kernel cost: +1.067 ms per microbatch over `off` (78,660 kernels vs proj's 79,060), MORE than proj's +0.711
+  despite 3 GEMMs instead of 6 → 2.66% of the 706.2 s control → needs 6.2 mnat against proj's CI top of 4.90: FAILS
+  the pay rule. Likely reason (not checked): slicing one [B, T, 1152] output gives strided views, and each slice's
+  backward writes a full-size zero gradient that is then summed, so memory traffic beats the saved launches.
+- Wall time matched proj because stacked's extra is kernel work, not idle. fp8 stays the best version.
