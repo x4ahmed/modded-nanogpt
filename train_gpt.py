@@ -52,7 +52,9 @@ from torch import nn
 
 # torch._inductor.config.coordinate_descent_tuning = True # we have banned this flag for new records because it causes compilation to take 30min
 from track_1_short.canonical_mask import BackgroundCanonicalMask
+from track_1_short import chorus
 from track_1_short.config import (
+    CHORUS,
     LR_COOLDOWN_FRAC,
     SPLIT_EMBED_STAGE,
     TRAINING_STAGES,
@@ -260,6 +262,8 @@ def main():
     print0(f"[moe] moe_bank {tuple(model.moe_bank.shape)}; mlp_bank {tuple(model.mlp_bank.shape)}: slot by dense layer "
            f"{MLP_SLOT_OF_LAYER}, parallel slot {PARALLEL_MLP_SLOT}, "
            f"{NUM_MLP_SLOTS - NUM_USED_MLP_SLOTS} frozen padding slots", console=True)
+    if CHORUS:
+        print0(chorus.startup_line(model), console=True)
     for param in model.parameters():
         dist.broadcast(param.detach(), 0)
     dist.broadcast(model.ngram_sign_pool, 0)  # buffer, not in parameters()
@@ -523,6 +527,8 @@ def main():
             del val_batches, val_pulls
             dist.reduce(val_loss, 0, op=dist.ReduceOp.AVG)
             print0(f"step:{step}/{training_schedule.total_steps} val_loss:{val_loss:.4f} train_time:{training_time_ms:.0f}ms step_avg:{training_time_ms/max(step, 1):.2f}ms", console=True)
+            if last_step and CHORUS:  # off the clock, after the result line
+                chorus.check_learned(uncompiled_model, print0)
             # CPLM diagnostics (token-averaged over all ranks)
             diag = uncompiled_model.cplm_diag.clone()
             dist.all_reduce(diag)

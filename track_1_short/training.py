@@ -130,6 +130,15 @@ class TrainingManager():
             "moe_router", "moe_bank", "mlp_bank",
         ]
 
+        if hasattr(model, "chorus_gate"):
+            # Chorus n-gram value read (track_1_short/chorus.py): replicated Adam, the gate as ve_gate_bank, the
+            # projection as MUDD's projections. Their place among the replicated labels is free.
+            self.param_table["chorus_gate"] = dict(self.param_table["ve_gate_bank"])
+            self.param_table["chorus_proj"] = dict(self.param_table["mudd_w1"])
+            for label in ("chorus_gate", "chorus_proj"):
+                self.scatter_order.append(label)
+                self.work_order.insert(self.work_order.index("moe_router"), label)
+
         # The first replicated label launches their shared update, before the tied head.
         self.work_order.remove("scalars")
         self.work_order.insert(self.work_order.index("lm_head"), "scalars")

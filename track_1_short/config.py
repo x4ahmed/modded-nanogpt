@@ -1,6 +1,6 @@
 """Run configuration: hyperparameters and the training-stage table.
 
-The run's own environment variables (DATA_PATH, NUM_SCHEDULED_ITERATIONS, TRAIN_SEED) are read here.
+The run's own environment variables (DATA_PATH, NUM_SCHEDULED_ITERATIONS, TRAIN_SEED, CHORUS) are read here.
 The others: torchrun's RANK / LOCAL_RANK / WORLD_SIZE (distributed.py; train_gpt.py also reads
 LOCAL_RANK), PYTORCH_ALLOC_CONF (set by train_gpt.py), and CUDA_HOME (perf/kernels/cross_entropy.py,
 for the CE kernel's CUDA headers).
@@ -11,6 +11,12 @@ cap, 52 growth steps) is record #360's.
 import os
 import uuid
 from dataclasses import dataclass
+
+# Chorus n-gram value read on attention layers 2 and 8 (track_1_short/chorus.py): fp8 (default), proj, or off (#422).
+CHORUS_MODE = os.environ.get("CHORUS", "fp8")
+if CHORUS_MODE not in ("off", "proj", "fp8"):
+    raise ValueError("CHORUS must be off, proj or fp8")
+CHORUS = CHORUS_MODE != "off"
 
 @dataclass(slots=True)
 class Hyperparameters:
