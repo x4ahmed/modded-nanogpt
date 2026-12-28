@@ -293,6 +293,9 @@ fp8 +0.558.
 - The extra shrinks where the GPU has more work per microbatch (taper, 42.7 ms): extra host work hides behind a
   busier GPU. That points to CPU dispatch with no device sync (a sync could not hide), which CUDA graphs should
   remove on 8xH100. The compile-log check decides between dispatch and a graph break.
+- Compile-log check (2026-12-28, 30 steps each, `TORCH_LOGS=graph_breaks,recompiles`): off, proj, lowrank and fp8
+  all show 0 graph breaks and the same 14 recompiles. The variants compile like the control, so nothing in them
+  blocks one CUDA graph on 8xH100. The port's extra host time stays unexplained; it does not decide (pay rule).
 
 ## Stacked GEMM and the looser pay rule (2026-12-27, pre-registered)
 
