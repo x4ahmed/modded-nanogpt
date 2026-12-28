@@ -1,6 +1,6 @@
 # Phase 5 · Chorus n-gram value read
 
-**2026-12-27 · Five seeds: proj gain confirmed, −0.003898 ± 0.000808 (5/5 lower), at +3.90% time. It does not pay as is (needs ~9.1 mnat at that cost); it pays if the time cost falls to about +1.7%. Next: the timing study.**
+**2026-12-28 · lowrank (rank 128), five seeds: −0.003282 ± 0.000783 (5/5 lower), keeps proj's gain within noise; kernel cost +0.495 ms per microbatch (−30% vs proj) needs 2.9 mnat, below even the mean gain, so it pays on the kernel basis; port wall time +6.46%, mostly host-side idle still to explain. fp8 pairs running; stacked next.**
 Branch `experiment/chorus` from `pr422-moe-baseline` at
 `f369135`. Knob `RTX_CHORUS=identity|proj` (default off = the #422 port). Review and loss model:
 `docs/phase5.md` (main checkout), "Review · Chorus n-gram value path". Paper:
@@ -234,6 +234,29 @@ Pre-registered reading, each variant on its five pairs (seeds 999–1003), again
   result), see below.
 - Kill: mean above −0.001 (the gain is mostly gone), or a nonfinite read.
 - The measured port time is reported too, but it does not decide.
+
+### Result (2026-12-28, seeds 999–1003, 597806f, lowrank)
+
+| Seed | Loss delta | Time |
+| --- | --- | --- |
+| 999 | −0.003839 | +49.837 s (+7.09%) |
+| 1000 | −0.004249 | +44.116 s (+6.29%) |
+| 1001 | −0.002581 | +43.908 s (+6.27%) |
+| 1002 | −0.003306 | +53.834 s (+7.74%) |
+| 1003 | −0.002436 | +34.333 s (+4.91%) |
+| Mean ± SD | −0.003282 ± 0.000783 | +45.206 s (+6.46%) |
+
+Profiles (this batch, steps 200–209, kernel ms per microbatch over `off` 30.205): proj +0.711, lowrank +0.495,
+fp8 +0.558.
+
+- Keeps the gain (5/5 lower) and matches proj by the pre-registered bar (mean ≤ −0.0029); 0.6 mnat below proj's
+  mean, inside the noise. 95% CI −0.00425 to −0.00231.
+- Pays on the kernel basis: 0.495 ms × 17,620 = 8.7 s = 1.25% of the 699.6 s control → 2.9 mnat needed, below the
+  mean gain (3.28), not only the CI top (4.25). Proj by the same profile: 1.79% → 4.2 mnat against 3.90.
+- Port wall time is worse than proj (+6.46% vs +3.90%): seed 999's stage fit gives +2.96 ms per microbatch, of
+  which only 0.5 is kernels; the profile runs show +30 ms/step against proj's +8. Host-side or idle, cause not
+  yet known (graph break, recompiles or dispatch). It decides nothing by the rule, but must be explained before
+  8xH100, since a graph break could split the CUDA graph there.
 
 ## Stacked GEMM and the looser pay rule (2026-12-27, pre-registered)
 
