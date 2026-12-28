@@ -29,6 +29,7 @@ if [[ $mode == stats ]]; then
 fi
 
 git config --global --add safe.directory '*'
+pip install -q scipy  # the statistics, also run live from a second shell (docker exec) between legs
 python - <<'PY'
 import ctypes
 import tiktoken  # noqa: F401  (the prefix table and canonical mask)
@@ -68,7 +69,6 @@ case $mode in
         ;;
     pool1|pool2)
         bash "$here/run_pool.sh" "$@"
-        pip install -q scipy
         python "$here/pool_statistics.py"
         ;;
     *)
