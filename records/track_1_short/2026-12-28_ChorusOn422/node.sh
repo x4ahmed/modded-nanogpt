@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 # Everything that runs inside the record's Docker image on the 8xH100 node, from the repository root.
 #
-#   node.sh smoke            setup, the fp8 GPU check (gpu_check.py), one fp8 run (seed 0), its proof lines
-#   node.sh pool <seeds>     setup, the three-arm pool (run_pool.sh: #422 at fc772cf, CHORUS=proj, CHORUS=fp8, paired
-#                            by seed; planned: 8 seeds = 24 runs), then the statistics
-#   node.sh stats            the statistics of the logs copied so far
+#   node.sh smoke                            setup, the fp8 GPU check (gpu_check.py), one fp8 run (seed 99, not in
+#                                            any pool; it also warms the compile cache), its proof lines
+#   node.sh pool1 [seeds=4]                  setup, pool 1 (run_pool.sh: #422 at fc772cf and fp8, 1049 steps,
+#                                            paired by seed), then the statistics with the step cut to use
+#   node.sh pool2 <scheduled> [runs=12] [first=0]
+#                                            setup, pool 2 (fp8 at the cut, one #422 leg per four cut runs),
+#                                            then the statistics; time left: rerun with first = runs done
+#   node.sh stats                            the statistics of the logs copied so far
 #
 # Setup is idempotent: the stack check, the data, and the attention kernel pre-seeded into a cache next to the
 # repository so the runs go offline (anonymous get_kernel can return 401: record #92's README, "Five things that
@@ -16,7 +20,7 @@ set -euo pipefail
 
 here=records/track_1_short/2026-12-28_ChorusOn422
 [[ -f train_gpt.py && -d $here ]] || { echo "run from the repository root" >&2; exit 1; }
-mode=${1:?smoke, pool or stats}
+mode=${1:?smoke, pool1, pool2 or stats}
 
 if [[ $mode == stats ]]; then
     pip install -q scipy
@@ -58,12 +62,12 @@ case $mode in
     smoke)
         python "$here/gpu_check.py"
         before=$(ls logs 2>/dev/null | sort || true)
-        CHORUS=fp8 TRAIN_SEED=0 torchrun --standalone --nproc_per_node=8 train_gpt.py
+        CHORUS=fp8 TRAIN_SEED=99 torchrun --standalone --nproc_per_node=8 train_gpt.py
         log=logs/$(comm -13 <(echo "$before") <(ls logs | sort) | grep '\.txt$')
         grep -E "^(CHORUS|chorus |CHORUS_CHECK|step:1049/1049 val_loss)" "$log"
         ;;
-    pool)
-        bash "$here/run_pool.sh" "${2:?number of seeds}"
+    pool1|pool2)
+        bash "$here/run_pool.sh" "$@"
         pip install -q scipy
         python "$here/pool_statistics.py"
         ;;

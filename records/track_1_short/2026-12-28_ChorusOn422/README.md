@@ -1,7 +1,7 @@
 # Chorus n-gram value read on #422: 8xH100 test kit
 
-Not a record write-up yet: the node kit for a same-node, three-arm test of this branch (`experiment/chorus-h100`)
-against PR #422 (`fc772cf`, 27.837 s, val 3.277981 +/- 0.001874, n=16).
+Not a record write-up yet: the node kit for two same-node pools of this branch (`experiment/chorus-h100`, fp8)
+against PR #422 (`fc772cf`, 27.837 s, val 3.277981 +/- 0.001874, n=16), within a two-hour node budget.
 
 ## The change
 #422 builds a hashed n-gram vector z per token (signed bigram + trigram rows, 768 wide) and adds it to the residual
@@ -19,14 +19,18 @@ RTX 5090 port of #422 (five seeds each, paired): proj -3.90 +/- 0.81 mnat, fp8 -
 Profiled GPU work there: proj +0.711 ms, fp8 +0.558 ms per 16k-token microbatch (+1.8% / +1.4% of the run).
 
 ## Files
-- `node.sh smoke | pool <seeds> | stats`: stack check (torch 2.10.0+cu128, Triton 3.6.0 with Gluon, tiktoken,
-  cuBLASLt 12, 8x H100, driver >= 580), data, offline FA3 cache, then `gpu_check.py` + one fp8 run (seed 0), or the
-  pool and its statistics.
-- `run_pool.sh <seeds> [first]`: for each seed, #422 (from `../modded-nanogpt-record-422` at `fc772cf`), CHORUS=proj
-  and CHORUS=fp8, all with that TRAIN_SEED, in rotating order; logs land in `baseline_422/`, `proj/`, `fp8/`.
-  Planned: 8 seeds (24 runs). `POOL_DRY_RUN=1` prints the legs only.
-- `pool_statistics.py`: every log counts; checks the proof lines (`CHORUS mode=<arm> layers=2,8 heads=6
-  params=884880` and `CHORUS_CHECK learned=1 ...`); per arm rule 2 (one-sided p < 0.01 under 3.28); per candidate the
-  paired-by-seed loss (mnat) and time change against #422 and the net value at 120/164/250 ms per mnat; fp8 vs proj.
+- `node.sh smoke | pool1 [seeds] | pool2 <scheduled> [runs] [first] | stats`: stack check (torch 2.10.0+cu128,
+  Triton 3.6.0 with Gluon, tiktoken, cuBLASLt 12, 8x H100, driver >= 580), data, offline FA3 cache, then
+  `gpu_check.py` + one fp8 run (seed 99, not in a pool), or a pool and the statistics.
+- `run_pool.sh`:
+  - `pool1 [4]`: per seed, #422 (from `../modded-nanogpt-record-422` at `fc772cf`) and CHORUS=fp8, both at 1049
+    steps with that TRAIN_SEED, alternating order: 8 runs.
+  - `pool2 <scheduled> [12] [first]`: CHORUS=fp8 with NUM_SCHEDULED_ITERATIONS=<scheduled> (#422: 981), seeds
+    100+i, one #422 leg after every 2nd/6th/10th... cut run: 15 runs. Time left: rerun with first = runs done.
+  - Logs land in `baseline_422/`, `fp8/`, `fp8_cut/`. `POOL_DRY_RUN=1` prints the legs only.
+- `pool_statistics.py`: every log counts; checks the proof lines (`CHORUS mode=fp8 layers=2,8 heads=6
+  params=884880` and `CHORUS_CHECK learned=1 ...`) and step counts; pool 1's paired gain and time cost; the
+  pre-registered step cut for pool 2 (largest cut whose predicted mean stays one SE under the 12-run rule-2 bar, at
+  120 ms per mnat); pool 2's rule 2 and its time against every #422 run (Welch).
 - `gpu_check.py`: on every GPU, `torch._scaled_mm` against the same quantization in fp32, and the fp8 read against the
   bf16 read, forward and both gradients, at one rank's shapes.

@@ -213,14 +213,15 @@ class WiringTests(unittest.TestCase):
         self.assertLess(trainer.index("training_time_ms += 1000 * (time.perf_counter() - t0)"), check)  # off the clock
 
 
-def fake_log(seed, loss, ms, mode=None):
+def fake_log(seed, loss, ms, mode=None, scheduled=981):
+    steps = scheduled + 68
     lines = ["import torch", '    print0(f"CHORUS mode={model.chorus_mode} layers=...")',  # source, not printed
              "Running PyTorch 2.10.0+cu128 compiled for CUDA 12.8"] + ["|   0  NVIDIA H100 80GB HBM3 |"] * 8
-    lines.append(f"[config] steps 981 scheduled + 48 growth + 20 extension = 1049; seed {seed}; train files x")
+    lines.append(f"[config] steps {scheduled} scheduled + 48 growth + 20 extension = {steps}; seed {seed}; train files x")
     if mode:
         lines.append(f"CHORUS mode={mode} layers=2,8 heads=6 params=884880")
-    lines += [f"step:1049/1049 train_time:{ms - 150}ms step_avg:26.41ms",
-              f"step:1049/1049 val_loss:{loss:.4f} train_time:{ms}ms step_avg:26.56ms"]
+    lines += [f"step:{steps}/{steps} train_time:{ms - 150}ms step_avg:26.41ms",
+              f"step:{steps}/{steps} val_loss:{loss:.4f} train_time:{ms}ms step_avg:26.56ms"]
     if mode:
         lines += ["chorus L2_read_max=0.1 L2_gate_max=0.2 L8_read_max=0.1 L8_gate_max=0.2",
                   f"CHORUS_CHECK learned=1 mode={mode} layers=2,8"]
@@ -235,23 +236,42 @@ class KitTests(unittest.TestCase):
         self.assertIn("record_commit=fc772cfb7ba811c417d8c83e88ffb8defc417359", pool)
         node = (KIT / "node.sh").read_text()
         self.assertIn("here=records/track_1_short/2026-12-28_ChorusOn422", node)
-        self.assertIn('CHORUS=fp8 TRAIN_SEED=0 torchrun --standalone --nproc_per_node=8 train_gpt.py', node)
+        self.assertIn('CHORUS=fp8 TRAIN_SEED=99 torchrun --standalone --nproc_per_node=8 train_gpt.py', node)
+        self.assertIn('bash "$here/run_pool.sh" "$@"', node)
 
     @unittest.skipUnless(BASH, "needs bash")
-    def test_pool_order_and_refusal(self):
-        env = {k: v for k, v in os.environ.items() if k != "CHORUS"} | {"POOL_DRY_RUN": "1"}
-        out = subprocess.run([BASH, POOL, "4"], cwd=ROOT, env=env, capture_output=True, text=True)
+    def test_pools(self):
+        env = {k: v for k, v in os.environ.items() if k not in ("CHORUS", "NUM_SCHEDULED_ITERATIONS")}
+        env["POOL_DRY_RUN"] = "1"
+
+        def legs(*args, extra=None):
+            out = subprocess.run([BASH, POOL, *args], cwd=ROOT, env=env | (extra or {}), capture_output=True, text=True)
+            return out, re.findall(r"seed (\d+) (\w+) (.*)", out.stdout)
+
+        out, got = legs("pool1")
         self.assertEqual(out.returncode, 0, out.stderr)
-        legs = re.findall(r"seed (\d+) (\w+)", out.stdout)
-        names = {"B": "baseline_422", "P": "proj", "F": "fp8"}
-        expected = [(str(s), names[a]) for s, order in zip(range(4), ("BPF", "PFB", "FBP", "BPF")) for a in order]
-        self.assertEqual(legs, expected)   # every seed runs all three arms; the order rotates
-        out = subprocess.run([BASH, POOL, "2", "6"], cwd=ROOT, env=env, capture_output=True, text=True)
-        self.assertEqual(re.findall(r"seed (\d+) ", out.stdout), ["6"] * 3 + ["7"] * 3)
-        out = subprocess.run([BASH, POOL, "1"], cwd=ROOT, env=env | {"CHORUS": "fp8"},
-                             capture_output=True, text=True)
-        self.assertNotEqual(out.returncode, 0)
-        self.assertIn("unset CHORUS", out.stderr)
+        b, f = ("baseline_422", "TRAIN_SEED={}"), ("fp8", "TRAIN_SEED={} CHORUS=fp8")
+        order = [b, f, f, b, b, f, f, b]   # both arms per seed, alternating which goes first
+        self.assertEqual(got, [(str(i // 2), name, env_.format(i // 2)) for i, (name, env_) in enumerate(order)])
+        out, got = legs("pool2", "961")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        names = [name for _, name, _ in got]
+        self.assertEqual(names, (["fp8_cut"] * 2 + ["baseline_422"] + ["fp8_cut"] * 2) * 3)
+        self.assertEqual([s for s, n, _ in got if n == "fp8_cut"], [str(100 + i) for i in range(12)])
+        self.assertEqual([s for s, n, _ in got if n == "baseline_422"], ["201", "205", "209"])
+        self.assertTrue(all(e == f"TRAIN_SEED={s} CHORUS=fp8 NUM_SCHEDULED_ITERATIONS=961"
+                            for s, n, e in got if n == "fp8_cut"))
+        self.assertTrue(all(e == f"TRAIN_SEED={s}" for s, n, e in got if n == "baseline_422"))  # #422 keeps 1049 steps
+        _, got = legs("pool2", "961", "3", "12")   # time left: three more cut runs, seeds continue
+        self.assertEqual([(s, n) for s, n, _ in got], [("112", "fp8_cut"), ("113", "fp8_cut"), ("213", "baseline_422"),
+                                                       ("114", "fp8_cut")])
+        for args, extra, message in ((("pool2", "981"), None, "scheduled must be"), (("pool2", "x"), None, "scheduled must be"),
+                                     (("pool1",), {"CHORUS": "fp8"}, "unset CHORUS"),
+                                     (("pool1",), {"NUM_SCHEDULED_ITERATIONS": "960"}, "unset NUM_SCHEDULED_ITERATIONS"),
+                                     (("pool3",), None, "pool1 or pool2")):
+            out, _ = legs(*args, extra=extra)
+            self.assertNotEqual(out.returncode, 0, args)
+            self.assertIn(message, out.stderr)
 
     def test_pool_statistics(self):
         try:
@@ -261,29 +281,50 @@ class KitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             kit = Path(tmp)
             shutil.copy(KIT / "pool_statistics.py", kit)
-            runs = {"baseline_422": (None, [(0, 3.2780, 27840), (1, 3.2790, 27850), (2, 3.2770, 27830)]),
-                    "proj": ("proj", [(0, 3.2740, 28100), (1, 3.2755, 28110), (2, 3.2735, 28090)]),
-                    "fp8": ("fp8", [(0, 3.2735, 28000), (1, 3.2750, 28010), (2, 3.2730, 27990)])}
-            for folder, (mode, rows) in runs.items():
+            for folder in ("baseline_422", "fp8", "fp8_cut"):
                 (kit / folder).mkdir()
-                for seed, loss, ms in rows:
-                    (kit / folder / f"{folder}-{seed}.txt").write_text(fake_log(seed, loss, ms, mode))
-            out = subprocess.run([sys.executable, str(kit / "pool_statistics.py")], capture_output=True, text=True)
+
+            def put(folder, seed, loss, ms, mode=None, scheduled=981):
+                (kit / folder / f"{folder}-{seed}.txt").write_text(fake_log(seed, loss, ms, mode, scheduled))
+
+            def stats():
+                return subprocess.run([sys.executable, str(kit / "pool_statistics.py")], capture_output=True, text=True)
+
+            for seed, (bl, fl) in enumerate(((3.2780, 3.2735), (3.2790, 3.2745), (3.2770, 3.2730), (3.2785, 3.2742))):
+                put("baseline_422", seed, bl, 27840 + 5 * seed)
+                put("fp8", seed, fl, 28040 + 5 * seed, "fp8")
+            out = stats()
             self.assertEqual(out.returncode, 0, out.stderr)
-            self.assertIn("proj vs #422 (seeds 0..2, n=3): loss -3.67 +/- 0.29 mnat (lower on 3/3", out.stdout)
-            self.assertIn("time +0.260 +/- 0.000 s (+0.93%", out.stdout)
-            self.assertIn("fp8 vs #422 (seeds 0..2, n=3): loss -4.17", out.stdout)
-            self.assertIn("fp8 net at 120/164/250 ms per mnat: +340 / +523 / +882 ms (pays at 164)", out.stdout)
-            self.assertIn("fp8 vs proj (seeds 0..2, n=3): loss -0.50", out.stdout)
-            self.assertIn("best net at 164 ms per mnat: fp8", out.stdout)
-            # A baseline log with a Chorus proof line, or a candidate log without its check line, is refused.
-            (kit / "baseline_422" / "extra.txt").write_text(fake_log(3, 3.278, 27840, "fp8"))
-            out = subprocess.run([sys.executable, str(kit / "pool_statistics.py")], capture_output=True, text=True)
-            self.assertIn("a Chorus run in the baseline pool", out.stderr)
-            (kit / "baseline_422" / "extra.txt").unlink()
-            (kit / "fp8" / "fp8-2.txt").write_text(fake_log(2, 3.273, 27990, "fp8").replace("CHORUS_CHECK", "X"))
-            out = subprocess.run([sys.executable, str(kit / "pool_statistics.py")], capture_output=True, text=True)
-            self.assertIn("CHORUS_CHECK learned=1 mode=fp8", out.stderr)
+            self.assertIn("pool 1, fp8 vs #422 (seeds 0..3, n=4): loss -4.33 +/- 0.24 mnat (lower on 4/4", out.stdout)
+            self.assertIn("time +0.200 +/- 0.000 s (+0.72%", out.stdout)
+            # fp8 mean 3.2738, SD floor 1.3 mnat: bar 3.278980, SE 0.65 mnat, 0.223 mnat per 26.74 ms step -> 20 steps
+            self.assertIn("rule-2 bar for 12 runs 3.278980 (SD 1.30 mnat), 26.74 ms and 0.223 mnat per cut step", out.stdout)
+            self.assertIn("CUT k=20 steps: NUM_SCHEDULED_ITERATIONS=961 (1029 steps); predicted time -0.335 s", out.stdout)
+            self.assertIn("pool 2: node.sh pool2 961", out.stdout)
+            self.assertNotIn("pool 2, fp8 at", out.stdout)
+            # Pool 2 at the cut, with one more #422 leg: rule 2 and faster.
+            for i, loss in enumerate((3.2765, 3.2770, 3.2760, 3.2768)):
+                put("fp8_cut", 100 + i, loss, 27500 + 3 * i, "fp8", 961)
+            put("baseline_422", 201, 3.2778, 27843)
+            out = stats()
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn("pool 2, fp8 at 1029 steps (scheduled 961) vs every #422 run (n=4 vs 5): time -0.342 s", out.stdout)
+            self.assertIn("RECORD CANDIDATE", out.stdout)
+            # A cut run at another count, a baseline with a proof line, an fp8 log without its check: refused.
+            put("fp8_cut", 104, 3.2765, 27500, "fp8", 960)
+            self.assertIn("mixed step counts", stats().stderr)
+            (kit / "fp8_cut" / "fp8_cut-104.txt").unlink()
+            put("baseline_422", 9, 3.278, 27840, "fp8")
+            self.assertIn("a Chorus run in the baseline pool", stats().stderr)
+            (kit / "baseline_422" / "baseline_422-9.txt").unlink()
+            (kit / "fp8" / "fp8-2.txt").write_text(fake_log(2, 3.273, 28050, "fp8").replace("CHORUS_CHECK", "X"))
+            self.assertIn("CHORUS_CHECK learned=1 mode=fp8", stats().stderr)
+            # Gain too small: no cut.
+            for seed in range(4):
+                put("fp8", seed, 3.2778, 28040, "fp8")
+            shutil.rmtree(kit / "fp8_cut")
+            out = stats()
+            self.assertIn("NO CUT", out.stdout)
 
 
 if __name__ == "__main__":
