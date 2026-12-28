@@ -1,6 +1,6 @@
 # Phase 5 · Chorus n-gram value read
 
-**2026-12-28 · lowrank (rank 128), five seeds: −0.003282 ± 0.000783 (5/5 lower), keeps proj's gain within noise; kernel cost +0.495 ms per microbatch (−30% vs proj) needs 2.9 mnat, below even the mean gain, so it pays on the kernel basis; port wall time +6.46%, mostly host-side idle still to explain. fp8 pairs running; stacked next.**
+**2026-12-28 · Variant batch done. fp8 is the best Chorus so far: −0.004484 ± 0.000991 (5/5 lower), at +0.558 ms kernel per microbatch (−22% vs proj), needing 3.2 mnat: pays with 1.3 mnat to spare. lowrank −0.003282 ± 0.000783 also pays (needs 2.9). Both add ~2.5 ms per microbatch of host-side or idle time on the port (wall +6.2% / +6.5%); cause next (compile-log check), then stacked.**
 Branch `experiment/chorus` from `pr422-moe-baseline` at
 `f369135`. Knob `RTX_CHORUS=identity|proj` (default off = the #422 port). Review and loss model:
 `docs/phase5.md` (main checkout), "Review · Chorus n-gram value path". Paper:
@@ -257,6 +257,26 @@ fp8 +0.558.
   which only 0.5 is kernels; the profile runs show +30 ms/step against proj's +8. Host-side or idle, cause not
   yet known (graph break, recompiles or dispatch). It decides nothing by the rule, but must be explained before
   8xH100, since a graph break could split the CUDA graph there.
+
+### Result (2026-12-28, seeds 999–1003, 597806f, fp8)
+
+| Seed | Loss delta | Time |
+| --- | --- | --- |
+| 999 | −0.005672 | +53.325 s (+7.63%) |
+| 1000 | −0.004040 | +40.642 s (+5.76%) |
+| 1001 | −0.003057 | +54.556 s (+7.63%) |
+| 1002 | −0.004982 | +35.753 s (+5.03%) |
+| 1003 | −0.004671 | +36.396 s (+5.10%) |
+| Mean ± SD | −0.004484 ± 0.000991 | +44.134 s (+6.23%) |
+
+- Keeps the gain, 5/5 lower; 0.6 mnat better than proj's mean, inside the noise (95% CI −0.00572 to −0.00325).
+  fp8 rounding does not cost loss here.
+- Pays on the kernel basis: 0.558 ms × 17,620 = 9.8 s = 1.39% of the 708.8 s control → 3.2 mnat needed against
+  4.48 gained. Best margin of the three (proj −0.3, lowrank +0.4, fp8 +1.3 mnat).
+- The fp8 controls ran ~9 s slower than lowrank's (708.8 vs 699.6 s): session drift, compared inside pairs only.
+- Port wall time +6.23%, like lowrank: the same host-side or idle overhead, not GPU work. Both variants add
+  per-microbatch work outside kernels that proj does not; a 30-step compile-log check (TORCH_LOGS=
+  graph_breaks,recompiles) of off, proj, lowrank and fp8 comes next. The pair logs had no recompile-limit warnings.
 
 ## Stacked GEMM and the looser pay rule (2026-12-27, pre-registered)
 
