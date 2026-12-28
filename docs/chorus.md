@@ -325,3 +325,13 @@ Run after the variant batch ends (do not pull while it runs: run_pair switches b
 ```bash
 source ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt && git switch experiment/chorus && git pull --ff-only && RTX_CHORUS=stacked RTX_WANDB_UPLOAD=0 RTX_MAX_STEPS=220 RTX_PROFILE_STEPS=200:210 RTX_PROFILE_OUT=logs/profile-variants-stacked.json TRAIN_SEED=999 bash run_rtx.sh 2>&1 | tee logs/profile-variants-stacked.console.txt | grep -E "^(RTX_PROFILE|RTX_CHORUS) " && python tools/profile_compare.py logs/profile-variants-off.json logs/profile-variants-stacked.json --top 12 | tee logs/profile-stacked-compare.txt && python -u tools/run_pair.py --seeds 999 --label chorus-stacked --candidate-env RTX_CHORUS=stacked 2>&1 | tee logs/pair-chorus-stacked.console.txt
 ```
+
+### Result (2026-12-28, seed 999, 090977e, stacked)
+
+| Run | Baseline loss / s | Candidate loss / s | Loss delta | Time delta |
+| --- | --- | --- | --- | --- |
+| stacked, seed 999 | 3.296938 / 706.223 | 3.291915 / 735.006 | −0.005023 | +28.783 s (+4.08%) |
+
+- Within 0.0015 of proj's seed-999 mean (−0.00457): passes, so it carries proj's five-seed gain (−0.003898).
+- Port wall time like proj (+3.90%), not like lowrank or fp8 (+6.2–6.5%): no extra host time.
+- Kernel cost: from its profile (`logs/profile-stacked-compare.txt`), pending.
