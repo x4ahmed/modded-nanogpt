@@ -76,9 +76,13 @@ def used_params(model):
 
 
 def _stacked_bounds(model):
-    """stacked: each layer's [start, end) rows of the stacked P."""
-    ends = torch.tensor([model.num_heads * d for d in model.chorus_v_dims]).cumsum(0).tolist()
-    return list(zip([0] + ends[:-1], ends))
+    """stacked: each layer's [start, end) rows of the stacked P, as Python ints (a tensor's .tolist() inside the
+    compiled forward becomes a data-dependent size and fails to compile)."""
+    bounds, start = [], 0
+    for d in model.chorus_v_dims:
+        bounds.append((start, start + model.num_heads * d))
+        start += model.num_heads * d
+    return bounds
 
 
 def weights(model):

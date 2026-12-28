@@ -294,6 +294,27 @@ class LowRankAndFp8Tests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Inactive"):
             chorus.check_learned(s, print)
 
+    def test_every_mode_compiles_as_one_graph(self):
+        """Regression (2026-12-28): stacked's bounds came from a tensor's .tolist(), a data-dependent size that
+        failed the 5090 smoke check. weights + prepare + read must trace as one graph in every mode."""
+        torch._dynamo.reset()
+        for mode in chorus.MODES:
+            with self.subTest(mode=mode):
+                m = stub(mode)
+                if mode == "stacked":
+                    self.assertTrue(all(type(v) is int for ab in chorus._stacked_bounds(m) for v in ab))
+
+                def f(z, head):
+                    prep = chorus.prepare(m, z)
+                    return [chorus.read(z, head, *r, HD, prep) for r in chorus.weights(m).values()]
+
+                z, head = torch.randn(1, 4, DIM).bfloat16(), torch.randn(1, 4, 6).bfloat16()
+                with patch.object(torch._dynamo.config, "capture_scalar_outputs", True):
+                    got = torch.compile(f, backend="eager", fullgraph=True)(z, head)
+                for a, b in zip(got, f(z, head)):
+                    torch.testing.assert_close(a, b)
+                torch._dynamo.reset()
+
     @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 9),
                          "needs a GPU with fp8 GEMMs (sm89+)")
     def test_fp8_gpu_matches_emulation(self):

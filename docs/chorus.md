@@ -315,6 +315,11 @@ Pay rule for every Chorus variant (user, "within noise"):
 - stacked runs one pair (seed 999), as its math is proj's: it carries proj's 5-seed gain if its seed-999 change is
   within 0.0015 of proj's seed-999 mean (−0.00457, two runs); its cost comes from its own profile.
 
+Fix (2026-12-28): the first try failed the pair's smoke check (`Could not guard on data-dependent expression`):
+`_stacked_bounds` took the row bounds from a tensor's `.tolist()` inside the compiled forward. Now plain Python
+ints; new CPU test compiles weights + prepare + read as one graph (`fullgraph=True`) in every mode. Suite 101/101.
+The stacked profile from that try is void (the training compile likely broke the graph there); rerun both.
+
 Run after the variant batch ends (do not pull while it runs: run_pair switches branches):
 
 ```bash
