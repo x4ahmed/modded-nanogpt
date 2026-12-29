@@ -231,7 +231,8 @@ def fake_log(seed, loss, ms, mode=None, scheduled=981):
 
 class KitTests(unittest.TestCase):
     def test_files(self):
-        for name in ("node.sh", "run_pool.sh", "pool_statistics.py", "gpu_check.py", "README.md"):
+        for name in ("node.sh", "run_pool.sh", "pool_statistics.py", "gpu_check.py", "stage_time.py", "chorus_bench.py",
+                     "README.md"):
             self.assertTrue((KIT / name).is_file(), name)
         pool = (KIT / "run_pool.sh").read_text()
         self.assertIn("record_commit=fc772cfb7ba811c417d8c83e88ffb8defc417359", pool)
@@ -239,6 +240,8 @@ class KitTests(unittest.TestCase):
         self.assertIn("here=records/track_1_short/2026-12-28_ChorusOn422", node)
         self.assertIn('CHORUS=fp8 TRAIN_SEED=99 torchrun --standalone --nproc_per_node=8 train_gpt.py', node)
         self.assertIn('bash "$here/run_pool.sh" "$@"', node)
+        self.assertIn("CHORUS=proj TRAIN_SEED=0 torchrun --standalone --nproc_per_node=8 train_gpt.py", node)
+        self.assertIn('python "$here/chorus_bench.py"', node)
 
     def test_gpu_check_runs(self):
         """gpu_check.py end to end on the CPU (both paths emulated, so only the plumbing and the bounds are tested),
@@ -248,6 +251,58 @@ class KitTests(unittest.TestCase):
         self.assertIn("zd, wd = z.to(dev).detach().requires_grad_(), w.to(dev).detach().requires_grad_()", source)
         check = runpy.run_path(str(KIT / "gpu_check.py"))["check"]
         self.assertEqual(check(torch.device("cpu"), tokens=256), [])
+
+    def test_stage_time(self):
+        """Per-stage split and the tokens/steps fit recover a synthetic cost: 0.2 ms per 16k tokens/rank + 0.1 ms/step."""
+        bounds = [(0, 280), (280, 595), (595, 970), (970, 1029), (1029, 1049)]
+        units = [1, 2, 3, 2.5, 1]
+        stage_of = [i for i, (a, e) in enumerate(bounds) for _ in range(a, e)]
+
+        def log(seed, extra_per_unit, extra_per_step):
+            ms, lines = 0.0, [f"attention heads=6 seed={seed} steps=1049 stage boundaries={bounds} more",
+                              f"[config] steps 981 scheduled + 48 growth + 20 extension = 1049; seed {seed}; train files x"]
+            for k in range(1049):
+                u = units[stage_of[k]]
+                ms += 9.0 * u + 5.0 + extra_per_unit * u + extra_per_step
+                if (k + 1) % 25 == 0:
+                    lines.append(f"step:{k + 1}/1049 train_time:{ms:.0f}ms step_avg:1ms")
+            lines.append(f"step:1049/1049 val_loss:3.2770 train_time:{ms:.0f}ms step_avg:1ms")
+            return "\n".join(lines) + "\n"
+
+        stage_time = runpy.run_path(str(KIT / "stage_time.py"))
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = Path(tmp)
+            for folder in ("baseline_422", "fp8", "proj"):
+                (kit / folder).mkdir()
+            for seed in (0, 1):
+                (kit / "baseline_422" / f"b{seed}.txt").write_text(log(seed, 0, 0))
+                (kit / "fp8" / f"f{seed}.txt").write_text(log(seed, 0.2, 0.1))
+            (kit / "proj" / "p0.txt").write_text(log(0, 0.3, 0.0))
+            import contextlib, io
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                stage_time["main"]("fp8", kit)
+                stage_time["main"]("proj", kit)
+            text = out.getvalue()
+        self.assertIn("STAGE_TIME_H100 arm=fp8 pairs=2 seeds=0,1", text)
+        self.assertIn("| 3 (batch 24) | 375 | 48k |", text)
+        self.assertRegex(text, r"FIT extra_ms = \+0\.2\d\d\d ms per 16k tokens/rank \* units \+0\.(09|10|11)\d\d ms/step")
+        self.assertIn("STAGE_TIME_H100 arm=proj pairs=1 seeds=0", text)
+        self.assertRegex(text, r"arm=proj[\s\S]*FIT extra_ms = \+0\.(29|30|31)\d\d ms per 16k")
+
+    def test_chorus_bench_runs(self):
+        """chorus_bench.py's plumbing on the CPU (eager backend, tiny shapes; no CUDA kernels to time)."""
+        import contextlib, io
+        bench = runpy.run_path(str(KIT / "chorus_bench.py"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            bench["main"](["--device", "cpu", "--iters", "1", "--tokens", "64", "--backend", "eager"])
+        text = out.getvalue()
+        self.assertIn("| proj | 0k |", text)
+        self.assertIn("| fp8 | 0k |", text)
+        self.assertEqual(bench["group"]("void cutlass_80_tensorop_bf16_s16816gemm"), "GEMM")
+        self.assertEqual(bench["group"]("sm90_xmma_gemm_e4m3e4m3_bf16f32"), "fp8 GEMM")
+        self.assertEqual(bench["group"]("triton_red_fused_abs_amax_0"), "amax/reduce")
 
     @unittest.skipUnless(BASH, "needs bash")
     def test_pools(self):

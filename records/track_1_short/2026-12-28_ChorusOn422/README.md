@@ -34,3 +34,8 @@ Profiled GPU work there: proj +0.711 ms, fp8 +0.558 ms per 16k-token microbatch 
   120 ms per mnat); pool 2's rule 2 and its time against every #422 run (Welch).
 - `gpu_check.py`: on every GPU, `torch._scaled_mm` against the same quantization in fp32, and the fp8 read against the
   bf16 read, forward and both gradients, at one rank's shapes.
+- `stage_time.py [fp8|proj]` (`node.sh insights`): the arm's extra time against #422 per stage, paired by seed, and
+  a fit into a cost per 16k tokens per rank and a cost per step; reads the logs only.
+- `chorus_bench.py` (`node.sh insights`, pool stopped): the read alone on one GPU at the per-rank token counts, proj
+  vs fp8, kernel and wall ms per call and the top kernels.
+- `node.sh proj`: one CHORUS=proj run (seed 0, 1049 steps) into `proj/`, timed against pool 1's #422 seed 0.

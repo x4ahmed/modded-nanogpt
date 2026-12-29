@@ -9,6 +9,10 @@
 #                                            setup, pool 2 (fp8 at the cut, one #422 leg per four cut runs),
 #                                            then the statistics; time left: rerun with first = runs done
 #   node.sh stats                            the statistics of the logs copied so far
+#   node.sh proj                             setup, one CHORUS=proj run (seed 0, 1049 steps) into proj/: its time
+#                                            against pool 1's #422 seed 0 (stage_time.py proj); not a pool arm
+#   node.sh insights                         stage_time.py for fp8 (and proj), then chorus_bench.py on GPU 0
+#                                            (the read alone: proj vs fp8 kernel time); run with the pool stopped
 #
 # Setup is idempotent: the stack check, the data, and the attention kernel pre-seeded into a cache next to the
 # repository so the runs go offline (anonymous get_kernel can return 401: record #92's README, "Five things that
@@ -20,7 +24,7 @@ set -euo pipefail
 
 here=records/track_1_short/2026-12-28_ChorusOn422
 [[ -f train_gpt.py && -d $here ]] || { echo "run from the repository root" >&2; exit 1; }
-mode=${1:?smoke, pool1, pool2 or stats}
+mode=${1:?smoke, pool1, pool2, stats, proj or insights}
 
 if [[ $mode == stats ]]; then
     pip install -q scipy
@@ -66,6 +70,21 @@ case $mode in
         CHORUS=fp8 TRAIN_SEED=99 torchrun --standalone --nproc_per_node=8 train_gpt.py
         log=logs/$(comm -13 <(echo "$before") <(ls logs | sort) | grep '\.txt$')
         grep -E "^(CHORUS|chorus |CHORUS_CHECK|step:1049/1049 val_loss)" "$log"
+        ;;
+    proj)
+        [[ -z "${CHORUS+x}${NUM_SCHEDULED_ITERATIONS+x}" ]] || { echo "unset CHORUS and NUM_SCHEDULED_ITERATIONS" >&2; exit 1; }
+        mkdir -p "$here/proj"
+        before=$(ls logs 2>/dev/null | sort || true)
+        CHORUS=proj TRAIN_SEED=0 torchrun --standalone --nproc_per_node=8 train_gpt.py
+        log=$(comm -13 <(echo "$before") <(ls logs | sort) | grep '\.txt$')
+        cp "logs/$log" "$here/proj/$log"
+        grep -E "^(CHORUS|CHORUS_CHECK|step:1049/1049 val_loss)" "$here/proj/$log"
+        python "$here/stage_time.py" proj
+        ;;
+    insights)
+        python "$here/stage_time.py" fp8
+        [[ -d $here/proj ]] && python "$here/stage_time.py" proj
+        python "$here/chorus_bench.py"
         ;;
     pool1|pool2)
         bash "$here/run_pool.sh" "$@"
