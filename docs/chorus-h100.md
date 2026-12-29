@@ -1,9 +1,9 @@
 # Chorus n-gram value read on PR #422, 8xH100 (branch experiment/chorus-h100)
 
-**Status (2026-12-28):** built, CPU-tested (16/16), not yet run on a GPU. Base: upstream PR #422 `fc772cf` (27.837 s,
-val 3.277981 +/- 0.001874, n=16; built on #416). proj and fp8 are both built (user 2026-12-28); the node plan pools
-fp8 only, in two pools within two node-hours (user 2026-12-29: max two hours in all; proj dropped).
-Node kit: `records/track_1_short/2026-12-28_ChorusOn422/`.
+**Status (2026-12-29):** ran on 8xH100. Real gain, but it does not pay: fp8 -4.90 mnat for +0.797 s (+2.85%);
+the pre-registered rule printed NO CUT after pool 1, so no pool 2. The cost must fall by about half to pay. Base:
+upstream PR #422 `fc772cf` (27.837 s, val 3.277981 +/- 0.001874, n=16; built on #416). Logs (laptop):
+`speed-run/h100-logs/chorus-422/`. Node kit: `records/track_1_short/2026-12-28_ChorusOn422/`.
 
 ## Evidence before the node (RTX 5090 port of #422, branch experiment/chorus, docs/chorus.md there)
 - proj, 5 seeds: -3.90 +/- 0.81 mnat, 5/5 lower; profiled GPU work +0.711 ms per 16k-token microbatch (1.79% of the run).
@@ -49,6 +49,34 @@ CUDA-graph capture with the new op (the smoke run).
    every finished run counts.
 4. Record candidate: pool 2 passes rule 2 (one-sided p < 0.01 under 3.28) and is faster than #422 (Welch, p < 0.01).
 5. Forecast: pool 1 loss -3 to -4.5 mnat, time +0.15 to +0.25 s; a cut of ~15-20 steps; pool 2 -0.2 to -0.4 s.
+
+## Result (2026-12-29, Nebius 8x H100 80GB HBM3, one session)
+| Run | #422 loss / s | Chorus loss / s | Loss change | Time change |
+| --- | --- | --- | --- | --- |
+| fp8, seed 0 | 3.2770 / 27.964 | 3.2724 / 28.732 | -4.6 mnat | +0.768 s |
+| fp8, seed 1 | 3.2759 / 27.909 | 3.2707 / 28.735 | -5.2 mnat | +0.826 s |
+| fp8, mean of 2 | 3.27645 / 27.936 | 3.27155 / 28.733 | -4.90 +/- 0.42 mnat | +0.797 s (+2.85%) |
+| proj, seed 0 | 3.2770 / 27.964 | 3.2721 / 29.019 | -4.9 mnat | +1.055 s (+3.77%) |
+| fp8 smoke, seed 99 | - | 3.2744 / 28.744 | - | - |
+
+- The gain transfers from the 5090 (-4.48 mnat there). The cost does not shrink: +2.85% of the H100 run against
+  fp8's 1.39% GPU-work share on the 5090, about twice it (earlier ideas: 0.23-0.62x).
+- Net at 120/164/250 ms per mnat: -209 / +7 / +428 ms. The best cut (28 steps) nets -30 ms: NO CUT.
+- Where it goes (`stage_time.py`): fp8 +0.326 ms per 16k tokens per rank and +0.078 ms per step: 0.72 s from
+  tokens, 0.08 s fixed. proj: +0.358 ms per 16k tokens + 0.25 ms per step (one run). It scales with tokens: the read
+  itself, not a launch or sync cost.
+- The read alone on one H100 (`chorus_bench.py`, 48k tokens, forward + backward, compiled): proj 0.82 ms (GEMM 0.45,
+  elementwise 0.35), fp8 1.26 ms (elementwise 0.49, amax 0.40, GEMM 0.37). The GEMMs are only a third to a half;
+  the rest is memory-bound work on [tokens, 768] tensors (gate multiply, layer 8's pad to 128, the add into the
+  values and their backward, and fp8's amax passes). In the full compiled model fp8 still beats proj (+0.80 vs
+  +1.06 s), so the bench's fusions differ from the model's; it is a ranking of components, not of modes.
+- Why the share doubles: per 16k tokens the read costs 0.33 ms on H100 against 0.56 ms on the 5090 (1.7x faster),
+  while #422 as a whole runs about 3x faster per GPU there. Memory-bound elementwise work gains least on H100.
+- Targets for the 5090 (cut the cost by about half; at -4.9 mnat that pays even at 120 ms per mnat):
+  1. No padded, gated copies: fold the gate and layer 8's 64-wide write into one fused add into the values
+     (forward and backward);
+  2. fp8 without amax passes on activations and gradients (delayed or fixed scales);
+  3. fewer read tokens or narrower output (e.g. one layer, or a lower rank at the same gain).
 
 ## Commands (the user's SSH session on the node; Docker as in the earlier kits)
 ```bash
