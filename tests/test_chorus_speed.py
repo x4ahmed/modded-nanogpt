@@ -244,12 +244,15 @@ class GpuTests(unittest.TestCase):
         self.assertIsNone(chorus.check_fused_kernel(torch.device("cuda"), tokens=1001))  # a partial last block
 
     def test_variants_match_fp8_compiled(self):
-        """Inductor-compiled forward and backward of each variant on the GPU against the default fp8 read."""
+        """Inductor-compiled forward and backward of each variant on the GPU. narrow and fused: the default fp8 read's
+        math, so within 3% of it. static: its e4m3 gradient differs from default fp8's e5m2 by about the e5m2 error
+        itself (5% on the 5090, 2026-12-29), so both are measured against the exact read (proj, bf16): static must be
+        no farther from it than default fp8 (+1%)."""
         import track_1_short.perf.kernels.mlp  # noqa: F401  registers nanogpt::glue_fp8_t
         dev = torch.device("cuda")
 
-        def run(kw):
-            m = filled(stub("fp8", device=dev, **kw)).to(dev)
+        def run(kw, mode="fp8"):
+            m = filled(stub(mode, device=dev, **kw)).to(dev)
             z, head, ve_gate, ve_view = (t.to(dev) for t in inputs(T=4096, dtype=torch.bfloat16))
             leaves = [t.requires_grad_() for t in (z, ve_gate, ve_view)]
             f = torch.compile(lambda *a: list(aux(m, *a).values()))
@@ -260,11 +263,19 @@ class GpuTests(unittest.TestCase):
             return [o.detach().float().cpu() for o in outs] + [t.grad.float().cpu() for t in leaves] + \
                 [m.chorus_proj.grad.float().cpu(), m.chorus_gate.grad.float().cpu()]
 
-        base = run({})
+        names = ("aux2", "aux8", "z", "ve_gate", "ve", "P", "gate")
+        base, exact = run({}), run({}, "proj")
+        base_err = [rel(b, e) for b, e in zip(base, exact)]
+        print("\nfp8 vs exact: " + " ".join(f"{n}={x:.4f}" for n, x in zip(names, base_err)))
         for kw in ({"narrow": True}, {"fused": True}, {"scale": "static"}, {"fused": True, "scale": "static"}):
             with self.subTest(**kw):
-                for name, a, b in zip(("aux2", "aux8", "z", "ve_gate", "ve", "P", "gate"), run(kw), base):
-                    self.assertLess(rel(a, b), 0.03, name)
+                got = run(kw)
+                print(f"{kw} vs exact: " + " ".join(f"{n}={rel(a, e):.4f}" for n, a, e in zip(names, got, exact)))
+                for name, a, b, e, b_err in zip(names, got, base, exact, base_err):
+                    if kw.get("scale") == "static":
+                        self.assertLess(rel(a, e), b_err + 0.01, name)
+                    else:
+                        self.assertLess(rel(a, b), 0.03, name)
 
 
 if __name__ == "__main__":
