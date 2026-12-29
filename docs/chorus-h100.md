@@ -1,6 +1,6 @@
 # Chorus n-gram value read on PR #422, 8xH100 (branch experiment/chorus-h100)
 
-**Status (2026-12-28):** built, CPU-tested (13/13), not yet run on a GPU. Base: upstream PR #422 `fc772cf` (27.837 s,
+**Status (2026-12-28):** built, CPU-tested (14/14), not yet run on a GPU. Base: upstream PR #422 `fc772cf` (27.837 s,
 val 3.277981 +/- 0.001874, n=16; built on #416). proj and fp8 are both built (user 2026-12-28); the node plan pools
 fp8 only, in two pools within two node-hours (user 2026-12-29: max two hours in all; proj dropped).
 Node kit: `records/track_1_short/2026-12-28_ChorusOn422/`.
@@ -28,7 +28,7 @@ Node kit: `records/track_1_short/2026-12-28_ChorusOn422/`.
   result line (off the clock), `CHORUS_CHECK learned=1 mode=<m> layers=2,8` (raises if P stayed zero or went nonfinite).
 
 ## Tests (CPU, `C:/Users/Ahmed/anaconda3/python.exe -m unittest discover -s tests -p 'test_*.py'`)
-13 tests: knob (fresh interpreter), zero start and no RNG draw, proj vs fp64, quantize, fp8 emulation vs fp64 with
+14 tests: gpu_check end to end at 256 tokens, knob (fresh interpreter), zero start and no RNG draw, proj vs fp64, quantize, fp8 emulation vs fp64 with
 gradients, gradients at step 0, end check, one-graph trace (fullgraph=True) in both modes, wiring in gpt.py /
 training.py / train_gpt.py, kit files, both pools' legs (seeds, order, env, resume) and refusals (inherited CHORUS
 or NUM_SCHEDULED_ITERATIONS, bad step counts), pool statistics on synthetic logs (gain, step cut, pool 2 verdict,
