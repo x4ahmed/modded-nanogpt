@@ -402,3 +402,15 @@ forecast's change from fp8, added to fp8's measured 0.80 s (the forecast's absol
 - Layer 8 carries most of the gain: 13.1 mnat per kernel ms against fp8's 8.2. Layer 2 alone is weak.
 - Not tried: layer 8 with narrow + static (narrow only changes layer 8), about 0.15 ms/mb on the port, or about
   0.2 s on H100: at −2.8 mnat (0.33 s) it would net about +0.1 s. All knobs exist; it needs 5 seeds and a profile.
+
+## Layer 8 + narrow + static (pre-registered 2026-12-29, user)
+
+All three knobs exist (865a308); no new code. One profile, then five pairs (seeds 999–1003) against fresh #422 controls:
+
+```bash
+sbatch --job-name=chorus-l8 --gres=gpu:rtx5090:1 --time=05:00:00 --output=logs/chorus-l8-%j.out --wrap=". ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt && RTX_CHORUS=fp8 RTX_CHORUS_LAYERS=8 RTX_CHORUS_NARROW=1 RTX_CHORUS_SCALE=static RTX_WANDB_UPLOAD=0 RTX_MAX_STEPS=220 RTX_PROFILE_STEPS=200:210 RTX_PROFILE_OUT=logs/profile-speed-l8-narrow-static.json TRAIN_SEED=999 bash run_rtx.sh > logs/profile-speed-l8-narrow-static.console.txt 2>&1 && python tools/profile_compare.py logs/profile-speed-off.json logs/profile-speed-l8-narrow-static.json --top 12 && python tools/h100_forecast.py logs/profile-speed-{off,proj,fp8,l8}.json logs/profile-speed-l8-narrow-static.json && python -u tools/run_pair.py --seeds 999 1000 1001 1002 1003 --alternate-order --label chorus-l8-narrow-static --candidate-env RTX_CHORUS=fp8 --candidate-env RTX_CHORUS_LAYERS=8 --candidate-env RTX_CHORUS_NARROW=1 --candidate-env RTX_CHORUS_SCALE=static"
+```
+
+H100 cost estimate: the forecast's change from fp8 (0.902 s) added to fp8's measured 0.80 s. Go to 8xH100 if the
+five-seed mean loss change is ≤ −0.0025 (5/5 or 4/5 lower) and gain × 120 ms per mnat exceeds that cost by ≥ 0.05 s.
+Otherwise close Chorus.
