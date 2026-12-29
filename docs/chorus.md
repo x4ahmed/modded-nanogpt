@@ -1,5 +1,9 @@
 # Phase 5 · Chorus n-gram value read
 
+**2026-12-29 · On 8xH100 fp8 gained −4.90 mnat but cost +0.80 s (+2.85%): no step cut pays (docs/chorus-h100.md on
+experiment/chorus-h100). Speed variants built (section "Speed variants"): narrow, fused, static grad scale, one read
+layer; the 5090 batch `tools/run_chorus_speed.sh` is pre-registered, not run yet. Target: H100 cost ≤ 0.5 s.**
+
 **2026-12-28 · Variants done. fp8 is the pick: −0.004484 ± 0.000991 (5/5 lower), +0.558 ms kernel per microbatch (−22% vs proj), needs 3.2 mnat: pays with 1.3 to spare. lowrank −0.003282 pays (needs 2.9). stacked keeps proj's gain (seed 999 −0.005023) but costs +1.067 ms kernel, more than proj: fails. lowrank and fp8 add ~2.5 ms per microbatch of host time on the port; no graph breaks, so nothing blocks one CUDA graph on 8xH100.**
 Branch `experiment/chorus` from `pr422-moe-baseline` at
 `f369135`. Knob `RTX_CHORUS=identity|proj` (default off = the #422 port). Review and loss model:
@@ -339,3 +343,36 @@ source ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt && git swit
   the pay rule. Likely reason (not checked): slicing one [B, T, 1152] output gives strided views, and each slice's
   backward writes a full-size zero gradient that is then summed, so memory traffic beats the saved launches.
 - Wall time matched proj because stacked's extra is kernel work, not idle. fp8 stays the best version.
+
+## Speed variants (built 2026-12-29, pre-registered; user 2026-12-29)
+
+Question: which cuts bring fp8's 8xH100 cost from +0.80 s to ≤ 0.5 s while keeping its gain? On H100 the read is
+about 30% GEMM, 30% amax passes and 40% elementwise (chorus_bench.py), so the 5090 (GEMM-bound) under-shows these
+savings; `tools/h100_forecast.py` turns each 5090 profile into an H100 forecast, calibrated on proj and fp8's
+measured H100 costs. Knobs (proj and fp8 only; defaults = every run so far):
+
+| Knob | Option | What changes | Math |
+| --- | --- | --- | --- |
+| `RTX_CHORUS_NARROW=1` | 1 | layer 8's read stays 64 wide per head: no pad; aux_v reaches attention 64 wide (`attention.py` views it per head at either width) | same |
+| `RTX_CHORUS_FUSED=1` | 2 | `aux = g_ve·ve[:v] + g·r` in one Triton kernel, the backward (d ve, d r, both gate sums) in another (`portable/chorus_kernels.py`); implies narrow; start-up check against an fp32 reference | same up to one bf16 rounding |
+| `RTX_CHORUS_SCALE=static` | 3 | fp8: the read's gradient in e4m3 at the fixed scale 2/448, no amax pass; transposed fp8 copies by #422's `glue_fp8_t` | **own choice**, below |
+| `RTX_CHORUS_LAYERS=2` or `8` | 4 | one read layer | an architecture variant: its gain is the test |
+
+Own choices (labelled): static scale = #422's attention gradient scale 1/448 (record #360, the same value gradient,
+quantized to e4m3) times 2, the gate's bound, since d r = g · d v; z keeps its dynamic scale (z's amax is the cheap
+one, 0.094 of 0.401 ms on H100) and P too (tiny). e4m3 instead of e5m2 follows #422.
+
+```bash
+bash tools/run_chorus_speed.sh 2>&1 | tee logs/chorus-speed.console.txt
+```
+
+1. GPU tests first (`tests/test_chorus_speed.py` GpuTests: the fused kernel against its reference, every variant
+   compiled against default fp8); the batch stops if they fail.
+2. Profiles at steps 200–209 (seed 999): off, proj, fp8, narrow, fused, static, fused-static, l2, l8; compare with
+   off; `h100_forecast.py` prints each variant's H100 ms per 16k, seconds and break-even mnat (120 ms/mnat).
+3. Pairs vs fresh #422 controls, `--alternate-order`: fused-static seeds 999–1003 (the H100 candidate), then static,
+   l8, l2 on 999–1001. narrow and fused alone: profiles only (same math). 28 runs, about 8 h with the profiles.
+
+Go to 8xH100 if: fused-static's 5-seed loss change is within 1 mnat of fp8's −4.48 and its forecast pays at the
+port's gain (gain × 120 ms > forecast cost, about ≤ 0.5 s). l2/l8: worth it only if one layer keeps ≥ 75% of
+the gain at about half the cost. static alone tells whether the e4m3 gradient costs gain, if fused-static does.

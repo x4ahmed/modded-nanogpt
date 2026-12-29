@@ -24,6 +24,17 @@ the leading 64 channels of each head of aux_v, so the identity read passes z[h, 
 #422's ve_gate_bank, lam the same without weight decay, P, U and V as MUDD's projections (lr_mul 0.25); the
 paper trains its projections with Muon. fp8 scales are dynamic (this step's amax), not #422's fixed or
 delayed scales: z is not normed and P starts at zero.
+
+Speed variants (docs/chorus.md, "Speed variants", user 2026-12-29; proj and fp8 only; defaults = the runs above):
+    layers=2 or 8   one read layer instead of two (option 4; an architecture variant, its gain is what is tested)
+    narrow          layer 8's read stays 64 wide per head: no pad, and its aux_v reaches attention 64 wide (attention
+                    reads only the leading v_dim channels of each head, so this is the same math; option 1)
+    fused           aux_v = g_ve * ve + g * r in one Triton kernel, its backward in another (chorus_kernels.py; the
+                    same math up to bf16 rounding; implies narrow; option 2)
+    scale=static    fp8: the read's gradient in e4m3 at the fixed scale 2/448, without an amax pass (option 3). Own
+                    choice following #422: it quantizes the same value gradient to e4m3 at 1/448 (record #360), and
+                    the read's gradient is that gradient times a gate below 2. z's scale stays dynamic; z's and the
+                    gradient's transposed fp8 copies come from #422's coalesced transpose (glue_fp8_t).
 """
 import torch
 import torch.nn.functional as F
@@ -38,14 +49,20 @@ E4M3, E5M2 = torch.float8_e4m3fn, torch.float8_e5m2
 _FP8_MAX = {E4M3: 448.0, E5M2: 57344.0}
 
 
-def init_read(model, mode, v_dims):
+def init_read(model, mode, v_dims, layers=LAYERS, narrow=False, fused=False, scale="dynamic"):
     """Zero parameters (and lowrank's V from a private generator): the global RNG stream is untouched."""
-    assert mode in MODES and len(v_dims) == len(LAYERS)
+    assert mode in MODES and len(v_dims) == len(layers) and set(layers) <= set(LAYERS)
+    assert (tuple(layers) == LAYERS and not narrow and not fused) or mode in ("proj", "fp8")
+    assert scale in ("dynamic", "static") and (scale == "dynamic" or mode == "fp8")
     model.chorus_mode = mode
     model.chorus_v_dims = tuple(v_dims)
+    model.chorus_layers = tuple(layers)
+    model.chorus_narrow = narrow or fused
+    model.chorus_fused = fused
+    model.chorus_scale_mode = scale
     H, dim, dev = model.num_heads, model.ngram_dim, model.device
     bf16 = torch.bfloat16
-    model.chorus_gate = nn.Parameter(torch.zeros(len(LAYERS), H, 2 * GATE_CHANNELS, dtype=bf16, device=dev))
+    model.chorus_gate = nn.Parameter(torch.zeros(len(layers), H, 2 * GATE_CHANNELS, dtype=bf16, device=dev))
     if mode == "identity":
         model.chorus_scale = nn.Parameter(torch.zeros(len(LAYERS), H, device=dev))
     elif mode == "lowrank":
@@ -56,7 +73,13 @@ def init_read(model, mode, v_dims):
     elif mode == "stacked":
         model.chorus_proj = nn.Parameter(torch.zeros(H * sum(v_dims), dim, dtype=bf16, device=dev))  # [1152, 768]
     else:
-        model.chorus_proj = nn.Parameter(torch.zeros(len(LAYERS), H * max(v_dims), dim, dtype=bf16, device=dev))
+        model.chorus_proj = nn.Parameter(torch.zeros(len(layers), H * max(v_dims), dim, dtype=bf16, device=dev))
+
+
+def read_layers():
+    """The read layers the run's knob selects (RTX_CHORUS_LAYERS)."""
+    from track_1_short.portable import config
+    return config.CHORUS_LAYERS
 
 
 def labels(model):
@@ -100,7 +123,7 @@ def weights(model):
         reads = [p[:H * d] for p, d in zip(model.chorus_proj.unbind(0), model.chorus_v_dims)]
         if mode == "fp8":
             reads = [("fp8", p) for p in reads]
-    return {layer: (g, r) for layer, g, r in zip(LAYERS, model.chorus_gate.unbind(0), reads)}
+    return {layer: (g, r) for layer, g, r in zip(model.chorus_layers, model.chorus_gate.unbind(0), reads)}
 
 
 # ---- fp8 ------------------------------------------------------------------------------------------------
@@ -110,6 +133,16 @@ def quantize(x, fmt):
     lim = _FP8_MAX[fmt]
     s = (x.abs().amax().float().clamp(min=1e-12) / lim).reshape(())
     return (x.float() / s).clamp(-lim, lim).to(fmt), s
+
+
+STATIC_GRAD_SCALE = 2.0 / 448.0  # scale=static: e4m3, saturating beyond |2| (#422's 1/448 times the gate bound 2)
+
+
+def fp8_t(x):
+    """[N, M] row-major transpose of a row-major fp8 [M, N]: #422's coalesced op on the GPU, a copy on the CPU."""
+    if x.is_cuda:
+        return torch.ops.nanogpt.glue_fp8_t(x)
+    return x.t().contiguous()
 
 
 @torch.library.custom_op("nanogpt::chorus_f8_mm", mutates_args=())
@@ -131,18 +164,25 @@ class F8Linear(torch.autograd.Function):
     from prepare() (once per forward, shared by both layers); z itself only carries the gradient."""
 
     @staticmethod
-    def forward(ctx, z, weight, z_f8, z_f8_t, z_s):
+    def forward(ctx, z, weight, z_f8, z_f8_t, z_s, static=False):
         w_f8, w_s = quantize(weight, E4M3)
-        ctx.save_for_backward(z_f8_t, w_f8.t().contiguous(), z_s, w_s)
+        ctx.static = static
+        ctx.save_for_backward(z_f8_t, fp8_t(w_f8) if static else w_f8.t().contiguous(), z_s, w_s)
         return f8_mm(z_f8, w_f8, z_s, w_s, True)
 
     @staticmethod
     def backward(ctx, grad):
         z_f8_t, w_f8_t, z_s, w_s = ctx.saved_tensors
-        g_f8, g_s = quantize(grad.contiguous(), E5M2)
+        if ctx.static:  # fixed scale, e4m3: one cast pass and one coalesced transpose, no amax
+            g_s = torch.full((), STATIC_GRAD_SCALE, dtype=torch.float32, device=grad.device)
+            g_f8 = (grad.contiguous().float() / g_s).clamp(-448.0, 448.0).to(E4M3)
+            g_f8_t = fp8_t(g_f8)
+        else:
+            g_f8, g_s = quantize(grad.contiguous(), E5M2)
+            g_f8_t = g_f8.t().contiguous()
         dz = f8_mm(g_f8, w_f8_t, g_s, w_s, False)                       # [N, 768]
-        dw = f8_mm(g_f8.t().contiguous(), z_f8_t, g_s, z_s, False)      # [out, 768]
-        return dz, dw, None, None, None
+        dw = f8_mm(g_f8_t, z_f8_t, g_s, z_s, False)                     # [out, 768]
+        return dz, dw, None, None, None, None
 
 
 def prepare(model, z):
@@ -153,10 +193,43 @@ def prepare(model, z):
     if model.chorus_mode != "fp8":
         return None
     z_f8, z_s = quantize(z.detach().reshape(-1, z.size(-1)), E4M3)
+    if model.chorus_scale_mode == "static":
+        return z_f8, fp8_t(z_f8), z_s, True
     return z_f8, z_f8.t().contiguous(), z_s
 
 
 # ---- the read ---------------------------------------------------------------------------------------------
+
+def _gate(z, gate_head, gate_w):
+    B, T = z.shape[:2]
+    gate_in = torch.cat([gate_head, z[..., :GATE_CHANNELS]], dim=-1)
+    return 2 * torch.sigmoid(F.linear(gate_in, gate_w)).view(B, T, gate_w.size(0), 1)
+
+
+def _flat(z, weight, prep):
+    """proj or fp8: P z as [B * T, H * v_dim] (fp8) or [B, T, H * v_dim] (proj)."""
+    if isinstance(weight, tuple):
+        return F8Linear.apply(z.reshape(-1, z.size(-1)), weight[1], *prep)
+    return F.linear(z, weight)
+
+
+def value_add(model, ve_gate, ve_view, z, gate_head, gate_w, weight, head_dim, prep=None):
+    """aux_v of a read layer: g_ve * ve + g * r, [B, T, H, width]. Default: full head width, the read padded (the runs
+    so far). narrow: width v_dim (attention reads only the leading v_dim channels per head). fused: the same in one
+    kernel (gated_add)."""
+    if not model.chorus_narrow:
+        return ve_gate * ve_view + read(z, gate_head, gate_w, weight, head_dim, prep)
+    B, T, H = ve_view.shape[:3]
+    g = _gate(z, gate_head, gate_w)
+    flat = _flat(z, weight, prep)
+    v_dim = flat.size(-1) // H
+    if model.chorus_fused:
+        assert B == 1
+        out = torch.ops.nanogpt.chorus_gated_add(ve_gate.reshape(T, H), ve_view.reshape(T, H * head_dim),
+                                                 g.reshape(T, H), flat.reshape(T, H * v_dim), v_dim)
+        return out.view(B, T, H, v_dim)
+    return ve_gate * ve_view[..., :v_dim] + g * flat.view(B, T, H, v_dim)
+
 
 def read(z, gate_head, gate_w, weight, head_dim, prep=None):
     """z [B, T, 768] and gate_head [B, T, 6] (bf16). Returns the value addition [B, T, H, head_dim]."""
@@ -182,10 +255,104 @@ def read(z, gate_head, gate_w, weight, head_dim, prep=None):
     return g * r
 
 
+# ---- fused gated add (option 2): aux = g_ve * ve[:, :v] + g * r per head, and its backward -----------------------
+
+def _acc(x):
+    """The kernel's fp32 accumulation (fp64 inputs stay fp64, for the CPU tests)."""
+    return x.to(torch.promote_types(x.dtype, torch.float32))
+
+
+def gated_add_reference(ve_gate, ve, g, r, v_dim):
+    """fp32 math of the fused kernel. ve_gate, g [T, H]; ve [T, H * D]; r [T, H * v_dim] -> [T, H * v_dim] in r's dtype."""
+    T, H = g.shape
+    ve4 = _acc(ve.view(T, H, -1)[..., :v_dim])
+    out = _acc(ve_gate)[..., None] * ve4 + _acc(g)[..., None] * _acc(r.view(T, H, v_dim))
+    return out.reshape(T, H * v_dim).to(r.dtype)
+
+
+def gated_add_backward_reference(grad, ve_gate, ve, g, r, v_dim):
+    """(d ve_gate [T, H], d ve [T, H * D] (zero beyond v_dim), d g [T, H], d r [T, H * v_dim]) in the inputs' dtypes."""
+    T, H = g.shape
+    D = ve.size(1) // H
+    gr = _acc(grad.view(T, H, v_dim))
+    ve4 = _acc(ve.view(T, H, D)[..., :v_dim])
+    d_ve = gr.new_zeros(T, H, D)
+    d_ve[..., :v_dim] = _acc(ve_gate)[..., None] * gr
+    return ((gr * ve4).sum(-1).to(ve_gate.dtype), d_ve.reshape(T, H * D).to(ve.dtype),
+            (gr * _acc(r.view(T, H, v_dim))).sum(-1).to(g.dtype), (_acc(g)[..., None] * gr).reshape(T, -1).to(r.dtype))
+
+
+@torch.library.custom_op("nanogpt::chorus_gated_add", mutates_args=())
+def gated_add(ve_gate: torch.Tensor, ve: torch.Tensor, g: torch.Tensor, r: torch.Tensor, v_dim: int) -> torch.Tensor:
+    if ve.is_cuda:
+        from track_1_short.portable import chorus_kernels
+        return chorus_kernels.gated_add_forward(ve_gate.contiguous(), ve.contiguous(), g.contiguous(), r.contiguous(), v_dim)
+    return gated_add_reference(ve_gate, ve, g, r, v_dim)
+
+
+@gated_add.register_fake
+def _(ve_gate, ve, g, r, v_dim):
+    return r.new_empty((r.shape[0], g.shape[1] * v_dim))
+
+
+@torch.library.custom_op("nanogpt::chorus_gated_add_bwd", mutates_args=())
+def gated_add_bwd(grad: torch.Tensor, ve_gate: torch.Tensor, ve: torch.Tensor, g: torch.Tensor, r: torch.Tensor,
+                  v_dim: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    if ve.is_cuda:
+        from track_1_short.portable import chorus_kernels
+        return chorus_kernels.gated_add_backward(grad.contiguous(), ve_gate.contiguous(), ve.contiguous(),
+                                                 g.contiguous(), r.contiguous(), v_dim)
+    return gated_add_backward_reference(grad, ve_gate, ve, g, r, v_dim)
+
+
+@gated_add_bwd.register_fake
+def _(grad, ve_gate, ve, g, r, v_dim):
+    return (ve_gate.new_empty(ve_gate.shape), ve.new_empty(ve.shape), g.new_empty(g.shape), r.new_empty(r.shape))
+
+
+def _gated_add_setup(ctx, inputs, output):
+    ve_gate, ve, g, r, v_dim = inputs
+    ctx.save_for_backward(ve_gate, ve, g, r)
+    ctx.v_dim = v_dim
+
+
+def _gated_add_backward(ctx, grad):
+    ve_gate, ve, g, r = ctx.saved_tensors
+    d_gate, d_ve, d_g, d_r = torch.ops.nanogpt.chorus_gated_add_bwd(grad.contiguous(), ve_gate, ve, g, r, ctx.v_dim)
+    return d_gate, d_ve, d_g, d_r, None
+
+
+gated_add.register_autograd(_gated_add_backward, setup_context=_gated_add_setup)
+
+
+def check_fused_kernel(device, tokens=1000, seed=7):
+    """None if the Triton gated add matches the fp32 reference on this card, forward and backward, else what differs.
+    At start-up (untimed), before anything trains on it."""
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    H, D = 6, 128
+    for v_dim in (128, 64):
+        ins = [torch.randn(tokens, H, generator=gen), torch.randn(tokens, H * D, generator=gen),
+               torch.randn(tokens, H, generator=gen), torch.randn(tokens, H * v_dim, generator=gen)]
+        ins = [x.bfloat16() for x in ins]
+        grad = torch.randn(tokens, H * v_dim, generator=gen).bfloat16()
+        want = [gated_add_reference(*ins, v_dim)] + list(gated_add_backward_reference(grad, *ins, v_dim))
+        dev_ins = [x.to(device) for x in ins]
+        got = [torch.ops.nanogpt.chorus_gated_add(*dev_ins, v_dim)]
+        got += list(torch.ops.nanogpt.chorus_gated_add_bwd(grad.to(device), *dev_ins, v_dim))
+        for name, a, b in zip(("aux", "d_ve_gate", "d_ve", "d_g", "d_r"), got, want):
+            err = ((a.float().cpu() - b.float()).norm() / b.float().norm().clamp(min=1e-30)).item()
+            if not err < 1e-2:
+                return f"v_dim {v_dim} {name}: relative error {err:.3g}"
+    return None
+
+
 def startup_line(model):
     rank = f" rank={RANK}" if model.chorus_mode == "lowrank" else ""
-    return (f"RTX_CHORUS mode={model.chorus_mode}{rank} layers={','.join(map(str, LAYERS))} "
-            f"heads={model.num_heads} params={used_params(model)}")
+    flags = "".join(f" {k}=1" for k, on in (("narrow", model.chorus_narrow and not model.chorus_fused),
+                                              ("fused", model.chorus_fused)) if on)
+    flags += " scale=static" if model.chorus_scale_mode == "static" else ""
+    return (f"RTX_CHORUS mode={model.chorus_mode}{rank} layers={','.join(map(str, model.chorus_layers))} "
+            f"heads={model.num_heads} params={used_params(model)}{flags}")
 
 
 @torch.no_grad()
@@ -206,6 +373,6 @@ def check_learned(model, print0):
     stats = torch.stack(reads + gates + extra)
     if not (torch.isfinite(stats).all() and (torch.stack(reads) > 0).all()).item():
         raise RuntimeError(f"Inactive or nonfinite Chorus read: {stats.tolist()}")
-    parts = [f"L{l}_read_max={r:.4g} L{l}_gate_max={g:.4g}" for l, r, g in zip(LAYERS, reads, gates)]
+    parts = [f"L{l}_read_max={r:.4g} L{l}_gate_max={g:.4g}" for l, r, g in zip(model.chorus_layers, reads, gates)]
     print0("chorus " + " ".join(parts), console=True)
-    print0(f"CHORUS_CHECK learned=1 mode={mode} layers={','.join(map(str, LAYERS))}", console=True)
+    print0(f"CHORUS_CHECK learned=1 mode={mode} layers={','.join(map(str, model.chorus_layers))}", console=True)

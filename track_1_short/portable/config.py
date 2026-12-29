@@ -22,6 +22,27 @@ CHORUS_MODE = os.environ.get("RTX_CHORUS", "off")
 if CHORUS_MODE not in ("off", "identity", "proj", "lowrank", "fp8", "stacked"):
     raise ValueError("RTX_CHORUS must be off, identity, proj, lowrank, fp8 or stacked")
 CHORUS = PORTABLE and CHORUS_MODE != "off"
+# Chorus speed variants (docs/chorus.md, "Speed variants"); the defaults are the runs so far. proj and fp8 only.
+#   RTX_CHORUS_LAYERS  read layers: 2,8 (default), 2 or 8
+#   RTX_CHORUS_NARROW  1: layer 8's read stays 64 wide per head (no pad); its aux_v is passed at that width
+#   RTX_CHORUS_FUSED   1: one Triton kernel for aux_v = g_ve ve + g r and one for its backward (implies NARROW)
+#   RTX_CHORUS_SCALE   dynamic (default) | static: fp8 only; the read's gradient in e4m3 at a fixed scale 2/448
+#                      (#422's attention gradient scale 1/448 times the gate's bound 2), no amax pass
+CHORUS_LAYERS = tuple(int(x) for x in os.environ.get("RTX_CHORUS_LAYERS", "2,8").split(","))
+CHORUS_NARROW = os.environ.get("RTX_CHORUS_NARROW", "0") == "1"
+CHORUS_FUSED = os.environ.get("RTX_CHORUS_FUSED", "0") == "1"
+CHORUS_SCALE = os.environ.get("RTX_CHORUS_SCALE", "dynamic")
+if CHORUS_LAYERS not in ((2, 8), (2,), (8,)):
+    raise ValueError("RTX_CHORUS_LAYERS must be 2,8, 2 or 8")
+if CHORUS_SCALE not in ("dynamic", "static"):
+    raise ValueError("RTX_CHORUS_SCALE must be dynamic or static")
+for _name, _value in (("RTX_CHORUS_NARROW", CHORUS_NARROW), ("RTX_CHORUS_FUSED", CHORUS_FUSED)):
+    if os.environ.get(_name, "0") not in ("0", "1"):
+        raise ValueError(f"{_name} must be 0 or 1")
+if (CHORUS_LAYERS != (2, 8) or CHORUS_NARROW or CHORUS_FUSED) and CHORUS_MODE not in ("off", "proj", "fp8"):
+    raise ValueError("RTX_CHORUS_LAYERS, _NARROW and _FUSED need RTX_CHORUS=proj or fp8")
+if CHORUS_SCALE == "static" and CHORUS_MODE not in ("off", "fp8"):
+    raise ValueError("RTX_CHORUS_SCALE=static needs RTX_CHORUS=fp8")
 # Kernel profile of steps start:end into RTX_PROFILE_OUT (portable/profile_window.py); short runs only, default off.
 PROFILE_STEPS = os.environ.get("RTX_PROFILE_STEPS", "")
 PROFILE_OUT = os.environ.get("RTX_PROFILE_OUT", "")

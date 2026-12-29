@@ -15,8 +15,10 @@ arms, both logs are imported under the pair's names, from the branch name withou
 baseline-for-<label>-1gpu-seed-<seed> and <label>-1gpu-seed-<seed>. Upload runs after training, never
 on the clock; a failed upload keeps the local results and prints a retry command.
 
-On experiment/chorus use --candidate-env RTX_CHORUS=identity|proj|lowrank|fp8|stacked, alone. The control never
-inherits this setting. Require the candidate's startup line and final proof that both read layers learned.
+On experiment/chorus use --candidate-env RTX_CHORUS=identity|proj|lowrank|fp8|stacked, alone, or proj|fp8 with the
+speed variants (portable/config.py): RTX_CHORUS_LAYERS=2|8, RTX_CHORUS_NARROW=1, RTX_CHORUS_FUSED=1 and (fp8)
+RTX_CHORUS_SCALE=static. The control never inherits these settings. Require the candidate's startup line and final
+proof that every read layer learned.
 The one other key allowed is NUM_SCHEDULED_ITERATIONS=<n> (default 981): a fewer-steps control, the
 record's own rescaled schedule on the candidate arm, which must then finish 1049 + n - 981 updates.
 """
@@ -167,11 +169,34 @@ def proof_lines(env):
         lines.append(f"RTX_MOE_ANVIL mode={env['RTX_MOE_ANVIL']} matrices=80 shape=1024x768")
     mode = env.get("RTX_CHORUS", "off")
     if mode != "off":
+        layers = env.get("RTX_CHORUS_LAYERS", "2,8")
         params = {"identity": 156, "proj": 884880, "lowrank": 344208, "fp8": 884880, "stacked": 884880}[mode]
+        params = {"2,8": params, "2": 589896, "8": 294984}[layers]
         rank = " rank=128" if mode == "lowrank" else ""
-        lines.extend([f"RTX_CHORUS mode={mode}{rank} layers=2,8 heads=6 params={params}",
-                      f"CHORUS_CHECK learned=1 mode={mode} layers=2,8"])
+        fused = env.get("RTX_CHORUS_FUSED") == "1"
+        flags = " fused=1" if fused else " narrow=1" if env.get("RTX_CHORUS_NARROW") == "1" else ""
+        flags += " scale=static" if env.get("RTX_CHORUS_SCALE") == "static" else ""
+        lines.append(f"RTX_CHORUS mode={mode}{rank} layers={layers} heads=6 params={params}{flags}")
+        if fused:
+            lines.append("RTX_CHORUS fused kernel check ok")
+        lines.append(f"CHORUS_CHECK learned=1 mode={mode} layers={layers}")
     return lines
+
+
+CHORUS_VARIANTS = {"RTX_CHORUS_LAYERS": ("2", "8"), "RTX_CHORUS_NARROW": ("1",), "RTX_CHORUS_FUSED": ("1",),
+                   "RTX_CHORUS_SCALE": ("static",)}
+
+
+def chorus_env_ok(env):
+    """One Chorus mode alone, or proj/fp8 with speed-variant knobs at non-default values (static: fp8 only)."""
+    mode = env.get("RTX_CHORUS")
+    rest = {k: v for k, v in env.items() if k != "RTX_CHORUS"}
+    if mode not in ("identity", "proj", "lowrank", "fp8", "stacked"):
+        return False
+    if not rest:
+        return True
+    return (mode in ("proj", "fp8") and all(v in CHORUS_VARIANTS.get(k, ()) for k, v in rest.items())
+            and (rest.get("RTX_CHORUS_SCALE") is None or mode == "fp8"))
 
 
 def paired_deltas(baseline, candidate):
@@ -199,9 +224,10 @@ def main():
     if len(set(args.seeds)) != len(args.seeds) or any(seed < 0 for seed in args.seeds):
         parser.error("seeds must be distinct nonnegative integers")
     experiment = git("branch", "--show-current")
-    chorus_modes = [{"RTX_CHORUS": m} for m in ("identity", "proj", "lowrank", "fp8", "stacked")]
-    if experiment == "experiment/chorus" and candidate_env not in chorus_modes:
-        parser.error("Use --candidate-env RTX_CHORUS=identity|proj|lowrank|fp8|stacked alone on experiment/chorus")
+    if experiment == "experiment/chorus" and not chorus_env_ok(candidate_env):
+        parser.error("Use --candidate-env RTX_CHORUS=identity|proj|lowrank|fp8|stacked alone on experiment/chorus, "
+                     "or proj|fp8 with RTX_CHORUS_LAYERS=2|8, RTX_CHORUS_NARROW=1, RTX_CHORUS_FUSED=1, "
+                     "RTX_CHORUS_SCALE=static (fp8)")
     if not experiment or experiment == BASELINE:
         raise RuntimeError(f"Expected an experiment branch. Current checkout: {experiment or 'detached HEAD'}")
     require_clean()

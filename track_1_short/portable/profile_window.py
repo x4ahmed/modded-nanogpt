@@ -79,7 +79,10 @@ class ProfileWindow:
                    if getattr(e, "device_type", None) == torch.autograd.DeviceType.CUDA]
         groups = summarize(kernels)
         report = dict(steps=list(self.window), microbatches=self.microbatches, wall_ms=wall_ms,
-                      chorus=os.environ.get("RTX_CHORUS", "off"), kernels=groups)
+                      chorus=" ".join([os.environ.get("RTX_CHORUS", "off")] + [  # with the speed-variant knobs set
+                          f"{k.removeprefix('RTX_CHORUS_').lower()}={os.environ[k]}" for k in
+                          ("RTX_CHORUS_LAYERS", "RTX_CHORUS_NARROW", "RTX_CHORUS_FUSED", "RTX_CHORUS_SCALE")
+                          if k in os.environ]), kernels=groups)
         self.out.parent.mkdir(parents=True, exist_ok=True)
         self.out.write_text(json.dumps(report, indent=1) + "\n")
         total_ms = sum(g["us"] for g in groups.values()) / 1000

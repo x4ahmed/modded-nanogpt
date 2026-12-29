@@ -135,12 +135,14 @@ class ChorusTests(unittest.TestCase):
                         gpt.index("# Auto-label parameters"))
         self.assertIn("chorus_reads = chorus.weights(self) if portable_config.CHORUS else {}", gpt)
         prep = gpt.index("chorus_prep = chorus.prepare(self, x0_bigram) if portable_config.CHORUS else None")
-        add = gpt.index("aux_v = aux_v + chorus.read(x0_bigram, ve_gate_head, *chorus_reads[i], self.head_dim, chorus_prep)")
+        add = gpt.index("aux_v = chorus.value_add(self, ve_gate_out, ve_view, x0_bigram, ve_gate_head, *chorus_reads[i],")
         self.assertLess(gpt.index("x0_bigram = ngram_embedding("), prep)
         self.assertLess(prep, add)
-        self.assertLess(gpt.index("aux_v = ve_gate_out * ve_view"), add)
+        self.assertLess(gpt.index("ve_view = ve[i].view(B, T, self.num_heads, self.head_dim)\n                    if i in chorus_reads:"), add)
+        self.assertLess(add, gpt.index("aux_v = ve_gate_out * ve_view\n"))  # the other value-embedding layers: #422's
         self.assertLess(gpt.index("elif ve[i] is not None:"), add)
-        self.assertEqual(gpt.count("chorus.read("), 1)
+        self.assertEqual(gpt.count("chorus.value_add("), 1)
+        self.assertEqual(gpt.count("chorus.read("), 0)
         self.assertEqual(chorus.LAYERS, (2, 8))
         for layer in chorus.LAYERS:  # both have a gated value embedding, hence ve_gate_head
             self.assertIn(str(layer), gpt.split("VALUE_EMBED_GATE_LAYERS = ")[1].split("\n")[0])

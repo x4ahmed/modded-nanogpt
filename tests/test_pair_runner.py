@@ -80,6 +80,49 @@ class PairedRunTests(unittest.TestCase):
         self.assertIn('exec bash "$copy"', batch)
         self.assertLess(batch.index("profile_compare.py"), batch.index("tools/run_pair.py"))  # profiles first
 
+    def test_speed_variants(self):
+        """docs/chorus.md "Speed variants": the knobs the runner accepts, their proof lines, the batch."""
+        import re
+        ok = [{"RTX_CHORUS": "fp8", "RTX_CHORUS_FUSED": "1", "RTX_CHORUS_SCALE": "static"},
+              {"RTX_CHORUS": "fp8", "RTX_CHORUS_LAYERS": "8"}, {"RTX_CHORUS": "proj", "RTX_CHORUS_NARROW": "1"},
+              {"RTX_CHORUS": "fp8"}, {"RTX_CHORUS": "lowrank"}]
+        bad = [{"RTX_CHORUS": "proj", "RTX_CHORUS_SCALE": "static"}, {"RTX_CHORUS": "lowrank", "RTX_CHORUS_FUSED": "1"},
+               {"RTX_CHORUS": "fp8", "RTX_CHORUS_LAYERS": "2,8"}, {"RTX_CHORUS": "fp8", "RTX_CHORUS_FUSED": "0"},
+               {"RTX_CHORUS": "fp8", "RTX_CHORUS_RANK": "64"}, {"RTX_CHORUS_FUSED": "1"}, {}]
+        self.assertEqual([pair.chorus_env_ok(e) for e in ok], [True] * len(ok))
+        self.assertEqual([pair.chorus_env_ok(e) for e in bad], [False] * len(bad))
+        moe = "RTX_MOE pr=422 experts=8 hidden=1024 topk=1"
+        self.assertEqual(pair.proof_lines(ok[0]), [
+            moe, "RTX_CHORUS mode=fp8 layers=2,8 heads=6 params=884880 fused=1 scale=static",
+            "RTX_CHORUS fused kernel check ok", "CHORUS_CHECK learned=1 mode=fp8 layers=2,8"])
+        self.assertEqual(pair.proof_lines(ok[1]), [
+            moe, "RTX_CHORUS mode=fp8 layers=8 heads=6 params=294984", "CHORUS_CHECK learned=1 mode=fp8 layers=8"])
+        self.assertEqual(pair.proof_lines({"RTX_CHORUS": "fp8", "RTX_CHORUS_LAYERS": "2"})[1],
+                         "RTX_CHORUS mode=fp8 layers=2 heads=6 params=589896")
+        self.assertEqual(pair.proof_lines(ok[2])[1], "RTX_CHORUS mode=proj layers=2,8 heads=6 params=884880 narrow=1")
+        # the smoke gate keeps the variant knobs (the fused kernel's start-up check runs there too)
+        import runpy
+        from types import SimpleNamespace
+        check = runpy.run_path(str(ROOT / "tests/check_rtx5090.py"))["configure"]
+        with patch.dict(os.environ, {**ok[0], "RTX_CHORUS_RANK": "7"}):
+            check(SimpleNamespace(seed=999, val_seq_len=65536))
+            self.assertEqual({k: os.environ.get(k) for k in ok[0]}, ok[0])
+            self.assertNotIn("RTX_CHORUS_RANK", os.environ)
+        batch = (ROOT / "tools/run_chorus_speed.sh").read_text()
+        self.assertIn("set -euo pipefail", batch)
+        self.assertIn('exec bash "$copy"', batch)
+        variants = dict(re.findall(r'\[([a-z0-9-]+)\]="(RTX_[^"]+)"', batch))
+        for name, settings in variants.items():
+            env = dict(kv.split("=") for kv in settings.split())
+            self.assertTrue(name == "off" or pair.chorus_env_ok(env), name)
+        self.assertEqual(variants["fused-static"], "RTX_CHORUS=fp8 RTX_CHORUS_FUSED=1 RTX_CHORUS_SCALE=static")
+        self.assertEqual(re.search(r"^ORDER=\(([^)]*)\)", batch, re.M).group(1).split(), ["fused-static", "static", "l8", "l2"])
+        self.assertEqual(re.search(r"^PROFILES=\(([^)]*)\)", batch, re.M).group(1).split(),
+                         ["off", "proj", "fp8", "narrow", "fused", "static", "fused-static", "l2", "l8"])
+        self.assertIn('[fused-static]="999 1000 1001 1002 1003"', batch)
+        self.assertLess(batch.index("GpuTests"), batch.index("RTX_PROFILE_STEPS"))
+        self.assertLess(batch.index("h100_forecast.py"), batch.index("tools/run_pair.py"))
+
     def test_chorus_branch_requires_one_mode_alone(self):
         for argv in (["pair"], ["pair", "--candidate-env", "RTX_CHORUS=off"],
                      ["pair", "--candidate-env", "RTX_CHORUS=both"],

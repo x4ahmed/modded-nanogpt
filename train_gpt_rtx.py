@@ -208,6 +208,10 @@ def main():
     if rtx.CHORUS:
         from track_1_short.portable import chorus
         print0(chorus.startup_line(model), console=True)
+        if model.chorus_fused:  # the fused gated add against its fp32 reference on this card, before anything trains on it
+            problem = chorus.check_fused_kernel(device)
+            assert problem is None, f"[chorus] fused gated add: {problem}"
+            print0("RTX_CHORUS fused kernel check ok", console=True)
     problem = check_moe_kernels(print0)
     assert problem is None, f"[moe] {problem}"
     print0(f"[kernels] dense G3 (Gluon) {mlp_g3._g3_ok[0]} ({mlp_g3.G3_FALLBACK_REASON}), grouped MoE G3 {moe_mlp.MOE_G3} "

@@ -33,8 +33,13 @@ class Tee:
         self.logfile.flush()
 
 
+CHORUS_VARIANT_KEYS = ("RTX_CHORUS_LAYERS", "RTX_CHORUS_NARROW", "RTX_CHORUS_FUSED", "RTX_CHORUS_SCALE")
+
+
 def configure(args):
     chorus_mode = os.environ.get("RTX_CHORUS", "off")
+    # The Chorus speed variants (portable/config.py) are checked as they will train: the fused kernel's start-up check runs.
+    chorus_variant = {k: os.environ[k] for k in CHORUS_VARIANT_KEYS if k in os.environ}
     # Stale debug flags must not turn this into a different execution path.
     for key in list(os.environ):
         if key.startswith("RTX_"):
@@ -42,6 +47,7 @@ def configure(args):
     os.environ.pop("NUM_SCHEDULED_ITERATIONS", None)
     if chorus_mode != "off":
         os.environ["RTX_CHORUS"] = chorus_mode
+        os.environ.update(chorus_variant)
     os.environ.update(PORTABLE="1", TRAIN_SEED=str(args.seed), RTX_MAX_STEPS="2",
                       RTX_MICROBATCH_TOKENS="16384", RTX_NGRAM_DIVISOR="32",
                       RTX_VAL_SEQ_LEN=str(args.val_seq_len), RTX_EVAL_CE_SLAB_ROWS="4096",
