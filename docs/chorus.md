@@ -1,8 +1,9 @@
 # Phase 5 · Chorus n-gram value read
 
-**2026-12-29 · On 8xH100 fp8 gained −4.90 mnat but cost +0.80 s (+2.85%): no step cut pays (docs/chorus-h100.md on
-experiment/chorus-h100). Speed variants built (section "Speed variants"): narrow, fused, static grad scale, one read
-layer; the 5090 batch `tools/run_chorus_speed.sh` is pre-registered, not run yet. Target: H100 cost ≤ 0.5 s.**
+**2026-12-29 · Speed batch done (d016bfc): no variant of the two-layer read pays on 8xH100 (best: static, about 0.68 s
+for −3.7 mnat, net −0.24 s). Layer 8 alone keeps 62% of the gain (−2.78 mnat, 3/3) at 39% of the kernel cost: about
+break-even (net +0.01 s). The fused kernel is slower than inductor's own fusion: dropped. Next (user decides): layer 8
+with narrow + static, already built, 5 seeds.**
 
 **2026-12-28 · Variants done. fp8 is the pick: −0.004484 ± 0.000991 (5/5 lower), +0.558 ms kernel per microbatch (−22% vs proj), needs 3.2 mnat: pays with 1.3 to spare. lowrank −0.003282 pays (needs 2.9). stacked keeps proj's gain (seed 999 −0.005023) but costs +1.067 ms kernel, more than proj: fails. lowrank and fp8 add ~2.5 ms per microbatch of host time on the port; no graph breaks, so nothing blocks one CUDA graph on 8xH100.**
 Branch `experiment/chorus` from `pr422-moe-baseline` at
@@ -376,3 +377,28 @@ bash tools/run_chorus_speed.sh 2>&1 | tee logs/chorus-speed.console.txt
 Go to 8xH100 if: fused-static's 5-seed loss change is within 1 mnat of fp8's −4.48 and its forecast pays at the
 port's gain (gain × 120 ms > forecast cost, about ≤ 0.5 s). l2/l8: worth it only if one layer keeps ≥ 75% of
 the gain at about half the cost. static alone tells whether the e4m3 gradient costs gain, if fused-static does.
+
+### Result (2026-12-29, d016bfc, sbatch 21194)
+
+GPU tests: the fused kernel matches its reference; vs the exact read, default fp8's gradients are off 5.7% (z) and
+5.9% (P), static's 3.8% and 3.8%: e4m3 at a fixed scale is the more accurate gradient here. H100 column: the
+forecast's change from fp8, added to fp8's measured 0.80 s (the forecast's absolute values miss proj and fp8 by
+−0.091 and +0.046 ms/16k, so only differences are used). Net: the port gain × 120 ms per mnat, minus that cost.
+
+| Variant | Kernel ms/mb over off | Seeds | Loss delta | Port wall | H100 cost (est.) | Net |
+| --- | --- | --- | --- | --- | --- | --- |
+| fp8 (2026-12-28) | +0.548 | 5 | −0.004484 (5/5) | +6.2% | 0.80 s (measured) | −0.21 s (H100 gain −4.90) |
+| narrow | +0.507 | profile | same math | | 0.72 s | |
+| fused | +0.565 | profile | same math | | 0.86 s | |
+| static | +0.488 | 3 | −0.003655 (3/3) | +8.80% | 0.68 s | −0.24 s |
+| fused + static | +0.535 | 5 | −0.004147 (5/5) | +8.51% | 0.80 s | −0.30 s |
+| layer 2 only | +0.366 | 3 | −0.001768 (2/3) | +4.49% | 0.53 s | −0.31 s |
+| layer 8 only | +0.212 | 3 | −0.002779 (3/3) | +4.00% | 0.32 s | +0.01 s |
+
+- Fused: my Triton kernel is slower than what inductor already fuses (the custom op also blocks inductor from fusing
+  the gate around it). Dropped.
+- Narrow (−0.041 ms) and static (−0.060 ms) each help a little; static's 3-seed gain is within noise of fp8's. Port wall
+  time rose to +8.5–8.8% (host time, not GPU work; it does not decide).
+- Layer 8 carries most of the gain: 13.1 mnat per kernel ms against fp8's 8.2. Layer 2 alone is weak.
+- Not tried: layer 8 with narrow + static (narrow only changes layer 8), about 0.15 ms/mb on the port, or about
+  0.2 s on H100: at −2.8 mnat (0.33 s) it would net about +0.1 s. All knobs exist; it needs 5 seeds and a profile.
