@@ -25,18 +25,18 @@ def rel(a, b):
     return ((a.float() - b.float()).norm() / b.float().norm()).item()
 
 
-def check(device) -> list[str]:
+def check(device, tokens=TOKENS) -> list[str]:
     gen = torch.Generator(device="cpu").manual_seed(0)
-    z = torch.randn(1, TOKENS, DIM, generator=gen).bfloat16()
-    head = torch.randn(1, TOKENS, 6, generator=gen).bfloat16()
+    z = torch.randn(1, tokens, DIM, generator=gen).bfloat16()
+    head = torch.randn(1, tokens, 6, generator=gen).bfloat16()
     gate = (0.5 * torch.randn(H, 12, generator=gen)).bfloat16()
-    seed = torch.randn(1, TOKENS, H, HD, generator=gen)
+    seed = torch.randn(1, tokens, H, HD, generator=gen)
     problems = []
     for v_dim in (128, 64):
         w = (0.05 * torch.randn(H * v_dim, DIM, generator=gen)).bfloat16()
         outs = {}
         for name, dev, fp8 in (("gpu fp8", device, True), ("cpu fp8", "cpu", True), ("gpu proj", device, False)):
-            zd, wd = z.to(dev).requires_grad_(), w.to(dev).requires_grad_()
+            zd, wd = z.to(dev).detach().requires_grad_(), w.to(dev).detach().requires_grad_()  # fresh leaves per path
             model = type("M", (), {"chorus_mode": "fp8" if fp8 else "proj"})()
             prep = chorus.prepare(model, zd)
             out = chorus.read(zd, head.to(dev), gate.to(dev), ("fp8", wd) if fp8 else wd, HD, prep)

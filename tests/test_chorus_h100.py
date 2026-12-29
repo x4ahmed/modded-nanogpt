@@ -8,6 +8,7 @@ the sources; _scaled_mm itself is checked on the node (records/.../gpu_check.py)
 """
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -238,6 +239,15 @@ class KitTests(unittest.TestCase):
         self.assertIn("here=records/track_1_short/2026-12-28_ChorusOn422", node)
         self.assertIn('CHORUS=fp8 TRAIN_SEED=99 torchrun --standalone --nproc_per_node=8 train_gpt.py', node)
         self.assertIn('bash "$here/run_pool.sh" "$@"', node)
+
+    def test_gpu_check_runs(self):
+        """gpu_check.py end to end on the CPU (both paths emulated, so only the plumbing and the bounds are tested),
+        and every path gets fresh leaf tensors: on a GPU, .to(cuda) of an input an earlier path set requires_grad on
+        is a non-leaf whose .grad stays None (the first node smoke, 2026-12-29)."""
+        source = (KIT / "gpu_check.py").read_text(encoding="utf-8")
+        self.assertIn("zd, wd = z.to(dev).detach().requires_grad_(), w.to(dev).detach().requires_grad_()", source)
+        check = runpy.run_path(str(KIT / "gpu_check.py"))["check"]
+        self.assertEqual(check(torch.device("cpu"), tokens=256), [])
 
     @unittest.skipUnless(BASH, "needs bash")
     def test_pools(self):
