@@ -95,11 +95,11 @@ CUDA-graph capture with the new op (the smoke run).
   2. fp8 without amax passes on activations and gradients (delayed or fixed scales);
   3. fewer read tokens or narrower output (e.g. one layer, or a lower rank at the same gain).
 
-## Commands (the user's SSH session on the node; Docker as in the earlier kits)
+## Commands, lean kit (the user's SSH session on the node; Docker as in the earlier kits)
 ```bash
-git clone -b experiment/chorus-h100 https://github.com/x4ahmed/modded-nanogpt.git && cd modded-nanogpt && sudo docker build -t modded-nanogpt . && sudo docker run --rm --name run --gpus all --ipc=host --ulimit memlock=-1:-1 -v $(pwd)/..:/work -w /work/modded-nanogpt modded-nanogpt bash records/track_1_short/2026-12-28_ChorusOn422/node.sh smoke 2>&1 | tee smoke.log
+git clone -b experiment/chorus-h100 https://github.com/x4ahmed/modded-nanogpt.git && cd modded-nanogpt && sudo docker build -t modded-nanogpt . && sudo docker run --rm --name run --gpus all --ipc=host --ulimit memlock=-1:-1 -v $(pwd)/..:/work -w /work/modded-nanogpt modded-nanogpt bash records/track_1_short/2026-12-30_ChorusL8On422/node.sh smoke 2>&1 | tee smoke.log
 ```
 Then, inside tmux (`tmux new -s pool`), pool 1; pool 2 with the `node.sh pool2 <scheduled>` line it prints:
 ```bash
-cd ~/modded-nanogpt && sudo docker run --rm --name run --gpus all --ipc=host --ulimit memlock=-1:-1 -v $(pwd)/..:/work -w /work/modded-nanogpt modded-nanogpt bash records/track_1_short/2026-12-28_ChorusOn422/node.sh pool1 2>&1 | tee pool1.log
+cd ~/modded-nanogpt && sudo docker run --rm --name run --gpus all --ipc=host --ulimit memlock=-1:-1 -v $(pwd)/..:/work -w /work/modded-nanogpt modded-nanogpt bash records/track_1_short/2026-12-30_ChorusL8On422/node.sh pool1 2>&1 | tee pool1.log
 ```
