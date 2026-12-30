@@ -203,7 +203,7 @@ class AttnArgs:
     bm_size: int
     yarn: Yarn
     key_offset: bool
-    aux_v: torch.Tensor | None  # added to V; full head width (num_heads * head_dim) on every layer
+    aux_v: torch.Tensor | None  # added to V; full head width (num_heads * head_dim), or v_dim per head (Chorus lean)
     xsa_alpha: torch.Tensor | None
     train_max_seq_len: torch.Tensor
     # A 0-D gain folded into the output projection with sa_lambdas[1]: the layer's residual post-lambda,
@@ -294,7 +294,7 @@ class CausalSelfAttention(nn.Module):
         # A narrower V takes the leading v_dim dims of each head of aux_v: the same as adding at full
         # width and dropping the rest.
         if aux_v is not None:
-            aux_v = aux_v.view(*lead, T, H, self.head_dim)[..., :self.v_dim]
+            aux_v = aux_v.view(*lead, T, H, -1)[..., :self.v_dim]  # head_dim or v_dim wide per head
         if not self.paired:
             if aux_v is not None:
                 v = v + aux_v

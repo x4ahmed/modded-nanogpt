@@ -9,7 +9,8 @@ from track_1_short.model.mix_op import Mix, mix
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from track_1_short.config import COPY_TOKEN_ID
+from track_1_short import chorus
+from track_1_short.config import CHORUS, CHORUS_MODE, COPY_TOKEN_ID
 from track_1_short.exact_levers import MLP_GRAD_IN_PLACE
 from track_1_short.model.attention import AttnArgs, CausalSelfAttention, Yarn
 from track_1_short.model.layers import CastedLinearT, next_multiple_of_n, norm
@@ -211,6 +212,8 @@ class GPT(MoEMixin, nn.Module):
         self.init_mudd(num_layers, model_dim)
         self.init_mudd_gate(model_dim)
         self.init_cplm(model_dim)
+        if CHORUS:  # zero-started, no RNG draw: everything above initializes as in #422
+            chorus.init_read(self, CHORUS_MODE, [self.attn_v_dim(layer) for layer in chorus.MODE_LAYERS[CHORUS_MODE]])
 
         # Auto-label parameters
         for name, param in self.named_parameters():
@@ -668,6 +671,7 @@ class GPT(MoEMixin, nn.Module):
         ve_gates = [None] * self.num_layers
         for layer, gate in zip(VALUE_EMBED_GATE_LAYERS, self.ve_gate_bank.unbind(0)):
             ve_gates[layer] = gate
+        chorus_reads = chorus.weights(self) if CHORUS else {}
         xsa_alphas = [None] * self.num_layers
         x0_gates = [None] * self.num_layers
         bigram_gates = [None] * self.num_layers
@@ -692,6 +696,7 @@ class GPT(MoEMixin, nn.Module):
         # computed by one opaque kernel so x0_bigram is materialised once (perf/kernels/ngram_embed.py).
         x0_bigram = ngram_embedding(self.ngram_cache, bigram_input_seq, self.ngram_sign_pool,
                                     self.ng_norm_map[input_seq], ngram_sink)[None]        # (1, seq, ngram_dim)
+        chorus_prep = chorus.prepare(self, x0_bigram) if CHORUS else None   # fp8 copies of z, once
 
         # Value embeddings - always computed (not precomputed)
         # Shifted .01 ... 234 structure on token value embeddings by @photomz
@@ -781,7 +786,12 @@ class GPT(MoEMixin, nn.Module):
                     gate_in = torch.cat([ve_gate_head, ve[i][None, ..., :VALUE_EMBED_GATE_CHANNELS]], dim=-1)
                     ve_gate_out = 2 * torch.sigmoid(F.linear(gate_in, ve_gates[i])).view(B, T, self.num_heads, 1)
                     ve_view = ve[i].view(B, T, self.num_heads, self.head_dim)
-                    aux_v = (ve_gate_out * ve_view).view(B, T, -1)
+                    if i in chorus_reads:  # g_ve * ve + the read (lean: only the channels attention reads)
+                        aux_v = chorus.value_add(self, ve_gate_out, ve_view, x0_bigram, ve_gate_head, *chorus_reads[i],
+                                                 self.head_dim, chorus_prep)
+                    else:
+                        aux_v = ve_gate_out * ve_view
+                    aux_v = aux_v.view(B, T, -1)
                 else:
                     aux_v = None
 
