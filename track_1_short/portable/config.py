@@ -43,6 +43,20 @@ if (CHORUS_LAYERS != (2, 8) or CHORUS_NARROW or CHORUS_FUSED) and CHORUS_MODE no
     raise ValueError("RTX_CHORUS_LAYERS, _NARROW and _FUSED need RTX_CHORUS=proj or fp8")
 if CHORUS_SCALE == "static" and CHORUS_MODE not in ("off", "fp8"):
     raise ValueError("RTX_CHORUS_SCALE=static needs RTX_CHORUS=fp8")
+# Diagnostics for the #461 defaults (2026-12-30), off by default; they leave training's math unchanged:
+#   RTX_CHORUS_PROBE     1: the real gradient range at the static scale, every 25 steps (RTX_CHORUS_PROBE lines;
+#                        syncs the GPU there, so the run's time is not comparable)
+#   RTX_CHORUS_VAL_BOTH  1: the final validation also with the read in bf16 (RTX_CHORUS_VAL line, off the clock);
+#                        final_val_loss stays the fp8 read's
+CHORUS_PROBE = os.environ.get("RTX_CHORUS_PROBE", "0") == "1"
+CHORUS_VAL_BOTH = os.environ.get("RTX_CHORUS_VAL_BOTH", "0") == "1"
+for _name in ("RTX_CHORUS_PROBE", "RTX_CHORUS_VAL_BOTH"):
+    if os.environ.get(_name, "0") not in ("0", "1"):
+        raise ValueError(f"{_name} must be 0 or 1")
+if CHORUS_PROBE and not (CHORUS_MODE == "fp8" and CHORUS_SCALE == "static"):
+    raise ValueError("RTX_CHORUS_PROBE needs RTX_CHORUS=fp8 RTX_CHORUS_SCALE=static")
+if CHORUS_VAL_BOTH and not (CHORUS_MODE == "fp8" and CHORUS_NARROW and not CHORUS_FUSED):
+    raise ValueError("RTX_CHORUS_VAL_BOTH needs RTX_CHORUS=fp8 RTX_CHORUS_NARROW=1 (not FUSED)")
 # Kernel profile of steps start:end into RTX_PROFILE_OUT (portable/profile_window.py); short runs only, default off.
 PROFILE_STEPS = os.environ.get("RTX_PROFILE_STEPS", "")
 PROFILE_OUT = os.environ.get("RTX_PROFILE_OUT", "")

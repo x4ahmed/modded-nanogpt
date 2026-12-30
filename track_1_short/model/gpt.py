@@ -214,7 +214,8 @@ class GPT(MoEMixin, nn.Module):
             layers = chorus.read_layers()
             chorus.init_read(self, portable_config.CHORUS_MODE, [self.attn_v_dim(layer) for layer in layers], layers=layers,
                              narrow=portable_config.CHORUS_NARROW, fused=portable_config.CHORUS_FUSED,
-                             scale=portable_config.CHORUS_SCALE)
+                             scale=portable_config.CHORUS_SCALE, probe=portable_config.CHORUS_PROBE,
+                             val_both=portable_config.CHORUS_VAL_BOTH)
 
         # Auto-label parameters
         for name, param in self.named_parameters():

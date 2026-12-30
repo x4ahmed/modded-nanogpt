@@ -205,6 +205,86 @@ class StaticScaleTests(unittest.TestCase):
         self.assertIn("torch.full((), STATIC_GRAD_SCALE", (ROOT / "track_1_short/portable/chorus.py").read_text())
 
 
+class DiagnosticTests(unittest.TestCase):
+    """RTX_CHORUS_PROBE and RTX_CHORUS_VAL_BOTH (the #461 defaults' one-seed check, 2026-12-30): training math unchanged."""
+    LEAN = dict(layers=(8,), narrow=True, scale="static")
+
+    def run_lean(self, m, compiled=False):
+        z, head, ve_gate, ve_view = inputs(T=64, dtype=torch.bfloat16)
+        z.requires_grad_()
+        f = lambda z: aux(m, z, head, ve_gate, ve_view)[8]
+        if compiled:  # aot_eager: AOTAutograd traces the backward, as inductor does in a run
+            torch._dynamo.reset()
+            with patch.object(torch._dynamo.config, "capture_scalar_outputs", True):
+                f = torch.compile(f, backend="aot_eager", fullgraph=True)
+        out = f(z)
+        seed = torch.Generator().manual_seed(5)
+        (out.float() * 0.01 * torch.randn(out.shape, generator=seed)).sum().backward()  # |grad| well under 2
+        return out.detach(), z.grad, m.chorus_proj.grad.clone(), m.chorus_gate.grad.clone()
+
+    def test_knobs(self):
+        cfg = KnobTests().cfg
+        c = cfg(RTX_CHORUS="fp8", RTX_CHORUS_LAYERS="8", RTX_CHORUS_NARROW="1", RTX_CHORUS_SCALE="static",
+                RTX_CHORUS_PROBE="1", RTX_CHORUS_VAL_BOTH="1")
+        self.assertEqual((c["CHORUS_PROBE"], c["CHORUS_VAL_BOTH"]), (True, True))
+        self.assertEqual((cfg()["CHORUS_PROBE"], cfg()["CHORUS_VAL_BOTH"]), (False, False))
+        for env in ({"RTX_CHORUS": "fp8", "RTX_CHORUS_PROBE": "1"},            # needs static
+                    {"RTX_CHORUS": "fp8", "RTX_CHORUS_VAL_BOTH": "1"},         # needs narrow
+                    {"RTX_CHORUS": "fp8", "RTX_CHORUS_SCALE": "static", "RTX_CHORUS_PROBE": "2"}):
+            with self.subTest(env=env), self.assertRaises(ValueError):
+                cfg(**env)
+
+    def test_probe_changes_nothing_and_counts(self):
+        for compiled in (False, True):
+            with self.subTest(compiled=compiled):
+                base = self.run_lean(filled(stub("fp8", **self.LEAN)), compiled)
+                m = filled(stub("fp8", probe=True, **self.LEAN))
+                got = self.run_lean(m, compiled)
+                for a, b in zip(base, got):
+                    torch.testing.assert_close(a, b, rtol=0, atol=0)
+                s = dict(zip(chorus.PROBE_FIELDS, m.chorus_probe.grad.tolist()))
+                self.assertEqual((s["n"], s["calls"]), (64 * 6 * 64, 1.0))
+                self.assertGreater(s["sq"], 0)
+                self.assertLess(s["err_static"] ** 0.5 / s["sq"] ** 0.5, 0.06)
+                line = chorus.probe_line(25, m.chorus_probe)
+                self.assertRegex(line, r"^RTX_CHORUS_PROBE step:25 calls=1 amax_mean=\S+ rms=\S+ sat=0\.0000% "
+                                       r"flush=\S+% subnormal=\S+% rel_err_static=0\.0\d+ rel_err_e5m2=0\.0\d+$")
+                self.assertEqual(m.chorus_probe.grad.abs().sum().item(), 0.0)   # zeroed for the next window
+
+    def test_probe_saturation_and_flush(self):
+        g_s = torch.tensor(chorus.STATIC_GRAD_SCALE)
+        grad = torch.tensor([3.0, -2.5, 1e-7, 0.0, 0.5, 1e-4]).bfloat16()
+        g_f8 = (grad.float() / g_s).clamp(-448.0, 448.0).to(chorus.E4M3)
+        s = dict(zip(chorus.PROBE_FIELDS, chorus.probe_stats(grad, g_s, g_f8).tolist()))
+        self.assertEqual((s["n"], s["sat"], s["flush"]), (6, 2, 1))
+
+    def test_val_both_switch(self):
+        """exact=0: the fp8 read bit for bit; exact=1: the bf16 F.linear read; training ignores the switch."""
+        z, head, ve_gate, ve_view = inputs(T=64, dtype=torch.bfloat16)
+        fp8 = filled(stub("fp8", **self.LEAN)).eval()
+        proj = filled(stub("proj", layers=(8,), narrow=True)).eval()
+        m = filled(stub("fp8", val_both=True, **self.LEAN)).eval()
+        with torch.no_grad():
+            want_fp8 = aux(fp8, z, head, ve_gate, ve_view)[8]
+            want_bf16 = aux(proj, z, head, ve_gate, ve_view)[8]
+            torch.testing.assert_close(aux(m, z, head, ve_gate, ve_view)[8], want_fp8, rtol=0, atol=0)
+            m.chorus_exact.fill_(1)
+            torch.testing.assert_close(aux(m, z, head, ve_gate, ve_view)[8], want_bf16, rtol=0, atol=0)
+            m.train()
+            torch.testing.assert_close(aux(m, z, head, ve_gate, ve_view)[8], aux(fp8.train(), z, head, ve_gate, ve_view)[8],
+                                       rtol=0, atol=0)
+
+    def test_trainer_wiring(self):
+        src = (ROOT / "train_gpt_rtx.py").read_text(encoding="utf-8")
+        self.assertIn("if last_step and rtx.CHORUS_VAL_BOTH:", src)
+        self.assertIn('print0(f"RTX_CHORUS_VAL fp8={val_loss.item():.6f} bf16={val_exact.item():.6f} "', src)
+        self.assertLess(src.index("uncompiled.chorus_exact.fill_(1)"), src.index("uncompiled.chorus_exact.fill_(0)"))
+        self.assertIn("print0(probe_line(step + 1, uncompiled.chorus_probe), console=True)", src)
+        gpt = (ROOT / "track_1_short/model/gpt.py").read_text(encoding="utf-8")
+        self.assertIn("probe=portable_config.CHORUS_PROBE,", gpt)
+        self.assertIn("val_both=portable_config.CHORUS_VAL_BOTH)", gpt)
+
+
 class CompileAndWiringTests(unittest.TestCase):
     def test_variants_compile_as_one_graph(self):
         torch._dynamo.reset()
@@ -228,7 +308,7 @@ class CompileAndWiringTests(unittest.TestCase):
         gpt = (ROOT / "track_1_short/model/gpt.py").read_text(encoding="utf-8")
         self.assertIn("layers = chorus.read_layers()", gpt)
         self.assertIn("narrow=portable_config.CHORUS_NARROW, fused=portable_config.CHORUS_FUSED,", gpt)
-        self.assertIn("scale=portable_config.CHORUS_SCALE)", gpt)
+        self.assertIn("scale=portable_config.CHORUS_SCALE, probe=portable_config.CHORUS_PROBE,", gpt)
         attention = (ROOT / "track_1_short/model/attention.py").read_text(encoding="utf-8")
         self.assertIn("aux_v = aux_v.view(*lead, T, H, -1)[..., :self.v_dim]", attention)
         trainer = (ROOT / "train_gpt_rtx.py").read_text(encoding="utf-8")

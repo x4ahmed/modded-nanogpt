@@ -49,7 +49,8 @@ E4M3, E5M2 = torch.float8_e4m3fn, torch.float8_e5m2
 _FP8_MAX = {E4M3: 448.0, E5M2: 57344.0}
 
 
-def init_read(model, mode, v_dims, layers=LAYERS, narrow=False, fused=False, scale="dynamic"):
+def init_read(model, mode, v_dims, layers=LAYERS, narrow=False, fused=False, scale="dynamic", probe=False,
+              val_both=False):
     """Zero parameters (and lowrank's V from a private generator): the global RNG stream is untouched."""
     assert mode in MODES and len(v_dims) == len(layers) and set(layers) <= set(LAYERS)
     assert (tuple(layers) == LAYERS and not narrow and not fused) or mode in ("proj", "fp8")
@@ -60,6 +61,14 @@ def init_read(model, mode, v_dims, layers=LAYERS, narrow=False, fused=False, sca
     model.chorus_narrow = narrow or fused
     model.chorus_fused = fused
     model.chorus_scale_mode = scale
+    # Diagnostics (config.py RTX_CHORUS_PROBE / _VAL_BOTH): plain tensor attributes, not parameters, so no optimizer
+    # sees them. probe: F8Linear's backward returns its gradient statistics as this leaf's gradient (PROBE_FIELDS).
+    # exact: 0 or 1; at 1 the eval read is the bf16 F.linear (a tensor, so flipping it does not recompile).
+    assert not probe or (mode == "fp8" and scale == "static")
+    assert not val_both or (mode == "fp8" and narrow and not fused)
+    model.chorus_probe = torch.zeros(len(PROBE_FIELDS), device=model.device, requires_grad=True) if probe else None
+    model.chorus_val_both = val_both
+    model.chorus_exact = torch.zeros((), dtype=torch.bfloat16, device=model.device) if val_both else None
     H, dim, dev = model.num_heads, model.ngram_dim, model.device
     bf16 = torch.bfloat16
     model.chorus_gate = nn.Parameter(torch.zeros(len(layers), H, 2 * GATE_CHANNELS, dtype=bf16, device=dev))
@@ -136,6 +145,32 @@ def quantize(x, fmt):
 
 
 STATIC_GRAD_SCALE = 2.0 / 448.0  # scale=static: e4m3, saturating beyond |2| (#422's 1/448 times the gate bound 2)
+# The probe's gradient statistics, summed over backward calls: elements, saturated (|g| > 2), flushed to zero (g != 0,
+# e4m3 0), subnormal (|g / s| < 2^-6), squared error of the static e4m3 copy, of an e5m2 copy at its amax (the dynamic
+# mode), the squared gradient, the per-call amax, calls.
+PROBE_FIELDS = ("n", "sat", "flush", "subnormal", "err_static", "err_e5m2", "sq", "amax", "calls")
+
+
+def probe_stats(grad, g_s, g_f8):
+    x = grad.float()
+    q = (x / g_s).abs()
+    deq = g_f8.float() * g_s
+    e5, e5_s = quantize(grad, E5M2)
+    return torch.stack([torch.ones((), device=x.device) * x.numel(), (q > 448.0).sum().float(),
+                        ((x != 0) & (g_f8.float() == 0)).sum().float(), ((q > 0) & (q < 2.0 ** -6)).sum().float(),
+                        (deq - x).square().sum(), (e5.float() * e5_s - x).square().sum(), x.square().sum(),
+                        x.abs().amax(), torch.ones((), device=x.device)])
+
+
+def probe_line(step, probe):
+    """RTX_CHORUS_PROBE line from the probe's summed statistics; zeroes them."""
+    s = dict(zip(PROBE_FIELDS, probe.grad.tolist()))
+    probe.grad.zero_()
+    n = max(s["n"], 1.0)
+    return (f"RTX_CHORUS_PROBE step:{step} calls={s['calls']:.0f} amax_mean={s['amax'] / max(s['calls'], 1):.4g} "
+            f"rms={(s['sq'] / n) ** 0.5:.4g} sat={100 * s['sat'] / n:.4f}% flush={100 * s['flush'] / n:.4f}% "
+            f"subnormal={100 * s['subnormal'] / n:.3f}% rel_err_static={(s['err_static'] / max(s['sq'], 1e-30)) ** 0.5:.4f} "
+            f"rel_err_e5m2={(s['err_e5m2'] / max(s['sq'], 1e-30)) ** 0.5:.4f}")
 
 
 def fp8_t(x):
@@ -164,9 +199,10 @@ class F8Linear(torch.autograd.Function):
     from prepare() (once per forward, shared by both layers); z itself only carries the gradient."""
 
     @staticmethod
-    def forward(ctx, z, weight, z_f8, z_f8_t, z_s, static=False):
+    def forward(ctx, z, weight, z_f8, z_f8_t, z_s, static=False, probe=None):
         w_f8, w_s = quantize(weight, E4M3)
         ctx.static = static
+        ctx.probe = probe is not None
         ctx.save_for_backward(z_f8_t, fp8_t(w_f8) if static else w_f8.t().contiguous(), z_s, w_s)
         return f8_mm(z_f8, w_f8, z_s, w_s, True)
 
@@ -182,7 +218,8 @@ class F8Linear(torch.autograd.Function):
             g_f8_t = g_f8.t().contiguous()
         dz = f8_mm(g_f8, w_f8_t, g_s, w_s, False)                       # [N, 768]
         dw = f8_mm(g_f8_t, z_f8_t, g_s, z_s, False)                     # [out, 768]
-        return dz, dw, None, None, None, None
+        stats = probe_stats(grad, g_s, g_f8) if ctx.probe else None    # diagnostics only (RTX_CHORUS_PROBE)
+        return dz, dw, None, None, None, None, stats
 
 
 def prepare(model, z):
@@ -194,6 +231,8 @@ def prepare(model, z):
         return None
     z_f8, z_s = quantize(z.detach().reshape(-1, z.size(-1)), E4M3)
     if model.chorus_scale_mode == "static":
+        if model.chorus_probe is not None:
+            return z_f8, fp8_t(z_f8), z_s, True, model.chorus_probe
         return z_f8, fp8_t(z_f8), z_s, True
     return z_f8, z_f8.t().contiguous(), z_s
 
@@ -222,6 +261,9 @@ def value_add(model, ve_gate, ve_view, z, gate_head, gate_w, weight, head_dim, p
     B, T, H = ve_view.shape[:3]
     g = _gate(z, gate_head, gate_w)
     flat = _flat(z, weight, prep)
+    if model.chorus_val_both and not model.training:  # exact = 1: the bf16 read; at 0 this is the fp8 read exactly
+        exact = model.chorus_exact
+        flat = flat * (1 - exact) + F.linear(z, weight[1]).reshape(flat.shape) * exact
     v_dim = flat.size(-1) // H
     if model.chorus_fused:
         assert B == 1

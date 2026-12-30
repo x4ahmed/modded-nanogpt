@@ -383,6 +383,20 @@ def main():
                     val_loss += model(batch.inputs, batch.targets, batch.cum_seqlens, batch.ngram_ids, cfg,
                                       window_masks=masks).mean()
             val_loss /= len(val_batches)
+            if last_step and rtx.CHORUS_VAL_BOTH:  # the same weights with the read in bf16 (off the clock)
+                diag_fp8 = uncompiled.cplm_diag.clone()
+                uncompiled.chorus_exact.fill_(1)
+                val_exact = torch.zeros((), dtype=torch.float32, device=device)
+                with torch.no_grad():
+                    for batch in val_batches:
+                        masks = build_window_masks(batch.cum_seqlens, val_seq, cfg.ws_short, cfg.ws_long)
+                        val_exact += model(batch.inputs, batch.targets, batch.cum_seqlens, batch.ngram_ids, cfg,
+                                           window_masks=masks).mean()
+                val_exact /= len(val_batches)
+                uncompiled.chorus_exact.fill_(0)
+                uncompiled.cplm_diag.copy_(diag_fp8)
+                print0(f"RTX_CHORUS_VAL fp8={val_loss.item():.6f} bf16={val_exact.item():.6f} "
+                       f"bf16_minus_fp8={val_exact.item() - val_loss.item():+.6f}", console=True)
             if last_step and full_run and rtx.CHORUS:
                 from track_1_short.portable.chorus import check_learned
                 check_learned(uncompiled, print0)
@@ -420,6 +434,9 @@ def main():
                    f"train_time:{approx_ms:.0f}ms step_avg:{approx_ms / (step + 1):.2f}ms", console=True)
             loss_window.zero_()
             tokens_window = 0
+            if rtx.CHORUS_PROBE and uncompiled.chorus_probe.grad is not None:
+                from track_1_short.portable.chorus import probe_line
+                print0(probe_line(step + 1, uncompiled.chorus_probe), console=True)
 
     gc.enable()
     print0(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "

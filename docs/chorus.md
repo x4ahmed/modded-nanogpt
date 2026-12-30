@@ -438,3 +438,19 @@ Otherwise close Chorus.
 - Gain matches layer 8 alone (−2.78, 3 seeds): narrow and static cost no loss. 64% of fp8's two-layer gain.
 - Pre-registered rule: mean −2.85 ≤ −2.5 and 5/5 lower; 2.85 mnat buys 0.34 s against 0.13–0.23 s: net +0.11 to
   +0.21 s ≥ 0.05. GO. Port wall +5.2% is host time (as before), not GPU work.
+
+## One-seed check of the #461 defaults (2026-12-30, user: "quick one seed ... which defaults we should proceed")
+Not a port of #461 (that would be a new port, like #422's). On this port, lean (layer 8, narrow, static) with two
+diagnostics that leave training's math unchanged (CPU tests: bit-identical outputs and gradients):
+- `RTX_CHORUS_PROBE=1`: every 25 steps, the read's real gradient at the static scale: amax, rms, % saturated
+  (|g| > 2), % flushed to zero, % subnormal, relative error of the static e4m3 copy vs an e5m2 copy at its amax.
+  Syncs the GPU every 25 steps, so the run's time is not comparable.
+- `RTX_CHORUS_VAL_BOTH=1`: the final validation again with the read in bf16 (`RTX_CHORUS_VAL fp8=... bf16=...`),
+  on the same weights, off the clock; final_val_loss stays the fp8 read's.
+Answers two #461 defaults: keep fp8 at validation (if bf16 is not clearly lower) and keep the static scale (if
+saturation and flush stay near 0% through training). Seed 999 lean was -2.349 mnat in the pairs.
+```bash
+. ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt && git fetch -q origin && git switch -q experiment/chorus && git pull -q --ff-only
+sbatch --job-name=chorus-diag --gres=gpu:rtx5090:1 --time=01:00:00 --output=logs/chorus-diag-%j.out --wrap=". ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt && RTX_CHORUS=fp8 RTX_CHORUS_LAYERS=8 RTX_CHORUS_NARROW=1 RTX_CHORUS_SCALE=static RTX_CHORUS_PROBE=1 RTX_CHORUS_VAL_BOTH=1 RTX_WANDB_UPLOAD=0 TRAIN_SEED=999 bash run_rtx.sh > logs/chorus-diag-999.console.txt 2>&1"
+grep -E "^RTX_CHORUS|final_val_loss" logs/chorus-diag-999.console.txt
+```
