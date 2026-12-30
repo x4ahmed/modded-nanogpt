@@ -1,5 +1,9 @@
 # Phase 5 · Chorus n-gram value read
 
+**2026-12-30 · GO for 8xH100: layer 8 + narrow + static, −0.002846 ± 0.000370 (5/5 lower, 95% CI −3.30 to −2.39
+mnat), kernel +0.117 ms/mb (fp8 two layers +0.548); est. H100 cost 0.13–0.23 s, net +0.11 to +0.21 s at 120 ms/mnat.
+Passes the pre-registered rule. H100 build not started (user decides).**
+
 **2026-12-29 · Speed batch done (d016bfc): no variant of the two-layer read pays on 8xH100 (best: static, about 0.68 s
 for −3.7 mnat, net −0.24 s). Layer 8 alone keeps 62% of the gain (−2.78 mnat, 3/3) at 39% of the kernel cost: about
 break-even (net +0.01 s). The fused kernel is slower than inductor's own fusion: dropped. Next (user decides): layer 8
@@ -416,3 +420,21 @@ First submission (2026-12-30): the profile ran (kernel +0.117 ms/mb over off, vs
 H100 cost estimate: the forecast's change from fp8 (0.902 s) added to fp8's measured 0.80 s. Go to 8xH100 if the
 five-seed mean loss change is ≤ −0.0025 (5/5 or 4/5 lower) and gain × 120 ms per mnat exceeds that cost by ≥ 0.05 s.
 Otherwise close Chorus.
+
+### Result (2026-12-30, seeds 999–1003, c383e78, layer 8 + narrow + static)
+
+| Seed | Loss delta | Time delta |
+| --- | --- | --- |
+| 999 | −0.002349 | +36.7 s (+5.22%) |
+| 1000 | −0.002598 | +30.8 s (+4.35%) |
+| 1001 | −0.003066 | +35.2 s (+4.97%) |
+| 1002 | −0.002946 | +48.0 s (+6.87%) |
+| 1003 | −0.003270 | +32.9 s (+4.67%) |
+| Mean ± SD | −0.002846 ± 0.000370 (5/5) | +36.7 s (+5.22%) |
+
+- Kernel +0.117 ms/mb over off (profile, seed 999): 21% of fp8's two-layer +0.548; narrow removed most of layer 8's
+  elementwise work (other 0.129 → 0.030 ms). H100 cost: 0.13 s (forecast change from fp8, added to fp8's measured 0.80
+  s) or 0.23 s (the forecast's own value).
+- Gain matches layer 8 alone (−2.78, 3 seeds): narrow and static cost no loss. 64% of fp8's two-layer gain.
+- Pre-registered rule: mean −2.85 ≤ −2.5 and 5/5 lower; 2.85 mnat buys 0.34 s against 0.13–0.23 s: net +0.11 to
+  +0.21 s ≥ 0.05. GO. Port wall +5.2% is host time (as before), not GPU work.
