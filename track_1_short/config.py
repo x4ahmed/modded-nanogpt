@@ -12,10 +12,11 @@ import os
 import uuid
 from dataclasses import dataclass
 
-# Chorus n-gram value read on attention layers 2 and 8 (track_1_short/chorus.py): fp8 (default), proj, or off (#422).
-CHORUS_MODE = os.environ.get("CHORUS", "fp8")
-if CHORUS_MODE not in ("off", "proj", "fp8"):
-    raise ValueError("CHORUS must be off, proj or fp8")
+# Chorus n-gram value read (track_1_short/chorus.py): lean (default: layer 8, fp8, no pad, static grad scale), fp8 or
+# proj (layers 2 and 8), or off (#422).
+CHORUS_MODE = os.environ.get("CHORUS", "lean")
+if CHORUS_MODE not in ("off", "lean", "fp8", "proj"):
+    raise ValueError("CHORUS must be off, lean, fp8 or proj")
 CHORUS = CHORUS_MODE != "off"
 
 @dataclass(slots=True)

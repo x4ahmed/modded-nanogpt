@@ -1,9 +1,25 @@
 # Chorus n-gram value read on PR #422, 8xH100 (branch experiment/chorus-h100)
 
-**Status (2026-12-29):** ran on 8xH100. Real gain, but it does not pay: fp8 -4.90 mnat for +0.797 s (+2.85%);
-the pre-registered rule printed NO CUT after pool 1, so no pool 2. The cost must fall by about half to pay. Base:
+**Status (2026-12-30):** built `CHORUS=lean` (now the branch default; not yet run on 8xH100): layer 8 only, fp8, no
+pad, static e4m3 gradient scale. Port: -2.85 +/- 0.37 mnat (5/5) at 21% of fp8's GPU work; est. 8xH100 cost
+0.13-0.23 s, net +0.11 to +0.21 s at 120 ms/mnat. Kit: `records/track_1_short/2026-12-30_ChorusL8On422/`.
+**Earlier (2026-12-29):** the two-layer fp8 read ran on 8xH100. Real gain, but it does not pay: -4.90 mnat for
++0.797 s (+2.85%); the pre-registered rule printed NO CUT after pool 1, so no pool 2. Base:
 upstream PR #422 `fc772cf` (27.837 s, val 3.277981 +/- 0.001874, n=16; built on #416). Logs (laptop):
 `speed-run/h100-logs/chorus-422/`. Node kit: `records/track_1_short/2026-12-28_ChorusOn422/`.
+
+## Lean read (2026-12-30, user: "Build it for H100" after the port's layer-8 run passed its GO rule)
+- `CHORUS=lean` = port `RTX_CHORUS=fp8 RTX_CHORUS_LAYERS=8 RTX_CHORUS_NARROW=1 RTX_CHORUS_SCALE=static` (port commit
+  e034b69): P [384, 768] and gate [1, 6, 12] on layer 8, 294,984 parameters, zero start.
+- No pad: `chorus.value_add` returns layer 8's aux_v 64 wide per head; `attention.py` views aux_v per head with
+  `-1`, then keeps the leading v_dim channels (the same math as the padded add).
+- Static scale (own choice, labelled): the gradient goes to e4m3 at the fixed 2/448 (#422's attention gradient scale
+  1/448 times the gate bound 2); no amax pass; the fp8 transposes use #422's `glue_fp8_t`. z and P keep amax scales.
+- Proof lines: `CHORUS mode=lean layers=8 heads=6 params=294984`, `CHORUS_CHECK learned=1 mode=lean layers=8`.
+- Kit `2026-12-30_ChorusL8On422/`: the 2026-12-28 kit's pools and pre-registered rules (step cut at 120 ms/mnat,
+  12-run rule-2 bar), arm folders `lean/` and `lean_cut/`; `gpu_check.py` checks lean's aux_v and all gradients
+  against the CPU emulation (2%) and the exact read (6%/10%), and zero P against #422 exactly.
+- What pays: pool 1 must show the gain (about -2.5 mnat or better) at under ~0.3 s; then the stats print a cut.
 
 ## Evidence before the node (RTX 5090 port of #422, branch experiment/chorus, docs/chorus.md there)
 - proj, 5 seeds: -3.90 +/- 0.81 mnat, 5/5 lower; profiled GPU work +0.711 ms per 16k-token microbatch (1.79% of the run).
@@ -28,11 +44,12 @@ upstream PR #422 `fc772cf` (27.837 s, val 3.277981 +/- 0.001874, n=16; built on 
   result line (off the clock), `CHORUS_CHECK learned=1 mode=<m> layers=2,8` (raises if P stayed zero or went nonfinite).
 
 ## Tests (CPU, `C:/Users/Ahmed/anaconda3/python.exe -m unittest discover -s tests -p 'test_*.py'`)
-16 tests: stage_time on synthetic logs, chorus_bench plumbing, gpu_check end to end at 256 tokens, knob (fresh interpreter), zero start and no RNG draw, proj vs fp64, quantize, fp8 emulation vs fp64 with
+24 tests (8 for lean: shapes, params and proof lines, forward equal to fp8's and gradients no farther from exact,
+no amax in the static backward, one-graph trace, its kit's files, gpu_check, pools and statistics), plus stage_time on synthetic logs, chorus_bench plumbing, gpu_check end to end at 256 tokens, knob (fresh interpreter), zero start and no RNG draw, proj vs fp64, quantize, fp8 emulation vs fp64 with
 gradients, gradients at step 0, end check, one-graph trace (fullgraph=True) in both modes, wiring in gpt.py /
 training.py / train_gpt.py, kit files, both pools' legs (seeds, order, env, resume) and refusals (inherited CHORUS
 or NUM_SCHEDULED_ITERATIONS, bad step counts), pool statistics on synthetic logs (gain, step cut, pool 2 verdict,
-no-cut case, refusals). Not covered on CPU: `_scaled_mm` on H100 (gpu_check.py), #422's compile and
+no-cut case, refusals). Not covered on CPU: `_scaled_mm` and `glue_fp8_t` on H100 (gpu_check.py), #422's compile and
 CUDA-graph capture with the new op (the smoke run).
 
 ## Node plan (pre-registered 2026-12-29, two node-hours in all)

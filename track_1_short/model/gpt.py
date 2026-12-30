@@ -208,7 +208,7 @@ class GPT(MoEMixin, nn.Module):
         self.init_mudd_gate(model_dim)
         self.init_cplm(model_dim)
         if CHORUS:  # zero-started, no RNG draw: everything above initializes as in #422
-            chorus.init_read(self, CHORUS_MODE, [self.attn_v_dim(layer) for layer in chorus.LAYERS])
+            chorus.init_read(self, CHORUS_MODE, [self.attn_v_dim(layer) for layer in chorus.MODE_LAYERS[CHORUS_MODE]])
 
         # Auto-label parameters
         for name, param in self.named_parameters():
@@ -770,9 +770,11 @@ class GPT(MoEMixin, nn.Module):
                     gate_in = torch.cat([ve_gate_head, ve[i][None, ..., :VALUE_EMBED_GATE_CHANNELS]], dim=-1)
                     ve_gate_out = 2 * torch.sigmoid(F.linear(gate_in, ve_gates[i])).view(B, T, self.num_heads, 1)
                     ve_view = ve[i].view(B, T, self.num_heads, self.head_dim)
-                    aux_v = ve_gate_out * ve_view
-                    if i in chorus_reads:
-                        aux_v = aux_v + chorus.read(x0_bigram, ve_gate_head, *chorus_reads[i], self.head_dim, chorus_prep)
+                    if i in chorus_reads:  # g_ve * ve + the read (lean: only the channels attention reads)
+                        aux_v = chorus.value_add(self, ve_gate_out, ve_view, x0_bigram, ve_gate_head, *chorus_reads[i],
+                                                 self.head_dim, chorus_prep)
+                    else:
+                        aux_v = ve_gate_out * ve_view
                     aux_v = aux_v.view(B, T, -1)
                 else:
                     aux_v = None

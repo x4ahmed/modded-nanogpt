@@ -28,12 +28,13 @@ POOL = "records/track_1_short/2026-12-28_ChorusOn422/run_pool.sh"  # relative: b
 BASH = shutil.which("bash")  # full path: on Windows a bare "bash" can start WSL
 H, HD, DIM = 6, 128, 768
 V_DIMS = (128, 64)  # layers 2 and 8
+V_OF = {2: 128, 8: 64}
 
 
 def stub(mode):
     model = torch.nn.Module()
     model.num_heads, model.ngram_dim, model.device = H, DIM, "cpu"
-    chorus.init_read(model, mode, V_DIMS)
+    chorus.init_read(model, mode, [V_OF[layer] for layer in chorus.MODE_LAYERS[mode]])
     return model
 
 
@@ -59,13 +60,14 @@ def config_in(env):
 
 class ChorusReadTests(unittest.TestCase):
     def test_knob(self):
-        self.assertEqual(config_in({}).stdout.split(), ["fp8", "True"])          # the branch default
+        self.assertEqual(config_in({}).stdout.split(), ["lean", "True"])         # the branch default
+        self.assertEqual(config_in({"CHORUS": "fp8"}).stdout.split(), ["fp8", "True"])
         self.assertEqual(config_in({"CHORUS": "proj"}).stdout.split(), ["proj", "True"])
         self.assertEqual(config_in({"CHORUS": "off"}).stdout.split(), ["off", "False"])
         for bad in ("1", "lowrank", "FP8"):
             result = config_in({"CHORUS": bad})
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("CHORUS must be off, proj or fp8", result.stderr)
+            self.assertIn("CHORUS must be off, lean, fp8 or proj", result.stderr)
 
     def test_init_is_zero_and_draws_no_rng(self):
         state = torch.random.get_rng_state()
@@ -79,7 +81,7 @@ class ChorusReadTests(unittest.TestCase):
             self.assertEqual(chorus.startup_line(m), f"CHORUS mode={m.chorus_mode} layers=2,8 heads=6 params=884880")
         self.assertEqual(tuple(chorus.weights(models[0])[8][1].shape), (384, 768))   # layer 8: 6 heads x 64
         self.assertEqual(chorus.weights(models[1])[8][1][0], "fp8")
-        with self.assertRaises(AssertionError):
+        with self.assertRaises((AssertionError, KeyError)):
             stub("lowrank")
         z, head = torch.randn(1, 16, DIM).bfloat16(), torch.randn(1, 16, 6).bfloat16()
         for m in models:  # step 0 = #422
@@ -159,7 +161,7 @@ class ChorusReadTests(unittest.TestCase):
     def test_compiles_as_one_graph(self):
         """weights + prepare + read trace as one graph (fullgraph=True), as #422's compiled, CUDA-graphed step needs."""
         torch._dynamo.reset()
-        for mode in chorus.MODES:
+        for mode in ("fp8", "proj"):  # lean: LeanTests.test_compiles_as_one_graph
             with self.subTest(mode=mode):
                 m = stub(mode)
                 with torch.no_grad():
@@ -177,21 +179,112 @@ class ChorusReadTests(unittest.TestCase):
                 torch._dynamo.reset()
 
 
+class LeanTests(unittest.TestCase):
+    """CHORUS=lean (the default): layer 8 only, fp8, no pad, the gradient in e4m3 at the fixed scale 2/448."""
+
+    def inputs(self, T=64, seed=1):
+        gen = torch.Generator().manual_seed(seed)
+        z = torch.randn(1, T, DIM, generator=gen).bfloat16()
+        head = torch.randn(1, T, 6, generator=gen).bfloat16()
+        ve_gate = (2 * torch.sigmoid(torch.randn(1, T, H, 1, generator=gen))).bfloat16()
+        ve_view = torch.randn(1, T, H, HD, generator=gen).bfloat16()
+        return z, head, ve_gate, ve_view
+
+    def filled(self, mode):
+        m = stub(mode)
+        gen = torch.Generator().manual_seed(0)
+        with torch.no_grad():
+            for k, layer in enumerate(m.chorus_layers):  # the same layer-8 weights in every mode
+                src = 0.05 * torch.randn(768, DIM, generator=torch.Generator().manual_seed(10 + layer))
+                m.chorus_proj[k].copy_(src[:m.chorus_proj.size(1)])
+                m.chorus_gate[k].copy_(0.5 * torch.randn(H, 12, generator=torch.Generator().manual_seed(20 + layer)))
+        return m
+
+    def layer8(self, m, z, head, ve_gate, ve_view):
+        """aux_v of layer 8, as attention reads it (the leading 64 channels per head)."""
+        g, r = chorus.weights(m)[8]
+        return chorus.value_add(m, ve_gate, ve_view, z, head, g, r, HD, chorus.prepare(m, z))[..., :64]
+
+    def test_shape_params_and_lines(self):
+        m = stub("lean")
+        self.assertEqual(m.chorus_layers, (8,))
+        self.assertEqual((tuple(m.chorus_proj.shape), tuple(m.chorus_gate.shape)), ((1, 384, 768), (1, 6, 12)))
+        self.assertEqual(chorus.used_params(m), 294_984)
+        self.assertEqual(sorted(chorus.weights(m)), [8])
+        self.assertEqual(chorus.startup_line(m), "CHORUS mode=lean layers=8 heads=6 params=294984")
+        z, head, ve_gate, ve_view = self.inputs()
+        out = chorus.value_add(m, ve_gate, ve_view, z, head, *chorus.weights(m)[8], HD, chorus.prepare(m, z))
+        self.assertEqual(tuple(out.shape), (1, 64, H, 64))                       # no pad: 64 wide
+        torch.testing.assert_close(out, ve_gate * ve_view[..., :64], rtol=0, atol=0)   # zero P: step 0 = #422
+        with torch.no_grad():
+            m.chorus_proj.fill_(0.25)
+        lines = []
+        chorus.check_learned(m, lambda s, console=False: lines.append(s))
+        self.assertEqual(lines[-1], "CHORUS_CHECK learned=1 mode=lean layers=8")
+        self.assertEqual(lines[0], "chorus L8_read_max=0.25 L8_gate_max=0")
+
+    def test_forward_is_fp8s_and_gradient_closer_to_exact(self):
+        """Forward: fp8's layer-8 read exactly (narrow is the same math, static only changes the backward).
+        Backward: no farther from the exact (fp64) gradient than fp8's e5m2 gradient."""
+        outs = {}
+        for mode in ("lean", "fp8", "proj"):
+            m = self.filled(mode)
+            dtype = torch.float64 if mode == "proj" else torch.bfloat16
+            m = m.to(dtype)
+            z, head, ve_gate, ve_view = (t.to(dtype) for t in self.inputs())
+            leaves = [t.requires_grad_() for t in (z, ve_gate, ve_view)]
+            out = self.layer8(m, z, head, ve_gate, ve_view)
+            seed = torch.Generator().manual_seed(3)
+            (out.double() * 0.05 * torch.randn(out.shape, generator=seed, dtype=torch.float64)).sum().backward()
+            k = m.chorus_layers.index(8)
+            outs[mode] = [out.detach()] + [t.grad for t in leaves] + [m.chorus_proj.grad[k, :384], m.chorus_gate.grad[k]]
+        torch.testing.assert_close(outs["lean"][0], outs["fp8"][0], rtol=0, atol=0)
+        names = ("out", "z", "ve_gate", "ve", "P", "gate")
+        for name, lean, fp8, exact in zip(names, outs["lean"], outs["fp8"], outs["proj"]):
+            self.assertLess(rel(lean, exact), rel(fp8, exact) + 0.01, name)
+            self.assertLess(rel(lean, exact), 0.08, name)
+
+    def test_static_backward_skips_the_amax(self):
+        m = self.filled("lean")
+        z, head, ve_gate, ve_view = self.inputs()
+        z.requires_grad_()
+        out = self.layer8(m, z, head, ve_gate, ve_view)
+        calls = []
+        real = chorus.quantize
+        with patch.object(chorus, "quantize", lambda x, fmt: (calls.append(fmt), real(x, fmt))[1]):
+            out.float().sum().backward()
+        self.assertEqual(calls, [])  # fp8 mode quantizes its gradient (E5M2) here
+        self.assertAlmostEqual(chorus.STATIC_GRAD_SCALE, 2 / 448)
+
+    def test_compiles_as_one_graph(self):
+        torch._dynamo.reset()
+        m = self.filled("lean")
+        z, head, ve_gate, ve_view = self.inputs(T=32)
+        f = lambda *a: self.layer8(m, *a)
+        with patch.object(torch._dynamo.config, "capture_scalar_outputs", True):
+            got = torch.compile(f, backend="eager", fullgraph=True)(z, head, ve_gate, ve_view)
+        torch.testing.assert_close(got, f(z, head, ve_gate, ve_view))
+        torch._dynamo.reset()
+
+
 class WiringTests(unittest.TestCase):
     def test_model(self):
         gpt = (ROOT / "track_1_short/model/gpt.py").read_text(encoding="utf-8")
         self.assertIn("from track_1_short.config import CHORUS, CHORUS_MODE, COPY_TOKEN_ID", gpt)
-        init = gpt.index("chorus.init_read(self, CHORUS_MODE, [self.attn_v_dim(layer) for layer in chorus.LAYERS])")
+        init = gpt.index("chorus.init_read(self, CHORUS_MODE, [self.attn_v_dim(layer) for layer in chorus.MODE_LAYERS[CHORUS_MODE]])")
         self.assertLess(gpt.index("self.init_cplm(model_dim)\n"), init)          # after the last RNG draw
         self.assertLess(init, gpt.index("# Auto-label parameters"))               # labels chorus_gate, chorus_proj
         self.assertIn("chorus_reads = chorus.weights(self) if CHORUS else {}", gpt)
         prep = gpt.index("chorus_prep = chorus.prepare(self, x0_bigram) if CHORUS else None")
-        add = gpt.index("aux_v = aux_v + chorus.read(x0_bigram, ve_gate_head, *chorus_reads[i], self.head_dim, chorus_prep)")
+        add = gpt.index("aux_v = chorus.value_add(self, ve_gate_out, ve_view, x0_bigram, ve_gate_head, *chorus_reads[i],")
         self.assertLess(gpt.index("x0_bigram = ngram_embedding("), prep)
         self.assertLess(prep, add)
-        self.assertLess(gpt.index("elif ve[i] is not None:"), gpt.index("aux_v = ve_gate_out * ve_view"))
-        self.assertLess(gpt.index("aux_v = ve_gate_out * ve_view"), add)
-        self.assertEqual(gpt.count("chorus.read("), 1)
+        self.assertLess(gpt.index("elif ve[i] is not None:"), add)
+        self.assertLess(add, gpt.index("aux_v = ve_gate_out * ve_view\n"))  # the other value-embedding layers: #422's
+        self.assertEqual(gpt.count("chorus.value_add("), 1)
+        self.assertEqual(gpt.count("chorus.read("), 0)
+        attention = (ROOT / "track_1_short/model/attention.py").read_text(encoding="utf-8")
+        self.assertIn("aux_v = aux_v.view(*lead, T, H, -1)[..., :self.v_dim]", attention)  # lean's 64-wide aux_v
         gate_layers = re.search(r"^VALUE_EMBED_GATE_LAYERS = \((.*)\)", gpt, re.M)[1]
         self.assertEqual(tuple(int(x) for x in gate_layers.split(",")), (1, 2, 8))  # 2 and 8 have ve_gate_head
         self.assertEqual(re.search(r"^HALF_V_LAYERS = \((.*)\)", gpt, re.M)[1], "1, 8")  # layer 8's v is 64 wide
@@ -219,13 +312,14 @@ def fake_log(seed, loss, ms, mode=None, scheduled=981):
     lines = ["import torch", '    print0(f"CHORUS mode={model.chorus_mode} layers=...")',  # source, not printed
              "Running PyTorch 2.10.0+cu128 compiled for CUDA 12.8"] + ["|   0  NVIDIA H100 80GB HBM3 |"] * 8
     lines.append(f"[config] steps {scheduled} scheduled + 48 growth + 20 extension = {steps}; seed {seed}; train files x")
+    layers, params = ("8", 294984) if mode == "lean" else ("2,8", 884880)
     if mode:
-        lines.append(f"CHORUS mode={mode} layers=2,8 heads=6 params=884880")
+        lines.append(f"CHORUS mode={mode} layers={layers} heads=6 params={params}")
     lines += [f"step:{steps}/{steps} train_time:{ms - 150}ms step_avg:26.41ms",
               f"step:{steps}/{steps} val_loss:{loss:.4f} train_time:{ms}ms step_avg:26.56ms"]
     if mode:
         lines += ["chorus L2_read_max=0.1 L2_gate_max=0.2 L8_read_max=0.1 L8_gate_max=0.2",
-                  f"CHORUS_CHECK learned=1 mode={mode} layers=2,8"]
+                  f"CHORUS_CHECK learned=1 mode={mode} layers={layers}"]
     return "\n".join(lines) + "\n"
 
 
@@ -390,6 +484,87 @@ class KitTests(unittest.TestCase):
             shutil.rmtree(kit / "fp8_cut")
             out = stats()
             self.assertIn("NO CUT", out.stdout)
+
+
+LEAN_KIT = ROOT / "records/track_1_short/2026-12-30_ChorusL8On422"
+LEAN_POOL = "records/track_1_short/2026-12-30_ChorusL8On422/run_pool.sh"
+
+
+class LeanKitTests(unittest.TestCase):
+    """The 2026-12-30 kit: the 2026-12-28 pools and rules with the arm CHORUS=lean."""
+
+    def test_files(self):
+        for name in ("node.sh", "run_pool.sh", "pool_statistics.py", "gpu_check.py", "stage_time.py", "README.md"):
+            self.assertTrue((LEAN_KIT / name).is_file(), name)
+        node = (LEAN_KIT / "node.sh").read_text()
+        self.assertIn("here=records/track_1_short/2026-12-30_ChorusL8On422", node)
+        self.assertIn("CHORUS=lean TRAIN_SEED=99 torchrun --standalone --nproc_per_node=8 train_gpt.py", node)
+        self.assertIn('python "$here/gpu_check.py"', node)
+        self.assertNotIn("fp8", node)
+        pool = (LEAN_KIT / "run_pool.sh").read_text()
+        self.assertIn("record_commit=fc772cfb7ba811c417d8c83e88ffb8defc417359", pool)
+        self.assertIn("here=$root/records/track_1_short/2026-12-30_ChorusL8On422", pool)
+        old = (KIT / "pool_statistics.py").read_text().splitlines()
+        new = (LEAN_KIT / "pool_statistics.py").read_text().splitlines()
+        rules = ("GATE =", "FULL_STEPS =", "SCHEDULED =", "MIN_SCHEDULED =", "POOL2_RUNS =", "SD_FLOOR =", "PRICE_MS =",
+                 "    k = max(0,", "    bar = GATE", "    per_step =")
+        for rule in rules:  # the pre-registered rules are the 2026-12-28 kit's
+            self.assertEqual([l for l in new if l.startswith(rule)], [l for l in old if l.startswith(rule)], rule)
+
+    def test_gpu_check_runs(self):
+        check = runpy.run_path(str(LEAN_KIT / "gpu_check.py"))["check"]
+        self.assertEqual(check(torch.device("cpu"), tokens=256), [])
+
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_pools(self):
+        env = {k: v for k, v in os.environ.items() if k not in ("CHORUS", "NUM_SCHEDULED_ITERATIONS")}
+        env["POOL_DRY_RUN"] = "1"
+
+        def legs(*args):
+            out = subprocess.run([BASH, LEAN_POOL, *args], cwd=ROOT, env=env, capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            return re.findall(r"seed (\d+) (\w+) (.*)", out.stdout)
+
+        b, f = ("baseline_422", "TRAIN_SEED={}"), ("lean", "TRAIN_SEED={} CHORUS=lean")
+        order = [b, f, f, b, b, f, f, b]
+        self.assertEqual(legs("pool1"), [(str(i // 2), name, e.format(i // 2)) for i, (name, e) in enumerate(order)])
+        got = legs("pool2", "965")
+        self.assertEqual([n for _, n, _ in got], (["lean_cut"] * 2 + ["baseline_422"] + ["lean_cut"] * 2) * 3)
+        self.assertTrue(all(e == f"TRAIN_SEED={s} CHORUS=lean NUM_SCHEDULED_ITERATIONS=965"
+                            for s, n, e in got if n == "lean_cut"))
+
+    def test_pool_statistics(self):
+        try:
+            import scipy  # noqa: F401
+        except ImportError:
+            self.skipTest("needs scipy")
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = Path(tmp)
+            shutil.copy(LEAN_KIT / "pool_statistics.py", kit)
+            for folder in ("baseline_422", "lean", "lean_cut"):
+                (kit / folder).mkdir()
+
+            def put(folder, seed, loss, ms, mode=None, scheduled=981):
+                (kit / folder / f"{folder}-{seed}.txt").write_text(fake_log(seed, loss, ms, mode, scheduled))
+
+            def stats():
+                return subprocess.run([sys.executable, str(kit / "pool_statistics.py")], capture_output=True, text=True)
+
+            # #422 at 3.2775, lean 2.9 mnat lower and 0.18 s slower
+            for seed, bl in enumerate((3.2780, 3.2770, 3.2775, 3.2775)):
+                put("baseline_422", seed, bl, 27840)
+                put("lean", seed, bl - 0.0029, 28020, "lean")
+            out = stats()
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn("pool 1, lean vs #422 (seeds 0..3, n=4): loss -2.90", out.stdout)
+            self.assertIn("time +0.180 +/- 0.000 s", out.stdout)
+            self.assertIn("CUT k=", out.stdout)
+            k = int(re.search(r"CUT k=(\d+)", out.stdout)[1])
+            self.assertTrue(10 <= k <= 20, k)
+            self.assertIn(f"pool 2: node.sh pool2 {981 - k}", out.stdout)
+            # A two-layer fp8 log in lean/ is refused: the proof line must say layers=8.
+            put("lean", 9, 3.2745, 28020, "fp8")
+            self.assertIn("expected one 'CHORUS mode=lean ...' proof line", stats().stderr)
 
 
 if __name__ == "__main__":

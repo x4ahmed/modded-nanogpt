@@ -114,7 +114,7 @@ def main(argv=None):
     print("| Mode | Tokens/rank | Kernel ms/call | Wall ms/call | Kernel ms per 16k tokens |")
     print("| --- | --- | --- | --- | --- |")
     tops = {}
-    for mode in chorus.MODES:
+    for mode in ("proj", "fp8"):  # the two-layer reads this kit measured (lean: 2026-12-30_ChorusL8On422)
         for tokens in args.tokens:
             kernel, wall, rows = measure(build(mode, tokens, device, args.backend), args.iters, device)
             print(f"| {mode} | {tokens // 1024}k | {kernel:.3f} | {wall:.3f} | {kernel * 16384 / tokens:.3f} |")
