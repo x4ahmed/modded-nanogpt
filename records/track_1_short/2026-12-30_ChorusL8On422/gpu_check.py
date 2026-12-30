@@ -71,7 +71,8 @@ def main():
     assert count >= 1, "no GPU"
     failed = False
     for i in range(count):
-        problems = check(torch.device("cuda", i))
+        with torch.cuda.device(i):  # Triton (glue_fp8_t) launches on the current device; a run sets it per rank
+            problems = check(torch.device("cuda", i))
         name = torch.cuda.get_device_name(i)
         print(f"chorus gpu_check cuda:{i} {name}: {'ok' if not problems else 'FAIL ' + '; '.join(problems)}")
         failed |= bool(problems)

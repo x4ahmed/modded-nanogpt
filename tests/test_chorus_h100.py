@@ -512,6 +512,10 @@ class LeanKitTests(unittest.TestCase):
             self.assertEqual([l for l in new if l.startswith(rule)], [l for l in old if l.startswith(rule)], rule)
 
     def test_gpu_check_runs(self):
+        """Plumbing on the CPU; each GPU is checked as the current device (node smoke 2026-12-30: glue_fp8_t's Triton
+        launch on cuda:1 while cuda:0 was current failed with 'Pointer argument cannot be accessed')."""
+        source = (LEAN_KIT / "gpu_check.py").read_text(encoding="utf-8")
+        self.assertIn("with torch.cuda.device(i):", source)
         check = runpy.run_path(str(LEAN_KIT / "gpu_check.py"))["check"]
         self.assertEqual(check(torch.device("cpu"), tokens=256), [])
 
