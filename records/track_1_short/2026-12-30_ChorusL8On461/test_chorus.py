@@ -190,8 +190,9 @@ class KitTests(unittest.TestCase):
         self.assertIn('git archive "$rev" train_gpt.py run.sh track_1_short LICENSE', node)
         self.assertLess(node.index('python "$here/gpu_check.py"'), node.index('runner.py" "$work" poolA'))
         docker = (KIT / "Dockerfile").read_text()
-        self.assertIn("checkout -q 6f382f1e", docker)
-        self.assertIn("quack-kernels==0.6.5 nvidia-cutlass-dsl==4.8.0 torch==2.10.0", docker)
+        self.assertIn("checkout -q 6f382f1e4583804c62a2ebaa44917995bea8111f", docker)
+        self.assertIn("quack-kernels==0.6.5 nvidia-cutlass-dsl==4.8.0", docker)
+        self.assertIn("torch==2.10.0 &&", docker)                  # torch held at the pinned build
         ozl = (ROOT / "track_1_short/perf/kernels/ozl_polar.py").read_text(encoding="utf-8")
         self.assertIn('"/opt/polar-switch"', ozl)       # where the image puts polar-switch
 

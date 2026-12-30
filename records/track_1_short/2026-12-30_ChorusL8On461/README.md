@@ -16,12 +16,14 @@ of #422, -2.85 +/- 0.37 mnat (5/5); 8xH100 on #422, pool 1 under way (one pair: 
 
 ## Node (the user's SSH session; Docker)
 ```bash
-git clone -b experiment/chorus-461 https://github.com/x4ahmed/modded-nanogpt.git && cd modded-nanogpt
-sudo docker build -t modded-nanogpt . && sudo docker build -t chorus461 -f records/track_1_short/2026-12-30_ChorusL8On461/Dockerfile .
-sudo docker run --rm --name run --gpus all --ipc=host --ulimit memlock=-1:-1 -v $(pwd)/..:/work -w /work/modded-nanogpt chorus461 bash records/track_1_short/2026-12-30_ChorusL8On461/node.sh poolA 2>&1 | tee poolA.log
+cd ~ && git clone -b experiment/chorus-461 https://github.com/x4ahmed/modded-nanogpt.git chorus-461 && cd chorus-461
+# only on a node without the modded-nanogpt image: sudo docker build -t modded-nanogpt .
+sudo docker build -t chorus461 -f records/track_1_short/2026-12-30_ChorusL8On461/Dockerfile .
+sudo docker run --rm --name chorus461 --gpus all --ipc=host --ulimit memlock=-1:-1 -v $(pwd)/..:/work -w /work/chorus-461 chorus461 bash records/track_1_short/2026-12-30_ChorusL8On461/node.sh poolA 2>&1 | tee poolA.log
 ```
+The trees and blocks go to `~/chorus461/`, the attention kernel cache to `~/hf-cache/` (shared with earlier kits).
 Then the `node.sh poolB <scheduled>` line pool A's statistics print (or NO CUT: stop). `node.sh stats` any time
-(`docker exec run bash records/.../node.sh stats` from a second shell).
+(`sudo docker exec chorus461 bash records/track_1_short/2026-12-30_ChorusL8On461/node.sh stats` from a second shell).
 
 ## Files
 - `Dockerfile`: QuACK 0.6.5, CUTLASS DSL 4.8.0 (torch held at 2.10.0+cu128), polar-switch `6f382f1e` in

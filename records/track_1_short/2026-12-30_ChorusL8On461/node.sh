@@ -29,9 +29,11 @@ git config --global --add safe.directory '*'
 python - <<'PY'
 import ctypes, importlib.util, sys
 sys.path.insert(0, "/opt/polar-switch")
-import tiktoken, torch, triton, quack, cutlass  # noqa: F401
+import tiktoken, torch, triton  # noqa: F401
 from triton.experimental import gluon  # noqa: F401
-from polar_switch.coefficients import PS3_64  # noqa: F401  (#461's ozl_polar)
+from quack.gemm_interface import gemm, gemm_add, gemm_symmetric  # noqa: F401  (#461's ozl_polar.py imports)
+from polar_switch.coefficients import PS3_55, PS3_64  # noqa: F401
+from polar_switch.gemm_symmetric_fused import gemm_symmetric_fused_out  # noqa: F401
 assert torch.__version__ == "2.10.0+cu128", f"torch {torch.__version__}: not the pinned build"
 assert triton.__version__ == "3.6.0", f"triton {triton.__version__}: #461 uses 3.6.0"
 assert importlib.util.find_spec("scipy"), "scipy missing (the statistics)"
