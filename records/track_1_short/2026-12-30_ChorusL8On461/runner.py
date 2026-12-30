@@ -26,6 +26,7 @@ import time
 
 BASE_SCHEDULED = 1455
 EXTRA_STEPS = 40            # 20 growth + 20 extension: 1455 -> 1495 steps
+FULL_TOKENS = 409993216     # #461's tokens at 1495 steps
 PROOF = "CHORUS mode=lean layers=8 heads=4 params=131120"
 CHECK = "CHORUS_CHECK learned=1 mode=lean layers=8"
 SERIES = "ps3_64_512w_merged"
@@ -104,7 +105,10 @@ def run_block(work, pool, k, arm, seeds, scheduled, dry):
     check_proof(arm, new[0].read_text(errors="replace"), seeds)
     for trial in settings:
         r = json.loads((out / (trial["name"] + ".json")).read_text())
-        assert (r["label"], r["seed"], r["source"], r["steps"]) == (trial["name"], trial["seed"], arm, steps), r
+        assert (r["label"], r["seed"], r["source"], r["steps"], r["env"], r["series"]) == (
+            trial["name"], trial["seed"], arm, steps, trial, SERIES), r
+        if scheduled == BASE_SCHEDULED:
+            assert r["tokens"] == FULL_TOKENS, r     # #461's runner asserts the same
         assert math.isfinite(r["nll"]) and r["ms"] > 0
     (out / "steps").write_text(f"{steps}\n")
     (out / "exit").write_text("0\n")
