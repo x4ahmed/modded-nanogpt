@@ -163,6 +163,25 @@ class WiringTests(unittest.TestCase):
         self.assertIn("moe_aux = moe_aux + (aux.detach() if i <= freeze_upto else aux)", GPT)
         self.assertIn("        if freeze_embed:\n", GPT)
 
+    def test_frozen_embed_detaches_the_table_lookups(self):
+        """Smoke 2026-12-31: frozen embeddings pass no buffer, the lookup falls back to the eval gather and the
+        backward wrote a dense value_embeds gradient (tables.py: 'value_embeds got a dense gradient')."""
+        i = GPT.index("ve_planes = value_embed_lookup(self.value_embeds, input_seq, len(VALUE_EMBED_LAYERS), value_embed_grad)")
+        j = GPT.index("ve_planes = tuple(p.detach() for p in ve_planes)", i)
+        k = GPT.index("x0_bigram = x0_bigram.detach()", i)
+        self.assertLess(max(j, k), GPT.index("ve = [None] * self.num_layers", i))
+        self.assertIn("        if freeze_embed:\n", GPT[i:j])
+        # the bug in a toy: a plain gather from a parameter gets a dense grad; the detached planes give none
+        import torch
+        table = torch.nn.Parameter(torch.randn(3, 10, 4))
+        ids = torch.tensor([1, 4, 4, 7])
+        table[:, ids].sum().backward()
+        self.assertIsNotNone(table.grad)
+        table.grad = None
+        planes = tuple(p.detach() for p in table[:, ids])
+        (sum(p.sum() for p in planes) * torch.ones((), requires_grad=True)).backward()
+        self.assertIsNone(table.grad)
+
     def test_trainer(self):
         for s in ("window_masks=masks, **fz).sum()", "self.ngram.skip_grad()", "self.freeze.clean_inplace(step)",
                   "self.freeze.apply(step)", "self.value_embeds.frozen = self.freeze.forward_args(step)[\"freeze_embed\"]",

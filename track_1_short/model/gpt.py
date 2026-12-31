@@ -720,6 +720,11 @@ class GPT(MoEMixin, nn.Module):
         # whose backward would build a dense table-sized gradient every step; the lookup's backward adds
         # the rows' gradient into value_embed_grad instead (perf/kernels/value_embed.py).
         ve_planes = value_embed_lookup(self.value_embeds, input_seq, len(VALUE_EMBED_LAYERS), value_embed_grad)
+        if freeze_embed:
+            # idea A: with no buffer the lookup is the eval gather, which autograd would turn into a dense
+            # table-sized value_embeds gradient (smoke 2026-12-31). The tables get no gradient at all.
+            ve_planes = tuple(p.detach() for p in ve_planes)
+            x0_bigram = x0_bigram.detach()
         ve = [None] * self.num_layers
         for layer, plane in zip(VALUE_EMBED_LAYERS, ve_planes):
             ve[layer] = plane
