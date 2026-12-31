@@ -509,6 +509,41 @@ class MoeKernelCheckTests(unittest.TestCase):
         self.assertIn("ROUTED_TORCH_FALLBACK", module_source("train_gpt_rtx.py"))
 
 
+class NgramEventTests(unittest.TestCase):
+    def test_adam_event_runs_and_clears_the_rows_it_read(self):
+        """5090 smoke failure 2026-12-31: index_fill_(): Expected dtype int64 for index, at the first n-gram Adam
+        event. Runs LocalNgramTable.adam_update on CPU with the record's kernel replaced by a recorder."""
+        seen = {}
+
+        def merge_adam_rows_(table, sq, last, betas, own_grad, rows, *rest, **kw):
+            seen.update(rows=rows.clone(), grad=own_grad.clone(), kw=kw)
+
+        ns = {"torch": torch, "Tensor": torch.Tensor, "nn": torch.nn, "dataclass": __import__("dataclasses").dataclass,
+              "GRAD_ACCUM_DTYPE": torch.float16, "NGRAM_ADAM_BETA2": 0.99, "NGRAM_DIM": 8, "NGRAM_VOCAB_SIZE": 64,
+              "ngram_step_schedule": lambda step, s, t: (1.0, 1.0, 0.99, 0.0, 0.0), "AnvilAndAdam": object,
+              "merge_adam_rows_": merge_adam_rows_, "GRAD_DTYPE": torch.float16, "VIRTUAL_WORLD": 8}
+        tree = ast.parse(module_source("track_1_short/portable/tables.py"))
+        tree.body = [n for n in tree.body if not isinstance(n, (ast.Import, ast.ImportFrom))]
+        exec(compile(tree, "tables.py", "exec"), ns)
+        cls = ns["LocalNgramTable"]
+        t = cls.__new__(cls)
+        t.scheduled_iters, t.total_steps = 10, 12
+        t.grad = torch.zeros(64, 8, dtype=torch.float16)
+        t.grad[[3, 17]] = 1.0
+        t.read = torch.zeros(64, dtype=torch.bool)
+        t.read[[3, 17]] = True
+        t.table = t.exp_avg_sq = t.last_event = t.no_grads = t.no_rows = None
+        t.beta2_history = torch.zeros(13)
+        t.adam_events, t.pending_grads = 0, 1
+        t.adam_update(0, 0.1, 0.0, 1e-8)
+        self.assertEqual(seen["rows"].dtype, torch.int32)
+        self.assertEqual(seen["rows"].tolist(), [3, 17])
+        self.assertTrue(bool((seen["grad"] == 1).all()))
+        self.assertEqual(float(t.grad.abs().sum()), 0.0)
+        self.assertFalse(bool(t.read.any()))
+        self.assertEqual(seen["kw"]["grad_mul"], 1 / 8)
+
+
 class KernelPatchTests(unittest.TestCase):
     def test_mlp_epilogues_use_the_store_helper(self):
         tree = ast.parse(module_source("track_1_short/perf/kernels/mlp.py"))

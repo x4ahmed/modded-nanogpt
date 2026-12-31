@@ -124,7 +124,7 @@ class LocalNgramTable:
                          step_size=lr * global_bc, global_bc=global_bc, hit_bias=hit_bias, hit_damp=hit_damp,
                          decay=lr * lr * weight_decay * wd_mul,
                          grad_mul=1 / VIRTUAL_WORLD, sq_mul=(1 - beta2) / VIRTUAL_WORLD ** 2)
-        self.grad.index_fill_(0, rows, 0)
+        self.grad.index_fill_(0, rows.long(), 0)  # index_fill_ takes int64 only (the kernel takes int32 rows)
         self.read.zero_()
         self.pending_grads = 0
 
