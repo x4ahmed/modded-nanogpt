@@ -18,23 +18,29 @@ while pgrep -f train_gpt_rtx.py >/dev/null; do
 done
 mkdir -p "$here/logs"
 summary=() all=pass
-check() {  # check <name> <dir> <env...>
-    local name=$1 dir=$2; shift 2
+check() {  # check <name> <dir> <proof line regex> <RTX_X=v...>
+    # The knobs go in as --env: check_rtx5090.py drops RTX_* from the shell (found 2026-12-31: the first smoke ran
+    # the plain baseline six times). A check passes only with status=pass AND its idea's proof line.
+    local name=$1 dir=$2 proof=$3; shift 3
+    local args=(); for kv in "$@"; do args+=(--env "$kv"); done
+    local log="$here/logs/smoke-$name.txt"
     echo "SMOKE check $name: $*"
-    if (cd "$dir" && env "$@" python tests/check_rtx5090.py 2>&1 | tee "$here/logs/smoke-$name.txt" | grep -E "RTX5090_CHECK|TST run|QK_DAMP run|FREEZE run|Error|error:" ) \
-       && grep -q "RTX5090_CHECK status=pass" "$here/logs/smoke-$name.txt"; then
+    (cd "$dir" && python tests/check_rtx5090.py "${args[@]}" > "$log" 2>&1)
+    grep -E "RTX5090_CHECK|(TST|QK_DAMP|FREEZE) run|^Warmup steps|Error|error:" "$log" | cut -c1-220
+    if grep -q "RTX5090_CHECK status=pass" "$log" && grep -qE "$proof" "$log"; then
         summary+=("$name=pass")
     else
+        grep -qE "$proof" "$log" || echo "SMOKE $name: proof line /$proof/ missing"
         summary+=("$name=FAIL"); all=FAIL
     fi
 }
 # idea 2: largest memory (8x tokens), odd bag count (2688 bags), extras off, the half phase
-check tst-time-s8-mean "$here" RTX_TST=1 RTX_TST_BUDGET=time RTX_TST_S=8 RTX_TST_END=416 RTX_TST_EXTRAS=mean
-check tst-data-s6-off "$here" RTX_TST=1 RTX_TST_BUDGET=data RTX_TST_S=6 RTX_TST_END=416 RTX_TST_EXTRAS=off
-check tst-time-s4-p208-off "$here" RTX_TST=1 RTX_TST_BUDGET=time RTX_TST_S=4 RTX_TST_END=208 RTX_TST_EXTRAS=off
+check tst-time-s8-mean "$here" "TST run bag=8 phase_steps=0-415 budget=time extras=mean" RTX_TST=1 RTX_TST_BUDGET=time RTX_TST_S=8 RTX_TST_END=416 RTX_TST_EXTRAS=mean
+check tst-data-s6-off "$here" "TST run bag=6 phase_steps=0-415 budget=data extras=off" RTX_TST=1 RTX_TST_BUDGET=data RTX_TST_S=6 RTX_TST_END=416 RTX_TST_EXTRAS=off
+check tst-time-s4-p208-off "$here" "TST run bag=4 phase_steps=0-207 budget=time extras=off" RTX_TST=1 RTX_TST_BUDGET=time RTX_TST_S=4 RTX_TST_END=208 RTX_TST_EXTRAS=off
 # idea 1
-check qk-l5 "$qk" RTX_QK_DAMP=1 RTX_QK_DAMP_LAYERS=5,8,10
+check qk-l5 "$qk" "QK_DAMP run.*5,8,10" RTX_QK_DAMP=1 RTX_QK_DAMP_LAYERS=5,8,10
 # idea A: deepest freeze with every switch on, and the shallow stop/train one
-check frz-l3-coast-freeze "$fr" RTX_FREEZE=1 RTX_FREEZE_LAYERS=3 RTX_FREEZE_FRAC=0.2 RTX_FREEZE_WEIGHTS=coast RTX_FREEZE_EMBED=freeze
-check frz-l1-stop-train "$fr" RTX_FREEZE=1 RTX_FREEZE_LAYERS=1 RTX_FREEZE_FRAC=0.1 RTX_FREEZE_WEIGHTS=stop RTX_FREEZE_EMBED=train
+check frz-l3-coast-freeze "$fr" "FREEZE run layers=0-3 from_step=1196/1495 .*weights=coast embed=freeze" RTX_FREEZE=1 RTX_FREEZE_LAYERS=3 RTX_FREEZE_FRAC=0.2 RTX_FREEZE_WEIGHTS=coast RTX_FREEZE_EMBED=freeze
+check frz-l1-stop-train "$fr" "FREEZE run layers=0-1 from_step=1346/1495 .*weights=stop embed=train" RTX_FREEZE=1 RTX_FREEZE_LAYERS=1 RTX_FREEZE_FRAC=0.1 RTX_FREEZE_WEIGHTS=stop RTX_FREEZE_EMBED=train
 echo "SMOKE_SUMMARY all=$all ${summary[*]} (logs: $here/logs/smoke-*.txt)"

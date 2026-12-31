@@ -29,7 +29,11 @@ run() {  # run <dir> <label> <env...>
     (cd "$dir" && env "$@" RTX_LABEL="$label" RTX_SEEDS="$seed" bash run_rtx.sh)
     # run_rtx.sh pipes into tee (exit 0 even on a crash): a run counts only with its SCREEN_RESULT line.
     local log; log=$(ls -td "$dir"/logs/rtx461-"$label"-*/ 2>/dev/null | head -1)
-    if [[ -n "$log" ]] && grep -q '^SCREEN_RESULT ' "$log/console.txt"; then
+    # ... and only with its idea's proof line (the knobs reached the code).
+    local proof; case $label in tst-*) proof="TST run";; qk-*) proof="QK_DAMP run";; frz-*) proof="FREEZE run";; esac
+    if [[ -n "$log" ]] && grep -q '^SCREEN_RESULT ' "$log/console.txt" && ! grep -q "$proof" "$log/console.txt"; then
+        failed+=("$label(no-proof-line)"); echo "POOL run $label FAILED: no '$proof' line, the knobs did not reach the code"
+    elif [[ -n "$log" ]] && grep -q '^SCREEN_RESULT ' "$log/console.txt"; then
         done_runs=$((done_runs + 1))
     else
         failed+=("$label"); echo "POOL run $label FAILED"
