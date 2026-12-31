@@ -86,10 +86,16 @@ class LateFreeze:
         if self.weights != "stop":
             return
         for label in BANKS:
-            cfg = self._cfg(label)  # looked up each step: a trial reset rebuilds the configs
+            cfg = self._cfg(label)
+            if label not in self.base:  # the record's multipliers, saved before the first change
+                self.base[label] = None if cfg.per_matrix_lr_mul is None else list(cfg.per_matrix_lr_mul)
+            base = self.base[label]
             if not self.active(step):
+                # Before the freeze: the record's values. The warmup runs the freeze steps before the real run and the
+                # trial reset keeps the configs, so they must be put back here.
+                cfg.per_matrix_lr_mul = None if base is None else list(base)
                 continue
-            base = cfg.per_matrix_lr_mul if cfg.per_matrix_lr_mul is not None else [1.0] * cfg.chunk_size
+            base = base if base is not None else [1.0] * cfg.chunk_size
             lo = self.rank * cfg.chunk_size
             frozen = self.matrices[label]
             cfg.per_matrix_lr_mul = [0.0 if lo + i in frozen else m for i, m in enumerate(base)]

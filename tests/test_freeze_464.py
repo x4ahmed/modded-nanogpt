@@ -93,6 +93,16 @@ class FreezeTests(unittest.TestCase):
         self.assertEqual(moe[:16], [0.0] * 16)                    # MoE layer 1
         self.assertEqual(moe[16:32], [1.0] * 8 + [2.0] * 8)       # MoE layer 3 trains (K = 2)
 
+    def test_warmup_freeze_steps_do_not_leak_into_the_run(self):
+        """The warmup runs steps 1345-1347, then the trial reset keeps the configs: step 0 must be the record's."""
+        f = self.make()
+        before = [None if c.per_matrix_lr_mul is None else list(c.per_matrix_lr_mul) for c in self.cfgs]
+        for s in (1345, 1346, 1347, 0, 1):
+            f.apply(s)
+        self.assertEqual([c.per_matrix_lr_mul for c in self.cfgs], before)
+        f.apply(1346)
+        self.assertEqual(self.cfgs[0].per_matrix_lr_mul.count(0.0), 12)
+
     def test_coast_leaves_the_optimizer(self):
         f = self.make(weights="coast")
         f.apply(1400)

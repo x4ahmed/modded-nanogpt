@@ -1,0 +1,33 @@
+# Idea A: freeze the first layers late in training, on the #464 port
+
+**Status (2026-12-31):** built on `experiment/freeze-464` (from `experiment/multirate-461`), 14 CPU tests (56/56
+suite), not yet run on a GPU. Runs in the one-seed pool `tools/run_ideas_464.sh` on `experiment/tst-464`.
+
+## Idea
+From step round(1495 x (1 - FRAC)) on, layers 0..K are frozen: the residual after layer K (and layer 3's cache when
+K = 3) is detached, so the backward stops above layer K. That backward is the time saved (est. 0.3-0.6 s on 8xH100
+for K = 2-3 over the last 10-20%). FreezeOut / AutoFreeze (arXiv 2102.01386) are the closest prior work (mostly
+fine-tuning); the rest is our own adaptation.
+
+## Knobs (default off = #464 port exactly)
+| Knob | Values | Meaning |
+| --- | --- | --- |
+| RTX_FREEZE | 1 | on |
+| RTX_FREEZE_LAYERS | 1 / 2 / 3 | last frozen layer K |
+| RTX_FREEZE_FRAC | 0.1 / 0.2 | frozen share of the run (from step 1346 / 1196) |
+| RTX_FREEZE_WEIGHTS | stop / coast | stop: lr 0 for their bank matrices; coast: momentum keeps moving them |
+| RTX_FREEZE_EMBED | train / freeze | embeddings, n-gram table, value embeddings keep training or freeze too |
+
+User (2026-12-31): the full grid, 3 x 2 x 2 x 2 = 24 runs, seed 1400, against pr464_s1400.
+Proof line: `FREEZE run layers=0-2 from_step=1346/1495 (last 0.1) weights=stop embed=train matrices=qk_bank:12,vo_bank:6,mlp_bank:4,moe_bank:16`.
+
+## Own choices (labelled)
+- The frozen MoE layers' load-balancing loss is detached; their in-place gradient buffers are zeroed each microbatch.
+- Small per-layer parameters in shared tensors (scalars, gates, router rows) are not frozen; the frozen layers just
+  give them no gradient.
+- Embeddings frozen: no n-gram rows read (empty table events), value-embed update events skipped.
+- The bank's polar step still runs over the frozen matrices (no optimizer time saved; that would be a later change).
+
+## Pre-registration
+Go to 5 seeds: loss change <= +0.001 with a time saving (a speed idea), or any loss change that the saved time pays
+at ~93 ms per mnat on 8xH100. Kill: loss change > +0.003.
