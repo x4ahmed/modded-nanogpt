@@ -14,7 +14,6 @@ from track_1_short.model import flat_vjp
 import torch.nn.functional as F
 import triton
 import triton.language as tl
-from kernels import get_kernel
 from torch import Tensor, nn
 
 
@@ -41,6 +40,7 @@ def _yarn_build_rows_kernel(freq_ptr, f1_ptr, f2_ptr, lo, hi, D: tl.constexpr, P
 
 from track_1_short.exact_levers import FA3_NO_SELECT
 from track_1_short.perf.kernels.qkv_rope import PackedFP8QKV, qk_norm_rope_forward
+from track_1_short.portable.config import PORTABLE
 
 # Record #360's FA3 build, patched to take unequal query/key and value head widths ((64, 128) and
 # (128, 64)). Pinned to the immutable commit of its v1 tag, and the loaded binary is checked against
@@ -53,6 +53,7 @@ FA3_BINARY_SHA256 = "9beee90dbef9c9c221e677dad9f932108b70c46aa35841fc0862281d5b8
 
 def load_flash_attn3():
     """The pinned, checksum-verified patched FA3 kernel's flash_attn_interface."""
+    from kernels import get_kernel
     # The publisher is a personal Hub account, which kernels>=0.16 does not trust by default. Trust
     # comes instead from the pinned commit and the binary checksum below.
     fa3 = get_kernel(FA3_REPO, revision=FA3_REVISION, trust_remote_code=True)
@@ -62,7 +63,15 @@ def load_flash_attn3():
     return fa3.flash_attn_interface
 
 
-flash_attn_interface = load_flash_attn3()
+# The FA3 build (and flat_vjp, which calls it) is sm_90a only. The single-GPU port (PORTABLE=1,
+# track_1_short/portable/) runs FlexAttention with prebuilt block masks instead and never loads it.
+if PORTABLE:
+    from torch.nn.attention.flex_attention import flex_attention
+
+    from track_1_short.portable.attention import KERNEL_OPTIONS as FLEX_KERNEL_OPTIONS
+    flash_attn_interface = None
+else:
+    flash_attn_interface = load_flash_attn3()
 
 
 class FlashAttnVarlenTruncBwd(torch.autograd.Function):
@@ -214,6 +223,8 @@ class AttnArgs:
     # Centered Bias-Aware SSMax (fused into QK-norm + RoPE with zero extra HBM traffic on Q/K/V).
     log_n: torch.Tensor | None = None
     ssmax_s: torch.Tensor | None = None
+    # PORTABLE only: this layer's FlexAttention BlockMask (portable/attention.py build_layer_masks).
+    block_mask: object | None = None
 
 
 from track_1_short.perf.kernels.selected_lt import Projection
@@ -314,7 +325,16 @@ class CausalSelfAttention(nn.Module):
         else:
             v_fa = v
         bm_size_bwd = attn_args.bm_size_bwd
-        if self.training and ((bm_size_bwd is not None and bm_size_bwd < bm_size) or (self.qk_dim==64 and H in (3,6,4) and bm_size_bwd in (128,256,384,640))):
+        if PORTABLE:
+            # The same document-causal windows as the FA3 / flat_vjp calls below, as a prebuilt BlockMask. A narrower
+            # backward window (bm_size_bwd < bm_size) rides in the mask itself: its forward reads bm_size, its backward
+            # bm_size_bwd (portable/attention.py LiveWindow, built from model/gpt.py layer_windows).
+            assert attn_args.block_mask is not None, "PORTABLE attention needs a prebuilt block mask"
+            y = flex_attention(
+                q[None].transpose(1, 2), k[None].transpose(1, 2), v_fa[None].transpose(1, 2),
+                block_mask=attn_args.block_mask, scale=yarn.attn_scale, kernel_options=FLEX_KERNEL_OPTIONS,
+            ).transpose(1, 2)[0].contiguous()
+        elif self.training and ((bm_size_bwd is not None and bm_size_bwd < bm_size) or (self.qk_dim==64 and H in (3,6,4) and bm_size_bwd in (128,256,384,640))):
             y = FlashAttnVarlenTruncBwd.apply(q, k, v_fa, seqlens, max_len, yarn.attn_scale, bm_size, bm_size_bwd)
         else:
             y = flash_attn_interface.flash_attn_varlen_func(q, k, v_fa, cu_seqlens_q=seqlens, cu_seqlens_k=seqlens,

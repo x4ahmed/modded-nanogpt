@@ -36,6 +36,7 @@ from track_1_short.perf.kernels.ngram_embed import ngram_embedding
 from track_1_short.perf.kernels.qkv_rope import compute_ssmax_log_n
 from track_1_short.perf.kernels.value_embed import value_embed_lookup
 from track_1_short.perf.residual_fusion import rms_norm_with_head, scale, scale_add
+from track_1_short.portable import config as portable_config
 from track_1_short.sampled_softmax import SampledLoss
 
 # Layer topology (11 layers). Depth cut from record #360 (ANVIL2), one layer deeper: layers 7 and 9 are
@@ -133,6 +134,9 @@ FP8_ATTN_GRAD_SCALE = 1.0 / 448.0
 # temporaries stay small next to the rank's 16 GB n-gram shard. CPLM's validation (the mixture and the canonical mask
 # keep several [rows, vocab] fp32 temporaries per slab) runs on smaller slabs; untimed.
 CPLM_EVAL_SLAB_ROWS = 8192
+if portable_config.PORTABLE:
+    # One 32 GB GPU: every slab row is several fp32 [rows, 50304] temporaries (portable/config.py).
+    CPLM_EVAL_SLAB_ROWS = portable_config.EVAL_CE_SLAB_ROWS
 
 # FP8 MLP scales (see perf/kernels/mlp.py), from record #360.
 FP8_MLP_X_SCALE = 2 ** -4      # static: post-RMS-norm rows have max|x| <= sqrt(768) = 27.7 < 448 * 2^-4
@@ -146,6 +150,24 @@ FP8_EXACT_SCALE_CALLS = 16
 # Fused triton kernel: relu(x @ W1.T)^2 @ W2.T
 # https://arxiv.org/abs/2109.08668v2; ~1-2% better than GELU; suggested by @SKYLINEZ007 and @Grad62304977
 ReLUSqrdMLP = FusedLinearReLUSquareFunction.apply
+
+def layer_windows(schedule_cfg, training: bool, num_layers: int) -> tuple[list[int], list[int]]:
+    """Each layer's attention window for the forward and for the backward, in tokens (paired layers: in their
+    doubled positions). The record's own rules; the single-GPU port builds its block masks from the same lists."""
+    ws_short, ws_long = schedule_cfg.ws_short, schedule_cfg.ws_long
+    # sliding-window sizes and key shift: the long windows get the partial key offset
+    bm_sizes = [ws_long if i in LONG_WINDOW_LAYERS else ws_short for i in range(num_layers)]
+    # truncated attention backward on the short layers
+    ws_short_bwd = schedule_cfg.ws_short_bwd if training else ws_short
+    ws_long_bwd=ws_long
+    if training and ws_long >= 896:
+        ws_long_bwd = 640 if ws_long==896 else 1024
+        ws_short_bwd = min(256,ws_short_bwd)
+    bm_sizes_bwd = [ws_long_bwd if i in LONG_WINDOW_LAYERS else ws_short_bwd for i in range(num_layers)]
+    for i in PAIRED_HEAD_LAYERS:
+        bm_sizes[i] = bm_sizes_bwd[i] = schedule_cfg.ws_paired
+    return bm_sizes, bm_sizes_bwd
+
 
 @dataclass(slots=True)
 class ForwardScheduleConfig:
@@ -606,7 +628,7 @@ class GPT(MoEMixin, nn.Module):
 
     def forward(self, input_seq: Tensor, target_seq: Tensor, seqlens: Tensor, bigram_input_seq: Tensor,
                 schedule_cfg: ForwardScheduleConfig, ngram_sink: Tensor | None = None,
-                value_embed_grad: Tensor | None = None):
+                value_embed_grad: Tensor | None = None, window_masks: list | None = None):
         """Per-token loss for one packed varlen batch (B=1, documents separated by `seqlens`).
 
         bigram_input_seq: [2T] int32 slots in `ngram_cache` of each token's bigram (first T) and
@@ -615,6 +637,8 @@ class GPT(MoEMixin, nn.Module):
         ngram_sink (training only) is NgramTable.grad_sink: the table rows' gradient lands on it.
         value_embed_grad (training only) is the persistent fp16 buffer value_embeds' gradient accumulates
         into (perf/value_embed_pull.py); value_embeds itself never gets a .grad.
+        window_masks (PORTABLE only): one FlexAttention BlockMask per layer (None where it has no attention), built
+        eagerly by portable/attention.py build_layer_masks from layer_windows() for this batch.
 
         Layer topology (11 layers, 0-indexed):
           - attention on ATTN_LAYERS (0, 1, 2, 3, 5, 8, 10); short sliding window except layers 3 and 10
@@ -634,19 +658,10 @@ class GPT(MoEMixin, nn.Module):
         # ---- Schedule and layer topology ----
         mtp_weights, train_max_seq_len = schedule_cfg.mtp_weights, schedule_cfg.train_max_seq_len
         prefix_weight = schedule_cfg.prefix_weight
-        ws_short, ws_long = schedule_cfg.ws_short, schedule_cfg.ws_long
-        # sliding-window sizes and key shift: the long windows get the partial key offset
-        bm_sizes = [ws_long if i in LONG_WINDOW_LAYERS else ws_short for i in range(self.num_layers)]
-        # truncated attention backward on the short layers
-        ws_short_bwd = schedule_cfg.ws_short_bwd if self.training else ws_short
-        ws_long_bwd=ws_long
-        if self.training and ws_long >= 896:
-            ws_long_bwd = 640 if ws_long==896 else 1024
-            ws_short_bwd = min(256,ws_short_bwd)
-        bm_sizes_bwd = [ws_long_bwd if i in LONG_WINDOW_LAYERS else ws_short_bwd for i in range(self.num_layers)]
-        for i in PAIRED_HEAD_LAYERS:
-            bm_sizes[i] = bm_sizes_bwd[i] = schedule_cfg.ws_paired
+        bm_sizes, bm_sizes_bwd = layer_windows(schedule_cfg, self.training, self.num_layers)
         key_offset = [i in LONG_WINDOW_LAYERS for i in range(self.num_layers)]
+        if portable_config.PORTABLE:
+            assert window_masks is not None and len(window_masks) == self.num_layers, "PORTABLE forward needs block masks"
 
         # FP8 is training-only; validation runs the bf16 path.
         use_fp8 = self.training
@@ -808,6 +823,7 @@ class GPT(MoEMixin, nn.Module):
                     o_gain=post_lambdas_attn[i] if mu is None else None,
                     log_n=log_n_i,
                     ssmax_s=ssmax_s_by_layer[i],
+                    block_mask=window_masks[i] if window_masks is not None else None,
                 )
                 qk_w, v_w, o_w = attn_weights[i]
                 attn_out = self.attn[str(i)](attn_in_normed, attn_args, qk_w, v_w, o_w, qkv_fp8)
