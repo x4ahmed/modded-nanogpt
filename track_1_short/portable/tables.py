@@ -106,6 +106,10 @@ class LocalNgramTable:
         self.read[row_ids] = True
         self.pending_grads += 1
 
+    def skip_grad(self):
+        """A microbatch that fed the table nothing (portable/superpose.py, extras off): counts as its gradient."""
+        self.pending_grads += 1
+
     @torch.no_grad()
     def adam_update(self, step: int, lr: float, weight_decay: float, eps: float):
         """One Adam event over the rows the cycle read (see the module docstring); `lr`, `weight_decay` are Adam's
@@ -118,6 +122,11 @@ class LocalNgramTable:
         global_bc = (1.0 - beta2 ** event) ** 0.5
         self.beta2_history[event].fill_(beta2)
         rows = self.read.nonzero().view(-1).to(torch.int32)
+        if rows.numel() == 0:
+            # A cycle that read no rows (token superposition with the n-gram input off): the event advances the
+            # event count and beta2 history only, as it does for every row a cycle does not read.
+            self.pending_grads = 0
+            return
         own_grad = self.grad.index_select(0, rows)
         merge_adam_rows_(self.table, self.exp_avg_sq, self.last_event, self.beta2_history, own_grad, rows,
                          self.no_grads, self.no_rows, event, beta2=beta2, eps=eps,
@@ -137,13 +146,18 @@ class LocalValueEmbeds:
         self.optimizer = optimizer
         # 309 MB fp16: the live cycle's gradient, written by the backward (perf/kernels/value_embed.py).
         self.grad_accum = torch.zeros(param.shape, dtype=GRAD_DTYPE, device=device)
+        self.frozen = False  # idea A (portable/freeze.py, RTX_FREEZE_EMBED=freeze): skip the update events
 
     def reset(self):
         self.grad_accum.zero_()
+        self.frozen = False
 
     @torch.no_grad()
     def adam_update(self):
         assert self.param.grad is None, "value_embeds got a dense gradient"
+        if self.frozen:
+            self.grad_accum.zero_()
+            return
         grad = self.grad_accum.mul_(1.0 / VIRTUAL_WORLD)  # exact in fp16: a power of two
         self.optimizer.adam_update_shard(self.param, grad)
         grad.zero_()

@@ -629,7 +629,8 @@ class GPT(MoEMixin, nn.Module):
 
     def forward(self, input_seq: Tensor, target_seq: Tensor, seqlens: Tensor, bigram_input_seq: Tensor,
                 schedule_cfg: ForwardScheduleConfig, ngram_sink: Tensor | None = None,
-                value_embed_grad: Tensor | None = None, window_masks: list | None = None):
+                value_embed_grad: Tensor | None = None, window_masks: list | None = None,
+                freeze_upto: int = -1, freeze_embed: bool = False):
         """Per-token loss for one packed varlen batch (B=1, documents separated by `seqlens`).
 
         bigram_input_seq: [2T] int32 slots in `ngram_cache` of each token's bigram (first T) and
@@ -699,6 +700,9 @@ class GPT(MoEMixin, nn.Module):
 
         # ---- Embeddings and input preparation ----
         x = self.embed(input_seq) # embed is synced from lm_head during tied phase by optimizer
+        if freeze_embed:
+            # PORTABLE idea A (portable/freeze.py): the caller also passes no n-gram sink and no value-embed buffer.
+            x = x.detach()
 
         # Hashed n-gram embedding: each token's bigram row and trigram row, each times its own +-1 sign
         # row, summed. The sign trick compresses several n-grams into a shared row (details in
@@ -857,7 +861,7 @@ class GPT(MoEMixin, nn.Module):
             else:
                 # The routed output carries the folded post-lambda exactly when a dense MLP's would (fp8).
                 mlp_out, aux = self._moe(i, mlp_in, moe_weights, fold_p)
-                moe_aux = moe_aux + aux
+                moe_aux = moe_aux + (aux.detach() if i <= freeze_upto else aux)  # idea A: frozen layers
             if mu is not None:
                 x = mu[12] * x + mu[13] * mlp_out
             elif fold_p is not None:
@@ -875,6 +879,11 @@ class GPT(MoEMixin, nn.Module):
 
             if i in CACHE_LAYERS:
                 cache[i] = x
+            if i == freeze_upto:
+                # PORTABLE idea A (portable/freeze.py): nothing downstream backpropagates into layers 0 .. i.
+                x = x.detach()
+                if 3 in cache:
+                    cache[3] = cache[3].detach()
 
         # Post-loop MUDD: mix 10 earlier activations back into the residual, each with a per-token
         # coefficient plus a per-channel-group delta. The last two are the final layer's MLP input and

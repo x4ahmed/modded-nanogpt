@@ -55,8 +55,9 @@ from track_1_short.config import (
 from track_1_short.data import cu_seqlens_rows
 from track_1_short.distributed import setup_distributed
 from track_1_short.exact_levers import LEVERS as EXACT_LEVERS, MLP_GRAD_IN_PLACE
-from track_1_short.model.gpt import ATTN_LAYERS, GPT, PAIRED_HEAD_LAYERS, layer_windows
-from track_1_short.model.moe import MOE_EXPERTS, MOE_HIDDEN, MOE_TOPK
+from track_1_short.model.gpt import ATTN_BANK_ORDER, ATTN_LAYERS, GPT, MLP_SLOT_OF_LAYER, PAIRED_HEAD_LAYERS, layer_windows
+from track_1_short.model.moe import MOE_EXPERTS, MOE_HIDDEN, MOE_INDEX, MOE_TOPK
+from track_1_short.portable import freeze
 from track_1_short.model.prefix_prediction import build_prefix_table_bucket
 from track_1_short.ngram_table import (NGRAM_ADAM_PERIOD4_START, NGRAM_ADAM_PERIOD8_START, NGRAM_DIM, NGRAM_VOCAB_SIZE,
                                       is_update_step)
@@ -120,6 +121,7 @@ class Trainer:
         self.grads = grads
         self.staging = staging
         self.device = device
+        self.freeze = None  # idea A (portable/freeze.py), RTX_FREEZE=1
 
     def train_step(self, step: int, slices, tables: LocalTables) -> torch.Tensor:
         """One optimizer step over the given rank slices (all 8 on the clock); returns the summed training loss
@@ -139,18 +141,30 @@ class Trainer:
                                                 PAIRED_HEAD_LAYERS)
                 # After the last fp8 refresh (end of the previous step), so the gathered rows are current.
                 sampled_loss = self.sampled.microbatch(step, m, n, um.lm_head_f8_col)
-                sink = self.ngram.grad_sink(tokens)
+                fz = self.freeze.forward_args(step) if self.freeze is not None else {}
+                tables_live = not fz.get("freeze_embed", False)
+                sink = self.ngram.grad_sink(tokens) if tables_live else None
                 loss = model(batch.inputs, batch.targets, batch.cum_seqlens, batch.ngram_ids,
                              tm.get_forward_args(sampled_loss), ngram_sink=sink,
-                             value_embed_grad=self.value_embeds.grad_accum, window_masks=masks).sum()
+                             value_embed_grad=self.value_embeds.grad_accum if tables_live else None,
+                             window_masks=masks, **fz).sum()
                 for window in live:
                     window.enter_backward()  # the record's narrower attention backward windows
                 loss.backward()
-                self.ngram.accumulate_grad(batch.ngram_ids, sink.grad, um.ngram_sign_pool, um.ng_norm_map[batch.inputs])
-                sink.grad = None
+                if sink is not None:
+                    self.ngram.accumulate_grad(batch.ngram_ids, sink.grad, um.ngram_sign_pool,
+                                               um.ng_norm_map[batch.inputs])
+                    sink.grad = None
+                else:
+                    self.ngram.skip_grad()  # idea A, embeddings frozen: the table's events read no rows
+                if self.freeze is not None:
+                    self.freeze.clean_inplace(step)
                 self.grads.collect()
                 loss_sum += loss.detach()
         self.grads.release(do_adam)
+        if self.freeze is not None:
+            self.freeze.apply(step)  # lr 0 for the frozen layers' matrices (RTX_FREEZE_WEIGHTS=stop)
+            self.value_embeds.frozen = self.freeze.forward_args(step)["freeze_embed"]
         deferred = tm.step_optimizers(step, tables, frozenset())
         assert not deferred
         # The record refreshes the fp8 weight caches right before the next forward (deferred_gathers.py); with nothing
@@ -266,6 +280,11 @@ def main():
         inplace_grads[uncompiled.mlp_bank] = uncompiled.mlp_bank_grad
     grads = GradAccumulator(optimizer.param_cfgs, inplace_grads)
     trainer = Trainer(model, uncompiled, training_manager, sampled, ngram, value_embeds, grads, staging, device)
+    if freeze.ENABLED:
+        matrices = freeze.bank_matrices(freeze.frozen_layers(), ATTN_BANK_ORDER, MODEL_KW["num_heads"],
+                                        MLP_SLOT_OF_LAYER, MOE_INDEX, MOE_EXPERTS)
+        trainer.freeze = freeze.LateFreeze(training_manager, uncompiled, schedule.total_steps, matrices)
+        print0(trainer.freeze.describe(), console=True)
     memory.mark("after_optimizer_construction")
     memory.component("n-gram table + gradient + Adam state", ngram.nbytes)
     memory.component("fp32 gradient accumulators", grads.nbytes)
@@ -282,6 +301,8 @@ def main():
     transition_steps = sorted(set(training_manager.get_transition_steps()) | set(sampled.count_change_steps()))
     split_step = schedule.split_step
     warmup_steps = sorted({0, 1} | {s + o for s in transition_steps for o in (-2, -1, 0, 1) if s + o >= 2}
+                          # idea A: both sides of the freeze (the forward compiles once more there)
+                          | ({freeze.start_step(schedule.total_steps) + o for o in (-1, 0, 1)} if freeze.ENABLED else set())
                           | {split_step + o for o in (1, 2, 3) if split_step + o < schedule.total_steps})
     sampled.assert_warmup_covers(warmup_steps)
     print0(f"Warmup steps {warmup_steps}, {rtx.WARMUP_RANKS} rank slice(s) each", console=True)
