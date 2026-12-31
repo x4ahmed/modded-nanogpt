@@ -139,6 +139,12 @@ class TrainingManager():
             "parallel_factors", "moe_router", "moe_bank", "mlp_bank",
         ]
 
+        # PORTABLE MoD (portable/mod.py, RTX_MOD=1): its routers train like moe_router (own choice), next to it.
+        if any(getattr(p, "label", None) == "mod_router" for p in model.parameters()):
+            self.param_table["mod_router"] = dict(self.param_table["moe_router"])
+            self.scatter_order.insert(self.scatter_order.index("moe_router") + 1, "mod_router")
+            self.work_order.insert(self.work_order.index("moe_router") + 1, "mod_router")
+
         # The first replicated label launches their shared update, before the tied head.
         self.work_order.remove("scalars")
         self.work_order.insert(self.work_order.index("lm_head"), "scalars")

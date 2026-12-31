@@ -37,6 +37,7 @@ from track_1_short.perf.kernels.qkv_rope import compute_ssmax_log_n
 from track_1_short.perf.kernels.value_embed import value_embed_lookup
 from track_1_short.perf.residual_fusion import rms_norm_with_head, scale, scale_add
 from track_1_short.portable import config as portable_config
+from track_1_short.portable import mod as portable_mod
 from track_1_short.sampled_softmax import SampledLoss
 
 # Layer topology (11 layers). Depth cut from record #360 (ANVIL2), one layer deeper: layers 7 and 9 are
@@ -234,6 +235,10 @@ class GPT(MoEMixin, nn.Module):
         self.init_mudd(num_layers, model_dim)
         self.init_mudd_gate(model_dim)
         self.init_cplm(model_dim)
+        # PORTABLE MoD (portable/mod.py, RTX_MOD=1): after every other parameter, from a private generator.
+        self.mod_index = {}
+        if portable_mod.ENABLED:
+            self.init_mod(model_dim)
 
         # Auto-label parameters
         for name, param in self.named_parameters():
@@ -254,6 +259,18 @@ class GPT(MoEMixin, nn.Module):
         self.register_buffer("copy_col_full", torch.full((1,), COPY_TOKEN_ID, dtype=torch.int32), persistent=False)
         # validation diagnostics, summed over tokens: [count, nll, lm-only nll, alpha, a_sink, copy share of p(y)]
         self.register_buffer("cplm_diag", torch.zeros(6, dtype=torch.float32), persistent=False)
+
+    def init_mod(self, model_dim):
+        """MoD routers and thresholds (portable/mod.py): one fp32 router row and one tau per routed MLP layer."""
+        assert portable_config.PORTABLE, "RTX_MOD is a PORTABLE knob"
+        layers = portable_mod.LAYERS
+        assert not set(layers) & (set(NO_MLP_LAYERS) | {0, NUM_LAYERS - 1})
+        self.mod_index = {layer: j for j, layer in enumerate(layers)}
+        self.mod_router = nn.Parameter(portable_mod.init_router(len(layers), model_dim))
+        # Persistent: the post-warmup reset (load_state_dict) puts tau back to 0 before every trial.
+        self.register_buffer("mod_tau", torch.zeros(len(layers), dtype=torch.float32))
+        # Diagnostics per routed layer: [training forced, training tokens, validation forced, validation tokens].
+        self.register_buffer("mod_diag", torch.zeros(len(layers), 4, dtype=torch.float32), persistent=False)
 
     def init_attn(self, model_dim, head_dim, num_heads, max_seq_len):
         # One attention module per attention layer, at the layer's head widths (no learned params --
@@ -696,6 +713,9 @@ class GPT(MoEMixin, nn.Module):
             self.moe_bank.view(len(MOE_LAYERS), 2, MOE_EXPERTS, MOE_HIDDEN, -1).unbind(0),
             self.moe_router.bfloat16().unbind(0))]
         moe_aux = 0.0   # the MoE layers' summed load-balancing loss
+        # PORTABLE MoD (portable/mod.py): each routed layer's router row and its threshold (read before any update).
+        mod_routers = self.mod_router.unbind(0) if self.mod_index else ()
+        mod_taus = self.mod_tau.clone().unbind(0) if self.mod_index else ()
 
         # ---- Embeddings and input preparation ----
         x = self.embed(input_seq) # embed is synced from lm_head during tied phase by optimizer
@@ -847,18 +867,35 @@ class GPT(MoEMixin, nn.Module):
             # already carries it. Not on the MUDD layer, whose post-lambda mu[13] is per-token.
             fold_p = post_lambdas_mlp[i] if use_fp8 and mu is None else None
             dense = i not in MOE_INDEX   # MoE layers run no dense MLP of their own
+            # PORTABLE MoD: only the kept positions run this MLP (portable/mod.py); the parallel MLP reads every row.
+            mod_route = None
+            mlp_rows = mlp_in
+            if i in self.mod_index:
+                j = self.mod_index[i]
+                mod_route = portable_mod.route(mlp_in, mod_routers[j], mod_taus[j], next_tau=self.training)
+                mlp_rows = portable_mod.gather_rows(mlp_in, mod_route.idx)
+                with torch.no_grad():
+                    tokens = mlp_in.new_full((), mlp_in.size(0) * mlp_in.size(1), dtype=torch.float32)
+                    col = 0 if self.training else 2
+                    self.mod_diag[j, col:col + 2] += torch.stack([mod_route.forced.float(), tokens])
+                    if self.training:
+                        self.mod_tau[j].copy_(mod_route.tau_next)   # the next microbatch's threshold
             if use_fp8 and dense:
                 # One quantize of the input, shared with the parallel MLP.
-                x_f8 = quantize_dual_layout_fused(mlp_in.detach().view(-1, mlp_in.size(-1)), self._mlp_x_scale, fmt=torch.float8_e4m3fn)
+                x_f8 = quantize_dual_layout_fused(mlp_rows.detach().view(-1, mlp_rows.size(-1)), self._mlp_x_scale, fmt=torch.float8_e4m3fn)
             if dense:
                 slot = MLP_SLOT_OF_LAYER[i]
                 fp8_args = self._mlp_fp8_args(slot, mlp_up_f8[slot], x_f8, fold_p) if use_fp8 else None
-                mlp_out = self._mlp(mlp_in, mlp_fcs[slot], mlp_projs[slot], fp8_args)
+                mlp_out = self._mlp(mlp_rows, mlp_fcs[slot], mlp_projs[slot], fp8_args)
             else:
                 # The routed output carries the folded post-lambda exactly when a dense MLP's would (fp8).
-                mlp_out, aux = self._moe(i, mlp_in, moe_weights, fold_p)
+                mlp_out, aux = self._moe(i, mlp_rows, moe_weights, fold_p)
                 moe_aux = moe_aux + aux
-            if mu is not None:
+            if mod_route is not None:
+                assert mu is None, "MoD never routes the MUDD layer"
+                x = portable_mod.scatter_residual(scale(resid_lambdas_mlp[i], x), mod_route, mlp_out,
+                                                  None if fold_p is not None else post_lambdas_mlp[i])
+            elif mu is not None:
                 x = mu[12] * x + mu[13] * mlp_out
             elif fold_p is not None:
                 x = scale(resid_lambdas_mlp[i], x) + mlp_out

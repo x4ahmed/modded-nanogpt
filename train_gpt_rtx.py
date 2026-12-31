@@ -83,6 +83,7 @@ from track_1_short.portable.data import (
 from track_1_short.portable.grads import GradAccumulator
 from track_1_short.portable.kernel_checks import check_moe_kernels
 from track_1_short.portable.memory import MemoryReport, gib
+from track_1_short.portable import mod
 from track_1_short.portable.sampled import PortableSampledSoftmax
 from track_1_short.portable.tables import LocalNgramTable, LocalTables, LocalValueEmbeds
 from track_1_short.sampled_softmax import ALL_CANDIDATE_COUNTS
@@ -195,6 +196,11 @@ def main():
     print0(f"MULTIRATE run (PR #464 cadence): sparse table updates every 2 steps, every 4 from step "
            f"{NGRAM_ADAM_PERIOD4_START}, every 8 from step {NGRAM_ADAM_PERIOD8_START}; {len(events)} events, "
            f"last at step {events[-1]}", console=True)
+    if mod.ENABLED:
+        # Every forward is whole quota blocks: the training microbatches and the validation forwards.
+        assert all(t % mod.BLOCK == 0 for t in (*mb_tokens, val_seq)), (mb_tokens, val_seq, mod.BLOCK)
+        print0(mod.describe() + f"; kept rows per microbatch {[t // mod.BLOCK * mod.keep_per_block() for t in mb_tokens]}"
+               f", per validation forward {val_seq // mod.BLOCK * mod.keep_per_block()}", console=True)
     flush_log()
 
     ########################################
@@ -334,6 +340,8 @@ def main():
         print0("SCREEN_BEGIN " + json.dumps(rates), console=True)
         tail_averages = TailAverages(optimizer, 0, value_embed_updates=is_update_step, total_steps=schedule.total_steps)
         uncompiled.canon_mask.zero_()
+        if mod.ENABLED:
+            uncompiled.mod_diag.zero_()  # tau and the routers come back with the state below
         model.zero_grad(set_to_none=True)
         grads.reset()
         uncompiled.load_state_dict(initial_state["model"])
@@ -425,6 +433,16 @@ def main():
                 print0(f"step:{step} cplm_diag nll:{diag[1]/n_tokens:.4f} lm_nll:{diag[2]/n_tokens:.4f} "
                        f"alpha:{diag[3]/n_tokens:.4f} a_sink:{diag[4]/n_tokens:.4f} copy_share:{diag[5]/n_tokens:.4f}",
                        console=True)
+                if mod.ENABLED:
+                    # forced = decisions the quota reversed, since the last validation (training) and in this one.
+                    md = uncompiled.mod_diag.cpu()
+                    train_forced = (md[:, 0] / md[:, 1].clamp_min(1)).tolist()
+                    val_forced = (md[:, 2] / md[:, 3].clamp_min(1)).tolist()
+                    print0(f"step:{step} MOD_DIAG layers={','.join(map(str, mod.LAYERS))} "
+                           f"tau={[round(v, 4) for v in uncompiled.mod_tau.tolist()]} "
+                           f"train_forced={[round(v, 4) for v in train_forced]} "
+                           f"val_forced={[round(v, 4) for v in val_forced]}", console=True)
+                    uncompiled.mod_diag.zero_()
                 flush_log()
                 gc.collect()
                 model.train()
