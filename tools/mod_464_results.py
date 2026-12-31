@@ -64,7 +64,7 @@ def main():
                   f"{1000 * (max(r['nll'] for r in offs) - min(r['nll'] for r in offs)):.2f} mnat")
         print(f"  {'arm':9s} {'loss':>9s} {'d mnat':>8s} {'time s':>8s} {'d time':>8s} {'H100 dt':>8s} "
               f"{'loss cost':>9s} {'net s':>7s}  verdict")
-        for label in ("mod-k50", "mod-k25"):
+        for label in ("mod-k50", "mod-k25", "mod-alt25"):
             for r in runs.get((label, seed), []):
                 d_mnat = 1000 * (r["nll"] - off_nll)
                 d_pct = 100 * (r["ms"] - off_ms) / off_ms

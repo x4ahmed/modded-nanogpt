@@ -122,6 +122,17 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("MOD run layers=1,2,3,4,5,6,8 keep=0.25 (256 of every 1024 positions) weight=2*sigmoid(r) "
                       "routing=streaming-quota", r.stdout)
+        env.update(RTX_MOD_LAYERS="2,4,6,8")
+        r = subprocess.run([sys.executable, "-c", "import track_1_short.portable.mod as m; print(m.describe())"],
+                           cwd=ROOT, env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("MOD run layers=2,4,6,8 keep=0.25 (256 of every 1024 positions)", r.stdout)
+
+    def test_alternating_arm_removes_the_same_mlp_work_as_keep_half(self):
+        """Forward MLP multiply-adds per token: dense 2 x 512 x 2048, MoE top-1 2 x 512 x 1024 (layers 1, 3, 5, 6, 8)."""
+        cost = {layer: 2 * 512 * (1024 if layer in (1, 3, 5, 6, 8) else 2048) for layer in mod.ROUTABLE}
+        removed = lambda layers, keep: sum(cost[layer] for layer in layers) * (1 - keep)
+        self.assertEqual(removed((2, 4, 6, 8), 0.25), removed(mod.ROUTABLE, 0.5))
 
     def test_router_init_is_private_and_seeded(self):
         torch.manual_seed(1400)
@@ -360,13 +371,15 @@ class ToolTests(unittest.TestCase):
         batch = (ROOT / "tools/run_mod_464.sh").read_text(encoding="utf-8")
         order = batch.split('for seed in $seeds; do')[1].split("done")[0]
         self.assertEqual([line.split()[1] for line in order.strip().splitlines()],
-                         ["mod-off", "mod-k50", "mod-k25", "mod-off"])
+                         ["mod-off", "mod-k50", "mod-k25", "mod-alt25", "mod-off"])
         self.assertIn('run mod-k50 "$seed" RTX_MOD=1 RTX_MOD_KEEP=0.5', order)
         self.assertIn('run mod-k25 "$seed" RTX_MOD=1 RTX_MOD_KEEP=0.25', order)
+        self.assertIn('run mod-alt25 "$seed" RTX_MOD=1 RTX_MOD_KEEP=0.25 RTX_MOD_LAYERS=2,4,6,8', order)
         self.assertIn("grep -q '^SCREEN_RESULT '", batch)
         self.assertIn('! grep -q "MOD run" "$console"', batch)
         smoke = (ROOT / "tools/smoke_mod_464.sh").read_text(encoding="utf-8")
         self.assertIn("check off none", smoke)
+        self.assertIn("check alt25 \"MOD run layers=2,4,6,8 keep=0.25", smoke)
         self.assertIn("RTX_MOD=1 RTX_MOD_KEEP=0.5 RTX_PREFLIGHT=1", smoke)
         self.assertIn('args+=(--env "$kv")', smoke)
 

@@ -5,6 +5,8 @@
 #   mod-off   RTX_MOD unset: the #464 port (the same-session control for time and loss)
 #   mod-k50   RTX_MOD=1 RTX_MOD_KEEP=0.5   (layers 1,2,3,4,5,6,8)
 #   mod-k25   RTX_MOD=1 RTX_MOD_KEEP=0.25
+#   mod-alt25 RTX_MOD=1 RTX_MOD_KEEP=0.25 RTX_MOD_LAYERS=2,4,6,8 (alternating, the paper's every-other-block layout;
+#             removes the same MLP work as mod-k50)
 #   mod-off   again, last: with the first one it brackets the session's time drift
 # Results: python tools/mod_464_results.py (pre-registered verdicts in docs/mod-464.md).
 # Waits until no train_gpt_rtx.py runs. A failed run is logged and the batch goes on. touch STOP_MOD in this folder to
@@ -44,6 +46,7 @@ for seed in $seeds; do
     run mod-off "$seed"
     run mod-k50 "$seed" RTX_MOD=1 RTX_MOD_KEEP=0.5
     run mod-k25 "$seed" RTX_MOD=1 RTX_MOD_KEEP=0.25
+    run mod-alt25 "$seed" RTX_MOD=1 RTX_MOD_KEEP=0.25 RTX_MOD_LAYERS=2,4,6,8
     run mod-off "$seed"
 done
 echo "MOD done $(date -u +%FT%TZ): $done_runs runs finished, ${#failed[@]} failed ${failed[*]}"
