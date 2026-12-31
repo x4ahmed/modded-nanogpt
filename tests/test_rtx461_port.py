@@ -467,6 +467,47 @@ class MoeKernelCheckTests(unittest.TestCase):
         self.assertIn("    if forward in LRS_TORCH_FALLBACK:\n        return _grouped_lrs_torch(", src)
         self.assertIn("    if a_f8.dtype in MM_TORCH_FALLBACK:\n        return _grouped_mm_scaled(", src)
 
+    def test_routed_dx_on_sm120_fits_checks_and_falls_back(self):
+        """5090 smoke failure 2026-12-31: #461's routed_dx asserted the record's per-rank token counts, which the
+        port's 4096-token check and 24576 / 20480-token microbatches are not. On small-shared-memory cards the fused
+        dot_dx shortens its pipeline until it fits, is checked once per shape against the unfused reference, and a
+        shape that fails runs the reference."""
+        class OutOfResources(Exception):
+            pass
+
+        calls = []
+        ref = torch.ones(24576, 512)
+
+        def run(wrong):
+            def dot_dx(a, b, tile, scale, ds, src, dl, r, cfg):
+                calls.append(cfg[-1])
+                if cfg[-1] > 2:
+                    raise OutOfResources()
+                return ref * (2.0 if wrong else 1.0)
+            ns = exec_function("track_1_short/perf/kernels/moe_mlp.py", "_routed_portable", {
+                "torch": torch, "os": types.SimpleNamespace(write=lambda fd, b: None), "OutOfResources": OutOfResources,
+                "dot_dx": dot_dx, "_dot_cfg": (128, 128, 128, 264, 2, 0, 0, 8, 3), "ROUTED_TORCH_FALLBACK": set(),
+                "_routed_portable_stages": {}})
+            a = torch.zeros(24576 + 1024, 1024)
+            dl = torch.zeros(24576, 8, dtype=torch.bfloat16)
+            r = torch.zeros(8, 512)
+            first = ns["_routed_portable"](a, None, None, None, None, None, dl, r, lambda: ref)
+            second = ns["_routed_portable"](a, None, None, None, None, None, dl, r, lambda: ref)
+            return ns, first, second
+
+        ns, first, second = run(wrong=False)
+        self.assertEqual(calls, [3, 2, 2])  # fit once, then reuse the fitted pipeline depth
+        self.assertEqual(ns["_routed_portable_stages"], {(24576, 512, 25600, None): 2})
+        self.assertFalse(ns["ROUTED_TORCH_FALLBACK"])
+        calls.clear()
+        ns, first, second = run(wrong=True)
+        self.assertEqual(calls, [3, 2])  # the wrong fused result is never used again
+        self.assertTrue(torch.equal(first, ref) and torch.equal(second, ref))
+        self.assertEqual(ns["ROUTED_TORCH_FALLBACK"], {(24576, 512, 25600, None)})
+        src = module_source("track_1_short/perf/kernels/moe_mlp.py")
+        self.assertIn("    if _pointer_io(a.device):\n        return _routed_portable(", src)
+        self.assertIn("ROUTED_TORCH_FALLBACK", module_source("train_gpt_rtx.py"))
+
 
 class KernelPatchTests(unittest.TestCase):
     def test_mlp_epilogues_use_the_store_helper(self):

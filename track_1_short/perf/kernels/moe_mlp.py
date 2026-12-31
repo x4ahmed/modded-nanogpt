@@ -1092,6 +1092,8 @@ def _routed_op(
         return _dx_combine_impl(padded, dest, dl.float().contiguous(), r)
 
     n = dl.size(0)
+    if _pointer_io(a.device):
+        return _routed_portable(a, b, tile, scale, ds, src, dl, r, original)
     assert n in _route_cfg and dl.dtype == torch.bfloat16 and dl.is_contiguous()
     key = (n, dim, a.size(0), a.device.index)
     out = dot_dx(a, b, tile, scale, ds, src, dl, r, _dot_cfg)
@@ -1107,6 +1109,44 @@ def _routed_op(
         os.write(1, f"[route check] {key} True\n[dot check] {a.device.index} {n} {err}\n".encode())
         _route_verified[key] = True
     return out
+
+
+# The single-GPU port: its microbatches (16384 / 24576 / 20480 tokens) are not all the record's per-rank sizes in
+# _route_cfg, and the record's routed_dx configs overflow SM120 shared memory. So on cards without H100-class shared
+# memory the fused dot_dx kernel runs with its pipeline shortened until it fits, checked against the unfused reference
+# (grouped GEMM + dx_combine) on first use of each shape; a shape that fails runs the reference instead
+# (ROUTED_TORCH_FALLBACK, printed). The record's bit-exact routed_dx comparison is skipped there.
+ROUTED_TORCH_FALLBACK: set = set()
+_routed_portable_stages = {}
+
+
+def _routed_portable(a, b, tile, scale, ds, src, dl, r, original):
+    n, dim = dl.size(0), r.size(1)
+    assert dl.dtype == torch.bfloat16 and dl.is_contiguous()
+    key = (n, dim, a.size(0), a.device.index)
+    if key in ROUTED_TORCH_FALLBACK:
+        return original()
+    stages = _routed_portable_stages.get(key)
+    if stages is not None:
+        return dot_dx(a, b, tile, scale, ds, src, dl, r, (*_dot_cfg[:-1], stages))
+    assert not torch.cuda.is_current_stream_capturing()
+    out, stages = None, _dot_cfg[-1]
+    while out is None:
+        try:
+            out = dot_dx(a, b, tile, scale, ds, src, dl, r, (*_dot_cfg[:-1], stages))
+        except OutOfResources:
+            if stages <= 1:
+                break
+            stages -= 1
+    ref = original()
+    err = float("nan") if out is None else float((out.float() - ref.float()).norm() / ref.float().norm().clamp_min(1.0e-20))
+    ok = 0 <= err < 0.001
+    if ok:
+        _routed_portable_stages[key] = stages
+    else:
+        ROUTED_TORCH_FALLBACK.add(key)
+    os.write(1, f"[dot check portable] {key} stages={stages} err={err:.3g} {'fused' if ok else 'FALLBACK torch'}\n".encode())
+    return out if ok else ref
 
 
 @_routed_op.register_fake

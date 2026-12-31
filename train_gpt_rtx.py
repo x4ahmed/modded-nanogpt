@@ -218,7 +218,7 @@ def main():
     assert problem is None, f"[moe] {problem}"
     # The record asserts both G3 paths active; on SM120 they fall back to the record's Triton kernels (a port deviation).
     print0(f"[kernels] dense G3 (Gluon) {mlp_g3._g3_ok[0]} ({mlp_g3.G3_FALLBACK_REASON}), grouped MoE G3 {moe_mlp.MOE_G3}, "
-           f"MoE fallbacks lrs={sorted(moe_mlp.LRS_TORCH_FALLBACK)} mm={sorted(map(str, moe_mlp.MM_TORCH_FALLBACK))}, "
+           f"MoE fallbacks lrs={sorted(moe_mlp.LRS_TORCH_FALLBACK)} mm={sorted(map(str, moe_mlp.MM_TORCH_FALLBACK))} routed={sorted(moe_mlp.ROUTED_TORCH_FALLBACK)}, "
            f"CPLM LUT cross-entropy {cplm.CPLM_LUT}; "
            f"EXACT_LEVERS={','.join(sorted(EXACT_LEVERS)) or 'none'}", console=True)
     assert cplm.CPLM_LUT, "[kernels] the CPLM LUT cross-entropy kernel is not active"
