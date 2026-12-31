@@ -82,6 +82,7 @@ from track_1_short.portable.data import (
 )
 from track_1_short.portable.grads import GradAccumulator
 from track_1_short.portable.kernel_checks import check_moe_kernels
+from track_1_short.portable import superpose
 from track_1_short.portable.memory import MemoryReport, gib
 from track_1_short.portable.sampled import PortableSampledSoftmax
 from track_1_short.portable.tables import LocalNgramTable, LocalTables, LocalValueEmbeds
@@ -128,26 +129,44 @@ class Trainer:
         do_adam = tm.is_adam_step(step)
         windows, windows_bwd = layer_windows(tm.get_forward_args(), True, um.num_layers)
         stage, _ = tm.schedule.lookup(step)
-        n = microbatch_count(stage.batch_size)
+        # Idea 2 (portable/superpose.py): a token-superposition phase step runs on bags of the slice's tokens.
+        phase = superpose.in_phase(step)
+        n = superpose.phase_microbatch_count(slices[0].inputs.numel()) if phase else microbatch_count(stage.batch_size)
         loss_sum = torch.zeros((), dtype=torch.float32, device=self.device)
         for rank_slice in slices:
-            # The record's candidate set(s) of this rank on this step, from its own slice (portable/sampled.py).
-            self.sampled.build_rank(step, rank_slice.rank, rank_slice.targets.numpy(), n)
-            for m, batch in enumerate(rank_slice.microbatches(n, self.staging)):
+            if phase:
+                # No candidate set (the phase loss is the full-vocabulary bag loss); the stratified counts still
+                # see the targets.
+                self.sampled.observe_only(step, rank_slice.rank, rank_slice.targets.numpy())
+                batches = superpose.phase_microbatches(rank_slice, n, self.staging, self.device)
+            else:
+                # The record's candidate set(s) of this rank on this step, from its own slice (portable/sampled.py).
+                self.sampled.build_rank(step, rank_slice.rank, rank_slice.targets.numpy(), n)
+                batches = [(batch, None) for batch in rank_slice.microbatches(n, self.staging)]
+            for m, (batch, sp) in enumerate(batches):
                 tokens = batch.inputs.numel()
-                masks, live = build_layer_masks(batch.cum_seqlens, tokens, windows, windows_bwd, ATTN_LAYERS,
-                                                PAIRED_HEAD_LAYERS)
-                # After the last fp8 refresh (end of the previous step), so the gathered rows are current.
-                sampled_loss = self.sampled.microbatch(step, m, n, um.lm_head_f8_col)
-                sink = self.ngram.grad_sink(tokens)
+                if sp is None:
+                    masks, live = build_layer_masks(batch.cum_seqlens, tokens, windows, windows_bwd, ATTN_LAYERS,
+                                                    PAIRED_HEAD_LAYERS)
+                    # After the last fp8 refresh (end of the previous step), so the gathered rows are current.
+                    sampled_loss = self.sampled.microbatch(step, m, n, um.lm_head_f8_col)
+                else:
+                    masks, live = build_layer_masks(sp.seqlens, sp.num_bags, windows, windows_bwd, ATTN_LAYERS,
+                                                    PAIRED_HEAD_LAYERS)
+                    sampled_loss = None
+                sink = self.ngram.grad_sink(tokens) if sp is None or sp.extras else None
                 loss = model(batch.inputs, batch.targets, batch.cum_seqlens, batch.ngram_ids,
                              tm.get_forward_args(sampled_loss), ngram_sink=sink,
-                             value_embed_grad=self.value_embeds.grad_accum, window_masks=masks).sum()
+                             value_embed_grad=self.value_embeds.grad_accum, window_masks=masks, superpose=sp).sum()
                 for window in live:
                     window.enter_backward()  # the record's narrower attention backward windows
                 loss.backward()
-                self.ngram.accumulate_grad(batch.ngram_ids, sink.grad, um.ngram_sign_pool, um.ng_norm_map[batch.inputs])
-                sink.grad = None
+                if sink is not None:
+                    self.ngram.accumulate_grad(batch.ngram_ids, sink.grad, um.ngram_sign_pool,
+                                               um.ng_norm_map[batch.inputs])
+                    sink.grad = None
+                else:
+                    self.ngram.skip_grad()
                 self.grads.collect()
                 loss_sum += loss.detach()
         self.grads.release(do_adam)
@@ -191,6 +210,9 @@ def main():
            f"{total_steps}/{schedule.total_steps}{' (PREFLIGHT)' if PREFLIGHT else ''}", console=True)
     print0(f"[config] paired-head reach by stage (tokens): {PAIRED_REACH_STAGES}; stage boundaries {schedule.boundaries}",
            console=True)
+    if superpose.ENABLED:
+        assert superpose.END <= schedule.boundaries[1][0], "the token-superposition phase must end within stage 0"
+        print0(superpose.describe(), console=True)
     events = [s for s in range(schedule.total_steps) if is_update_step(s)]
     print0(f"MULTIRATE run (PR #464 cadence): sparse table updates every 2 steps, every 4 from step "
            f"{NGRAM_ADAM_PERIOD4_START}, every 8 from step {NGRAM_ADAM_PERIOD8_START}; {len(events)} events, "
@@ -282,7 +304,9 @@ def main():
     transition_steps = sorted(set(training_manager.get_transition_steps()) | set(sampled.count_change_steps()))
     split_step = schedule.split_step
     warmup_steps = sorted({0, 1} | {s + o for s in transition_steps for o in (-2, -1, 0, 1) if s + o >= 2}
-                          | {split_step + o for o in (1, 2, 3) if split_step + o < schedule.total_steps})
+                          | {split_step + o for o in (1, 2, 3) if split_step + o < schedule.total_steps}
+                          # idea 2: both sides of the end of the token-superposition phase
+                          | ({superpose.END + o for o in (-2, -1, 0, 1)} if superpose.ENABLED else set()))
     sampled.assert_warmup_covers(warmup_steps)
     print0(f"Warmup steps {warmup_steps}, {rtx.WARMUP_RANKS} rank slice(s) each", console=True)
     # During warmup the tables update on every Adam step (as the record's warmup does), so their update
@@ -294,7 +318,8 @@ def main():
         training_manager.advance_schedule(step)
         training_manager.optimizer.monitor.step = step
         stage, _ = schedule.lookup(step)
-        slices = warmup_loader.next_step(stage.batch_size, stage.train_max_seq_len)[:rtx.WARMUP_RANKS]
+        slices = warmup_loader.next_step(*superpose.step_read_size(step, stage.batch_size,
+                                                                   stage.train_max_seq_len))[:rtx.WARMUP_RANKS]
         trainer.train_step(step, slices, warmup_tables)
         if position == 0:
             memory.mark("after_first_warmup_step")
@@ -435,7 +460,7 @@ def main():
 
             training_manager.optimizer.monitor.step = step
             stage, _ = schedule.lookup(step)
-            slices = loader.next_step(stage.batch_size, stage.train_max_seq_len)
+            slices = loader.next_step(*superpose.step_read_size(step, stage.batch_size, stage.train_max_seq_len))
             loss_window += trainer.train_step(step, slices, tables)
             tokens_window += stage.batch_size
             if full_run:

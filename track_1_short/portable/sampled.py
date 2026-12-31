@@ -102,6 +102,13 @@ class PortableSampledSoftmax:
         if self.stratified is not None:
             self.stratified[rank].observe(targets)
 
+    def observe_only(self, step: int, rank: int, targets: np.ndarray):
+        """A token-superposition phase step (portable/superpose.py) builds no candidate set, but the stratified
+        builders still count its targets, as build_rank does on every sampled step."""
+        self.built = None
+        if self.counts[step] and self.stratified is not None:
+            self.stratified[rank].observe(targets)
+
     @torch.no_grad()
     def microbatch(self, step: int, m: int, num_microbatches: int, lm_head_f8_col: Tensor):
         """Microbatch m's loss inputs (uploaded, rows gathered from the current fp8 cache); None on full-softmax steps."""

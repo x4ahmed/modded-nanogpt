@@ -37,6 +37,7 @@ from track_1_short.perf.kernels.qkv_rope import compute_ssmax_log_n
 from track_1_short.perf.kernels.value_embed import value_embed_lookup
 from track_1_short.perf.residual_fusion import rms_norm_with_head, scale, scale_add
 from track_1_short.portable import config as portable_config
+from track_1_short.portable.superpose import bag_loss, bag_mean
 from track_1_short.sampled_softmax import SampledLoss
 
 # Layer topology (11 layers). Depth cut from record #360 (ANVIL2), one layer deeper: layers 7 and 9 are
@@ -629,7 +630,7 @@ class GPT(MoEMixin, nn.Module):
 
     def forward(self, input_seq: Tensor, target_seq: Tensor, seqlens: Tensor, bigram_input_seq: Tensor,
                 schedule_cfg: ForwardScheduleConfig, ngram_sink: Tensor | None = None,
-                value_embed_grad: Tensor | None = None, window_masks: list | None = None):
+                value_embed_grad: Tensor | None = None, window_masks: list | None = None, superpose=None):
         """Per-token loss for one packed varlen batch (B=1, documents separated by `seqlens`).
 
         bigram_input_seq: [2T] int32 slots in `ngram_cache` of each token's bigram (first T) and
@@ -655,6 +656,13 @@ class GPT(MoEMixin, nn.Module):
             the last layer and the post-loop mix use MUDD dense connections over cached layer outputs
         """
         assert input_seq.ndim == 1
+        # Token superposition (PORTABLE idea 2, portable/superpose.py): the lookups run on the raw tokens, are averaged
+        # over bags of s, and everything after them runs on the bag sequence, with the bag loss at the end.
+        sp = superpose
+        if sp is not None:
+            assert self.training and portable_config.PORTABLE, "token superposition is a training-time port mode"
+            seqlens = sp.seqlens
+        n_pos = input_seq.size(0) if sp is None else sp.num_bags
 
         # ---- Schedule and layer topology ----
         mtp_weights, train_max_seq_len = schedule_cfg.mtp_weights, schedule_cfg.train_max_seq_len
@@ -676,7 +684,7 @@ class GPT(MoEMixin, nn.Module):
         ssmax_s_by_layer = [None] * self.num_layers
         for layer, s_row in zip(ATTN_LAYERS, self.ssmax_scale.unbind(0)):
             ssmax_s_by_layer[layer] = s_row
-        log_n_short, log_n_short_paired, log_n_long = compute_ssmax_log_n(seqlens, input_seq.size(0), self._ssmax_cap)
+        log_n_short, log_n_short_paired, log_n_long = compute_ssmax_log_n(seqlens, n_pos, self._ssmax_cap)
         resid_lambdas_attn = self.resid_lambdas[:, 0].bfloat16().unbind(0)
         resid_lambdas_mlp  = self.resid_lambdas[:, 1].bfloat16().unbind(0)
         post_lambdas_attn = self.post_lambdas[:, 0].bfloat16().unbind(0)
@@ -699,6 +707,8 @@ class GPT(MoEMixin, nn.Module):
 
         # ---- Embeddings and input preparation ----
         x = self.embed(input_seq) # embed is synced from lm_head during tied phase by optimizer
+        if sp is not None:
+            x = bag_mean(x, sp.bag)
 
         # Hashed n-gram embedding: each token's bigram row and trigram row, each times its own +-1 sign
         # row, summed. The sign trick compresses several n-grams into a shared row (details in
@@ -706,8 +716,13 @@ class GPT(MoEMixin, nn.Module):
         #   rows = ngram_cache[slots] + ngram_sink    # the sink is exact zeros: it only catches the gradient
         #   x0_bigram = rows[:T] * sign_pool[bigram_sign] + rows[T:] * sign_pool[trigram_sign]
         # computed by one opaque kernel so x0_bigram is materialised once (perf/kernels/ngram_embed.py).
-        x0_bigram = ngram_embedding(self.ngram_cache, bigram_input_seq, self.ngram_sign_pool,
-                                    self.ng_norm_map[input_seq], ngram_sink)[None]        # (1, seq, ngram_dim)
+        if sp is not None and not sp.extras:
+            x0_bigram = torch.zeros(1, n_pos, self.ngram_dim, dtype=self.ngram_cache.dtype, device=x.device)
+        else:
+            x0_bigram = ngram_embedding(self.ngram_cache, bigram_input_seq, self.ngram_sign_pool,
+                                        self.ng_norm_map[input_seq], ngram_sink)[None]    # (1, seq, ngram_dim)
+            if sp is not None:
+                x0_bigram = bag_mean(x0_bigram, sp.bag, dim=1)
 
         # Value embeddings - always computed (not precomputed)
         # Shifted .01 ... 234 structure on token value embeddings by @photomz
@@ -715,7 +730,12 @@ class GPT(MoEMixin, nn.Module):
         #   ve_planes = self.value_embeds.view(len(VALUE_EMBED_LAYERS), self.vocab_size, -1)[:, input_seq]
         # whose backward would build a dense table-sized gradient every step; the lookup's backward adds
         # the rows' gradient into value_embed_grad instead (perf/kernels/value_embed.py).
-        ve_planes = value_embed_lookup(self.value_embeds, input_seq, len(VALUE_EMBED_LAYERS), value_embed_grad)
+        if sp is not None and not sp.extras:
+            ve_planes = [self.value_embeds.new_zeros(n_pos, self.value_embeds.size(-1)) for _ in VALUE_EMBED_LAYERS]
+        else:
+            ve_planes = value_embed_lookup(self.value_embeds, input_seq, len(VALUE_EMBED_LAYERS), value_embed_grad)
+            if sp is not None:
+                ve_planes = [bag_mean(plane, sp.bag) for plane in ve_planes]
         ve = [None] * self.num_layers
         for layer, plane in zip(VALUE_EMBED_LAYERS, ve_planes):
             ve[layer] = plane
@@ -895,8 +915,13 @@ class GPT(MoEMixin, nn.Module):
                 mixed = mixed + (mu[k] + deltas[..., k, :]).unsqueeze(-1) * grouped(src)
             x = mixed.flatten(-2)
 
-        loss_per_token = self._loss(norm(x), input_seq, target_seq, seqlens, mtp_weights, prefix_weight,
-                                    schedule_cfg.sampled_loss)
+        if sp is not None:
+            # The paper's next-bag multi-hot CE on the main head; #461's MTP, prefix and copy losses are off.
+            xn = norm(x)
+            loss_per_token = bag_loss(xn.view(-1, xn.size(-1)), self.lm_head.weight, sp.targets, COPY_TOKEN_ID)
+        else:
+            loss_per_token = self._loss(norm(x), input_seq, target_seq, seqlens, mtp_weights, prefix_weight,
+                                        schedule_cfg.sampled_loss)
         if self.training:
             # The caller sums the per-token losses, so adding the load-balancing loss to every token weighs it like
             # MOE_AUX times itself next to the mean cross-entropy. Training only: validation is pure CE.

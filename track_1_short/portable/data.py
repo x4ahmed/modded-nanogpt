@@ -109,7 +109,8 @@ class RankSliceLoader:
         except StopIteration:
             return None
 
-    def next_step(self, batch_size: int, max_seq_len: int) -> list[RankSlice]:
+    def next_step(self, batch_size: int, max_seq_len: int, seq_cap: int = VIRTUAL_SEQ_CAP) -> list[RankSlice]:
+        """seq_cap: the attention-segment cap (the record's VIRTUAL_SEQ_CAP; token superposition scales it)."""
         assert batch_size % VIRTUAL_WORLD == 0
         num_tokens_local = batch_size // VIRTUAL_WORLD
         while True:
@@ -125,8 +126,8 @@ class RankSliceLoader:
         slices = []
         for rank in range(VIRTUAL_WORLD):
             inputs, targets, cum_lengths = pack_documents(tokens, starts[rank], ends[rank])
-            if max_seq_len > VIRTUAL_SEQ_CAP:
-                cum_lengths = split_attention_segments(cum_lengths, VIRTUAL_SEQ_CAP)
+            if max_seq_len > seq_cap:
+                cum_lengths = split_attention_segments(cum_lengths, seq_cap)
             assert inputs.numel() == num_tokens_local and int(cum_lengths[-1]) == num_tokens_local
             slices.append(RankSlice(rank, inputs, targets.to(torch.int64), cum_lengths.to(torch.int64),
                                     ngram_row_ids(inputs.to(torch.int32))))
