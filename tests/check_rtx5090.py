@@ -58,6 +58,12 @@ def configure(args):
     # measures ~4 GiB of block-splitting slack that the training run (run_rtx.sh) does not have.
     os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
     # polar-switch, as run_rtx.sh finds it: the record's /opt/polar-switch, else ~/opt/polar-switch (the cluster).
+    # Idea knobs to check (--env RTX_X=v): set after the cleanup above, which would drop them from the shell.
+    for item in args.env or ():
+        key, sep, value = item.partition("=")
+        if not (sep and key.startswith("RTX_")):
+            raise SystemExit(f"--env takes RTX_NAME=value, got {item!r}")
+        os.environ[key] = value
     home_polar = Path.home() / "opt" / "polar-switch"
     if "POLAR_SWITCH_DIR" not in os.environ and not Path("/opt/polar-switch").is_dir() and home_polar.is_dir():
         os.environ["POLAR_SWITCH_DIR"] = str(home_polar)
@@ -203,6 +209,8 @@ def main():
     parser.add_argument("--seed", type=int, default=999)
     parser.add_argument("--val-seq-len", type=int, choices=(65536, 262144), default=65536,
                         help="Diagnostic validation packing; default 65536, not a frozen baseline.")
+    parser.add_argument("--env", action="append", metavar="RTX_NAME=value",
+                        help="An idea knob for this check (repeatable). RTX_* variables from the shell are dropped.")
     args = parser.parse_args()
     os.chdir(ROOT)
     sys.path.insert(0, str(ROOT))
