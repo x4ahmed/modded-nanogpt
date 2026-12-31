@@ -1,7 +1,7 @@
-"""Results of the one-seed idea screen on the #464 port (tools/run_ideas_464.sh), against pr464_s<seed>.
+"""Results of the one-seed idea pool on the #464 port (tools/run_ideas_464.sh: ideas 2, 1, A), against pr464_s<seed>.
 
     python tools/ideas_464_results.py [--seed 1400] [dirs ...]
-Reads every SCREEN_RESULT line in <dir>/logs/rtx461-*/console.txt; the default dirs are the three worktrees.
+Reads every SCREEN_RESULT line in <dir>/logs/rtx461-*/console.txt; the default dirs are the four worktrees.
 Bars (docs/tst-464.md, docs/qk-damp-461.md): GO at a loss change <= -0.003, kill above -0.002.
 """
 import argparse
@@ -10,7 +10,8 @@ import json
 import os
 
 HOME = os.path.expanduser("~/speed-run")
-DIRS = [f"{HOME}/modded-nanogpt-multirate-461", f"{HOME}/modded-nanogpt-tst-464", f"{HOME}/modded-nanogpt-qk-damp-464"]
+DIRS = [f"{HOME}/modded-nanogpt-multirate-461", f"{HOME}/modded-nanogpt-tst-464", f"{HOME}/modded-nanogpt-qk-damp-464",
+        f"{HOME}/modded-nanogpt-freeze-464"]
 BASE_461 = {1400: 3.299039}  # #461 local baseline seed 1400 (7170b28), for reference
 
 

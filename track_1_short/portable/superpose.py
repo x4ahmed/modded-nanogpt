@@ -42,7 +42,7 @@ Own adaptations (the paper does not cover them; labelled here):
 """
 import math
 import os
-from dataclasses import dataclass
+from typing import NamedTuple
 
 import torch
 from torch import Tensor
@@ -60,17 +60,13 @@ assert EXTRAS in ("mean", "off"), EXTRAS
 BLOCK = 128  # positions per attention block (portable/attention.py) and MoE tile
 
 
-@dataclass
-class SuperposeArgs:
-    """One bag microbatch, for GPT.forward(superpose=...)."""
+class SuperposeArgs(NamedTuple):
+    """One bag microbatch, for GPT.forward(superpose=...) (a NamedTuple: torch.compile traces it as a tuple)."""
     bag: int              # s
     seqlens: Tensor       # int32 cu_seqlens in bag units, padded with num_bags (the mask builder reads it)
     targets: Tensor       # [num_bags, s] int64 next-bag targets, -1 = past the end
     extras: bool          # bag-average the n-gram and value embeddings (False: zeros)
-
-    @property
-    def num_bags(self) -> int:
-        return self.targets.shape[0]
+    # The bag count is targets.size(0): no property here, torch.compile does not trace NamedTuple properties.
 
 
 def in_phase(step: int, enabled: bool = ENABLED, end: int = END) -> bool:

@@ -662,7 +662,7 @@ class GPT(MoEMixin, nn.Module):
         if sp is not None:
             assert self.training and portable_config.PORTABLE, "token superposition is a training-time port mode"
             seqlens = sp.seqlens
-        n_pos = input_seq.size(0) if sp is None else sp.num_bags
+        n_pos = input_seq.size(0) if sp is None else sp.targets.size(0)  # bags
 
         # ---- Schedule and layer topology ----
         mtp_weights, train_max_seq_len = schedule_cfg.mtp_weights, schedule_cfg.train_max_seq_len

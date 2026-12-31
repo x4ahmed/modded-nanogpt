@@ -124,6 +124,34 @@ class BagMathTests(unittest.TestCase):
         self.assertEqual(sp.bag_seqlens(torch.tensor([1, 2, 3, 24]), 24, 4).tolist(), [6])  # tiny docs merge
 
 
+class CompileTests(unittest.TestCase):
+    def test_bag_path_traces_in_one_graph(self):
+        """torch.compile(fullgraph=True) over the bag inputs (NamedTuple), bag_mean and the custom bag loss."""
+        import torch._dynamo
+        torch._dynamo.reset()
+        g = torch.Generator().manual_seed(5)
+        T, D, V, bag = 64, 8, 50304, 4
+        emb = torch.randn(V, D, generator=g, requires_grad=True)
+        w = (torch.randn(D, V, generator=g) * 0.3).requires_grad_()
+        tokens = torch.randint(0, 50257, (T,), generator=g)
+        args = sp.SuperposeArgs(bag, torch.tensor([0, T // bag], dtype=torch.int32),
+                                sp.bag_targets(torch.randint(0, 50257, (T,), generator=g), bag), True)
+
+        def f(tokens, s):
+            x = sp.bag_mean(emb[tokens], s.bag)
+            return sp.bag_loss(x, w, s.targets, COPY_TOKEN_ID, chunk=5).sum() * s.targets.size(0)
+
+        ref = f(tokens, args)
+        ref.backward()
+        ge, gw = emb.grad.clone(), w.grad.clone()
+        emb.grad = w.grad = None
+        out = torch.compile(f, fullgraph=True, backend="aot_eager")(tokens, args)
+        out.backward()
+        torch.testing.assert_close(out, ref)
+        torch.testing.assert_close(emb.grad, ge)
+        torch.testing.assert_close(w.grad, gw)
+
+
 class SizeTests(unittest.TestCase):
     def test_microbatches_by_budget_and_bag(self):
         # data budget: the record's 16384-token stage-0 slice
@@ -168,7 +196,7 @@ class PhaseBatchTests(unittest.TestCase):
         batch, args = out[1]
         self.assertEqual(batch.inputs.tolist(), inputs[768:1536].tolist())
         self.assertEqual(batch.ngram_ids.tolist(), list(range(768, 1536)) + list(range(T + 768, T + 1536)))
-        self.assertEqual(args.num_bags, 128)
+        self.assertEqual(args.targets.size(0), 128)
         self.assertFalse(args.extras)
         self.assertTrue(torch.equal(args.targets, sp.bag_targets(targets[768:1536], bag)))
         # raw ends in the second microbatch: 1000 - 768 = 232 -> bag 38; then 768 -> 128
@@ -241,6 +269,9 @@ class WiringTests(unittest.TestCase):
         self.assertIn("self.ngram.skip_grad()", TRAINER)
         self.assertIn("| ({superpose.END + o for o in (-2, -1, 0, 1)} if superpose.ENABLED else set()))", TRAINER)
         self.assertIn("print0(superpose.describe(), console=True)", TRAINER)
+        # the pinned upload buffers cover a phase microbatch's raw tokens (up to 131072 at s = 8, time budget)
+        i = TRAINER.index("staged_tokens = mb_tokens + [superpose.raw_microbatch_tokens(")
+        self.assertLess(i, TRAINER.index("staging = PinnedBatchStaging(max(max(staged_tokens)"))
 
 
 if __name__ == "__main__":

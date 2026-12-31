@@ -151,7 +151,7 @@ class Trainer:
                     # After the last fp8 refresh (end of the previous step), so the gathered rows are current.
                     sampled_loss = self.sampled.microbatch(step, m, n, um.lm_head_f8_col)
                 else:
-                    masks, live = build_layer_masks(sp.seqlens, sp.num_bags, windows, windows_bwd, ATTN_LAYERS,
+                    masks, live = build_layer_masks(sp.seqlens, sp.targets.size(0), windows, windows_bwd, ATTN_LAYERS,
                                                     PAIRED_HEAD_LAYERS)
                     sampled_loss = None
                 sink = self.ngram.grad_sink(tokens) if sp is None or sp.extras else None
@@ -191,8 +191,14 @@ def main():
     assert args.val_tokens % val_seq == 0
     rank_tokens = [s.batch_size // rtx.VIRTUAL_WORLD for s in TRAINING_STAGES]
     mb_tokens = [t // microbatch_count(s.batch_size) for t, s in zip(rank_tokens, TRAINING_STAGES)]
-    staging = PinnedBatchStaging(max(max(mb_tokens), val_seq),
-                                 max(max(map(microbatch_cu_seqlens_rows, mb_tokens)), cu_seqlens_rows(val_seq)), device)
+    if superpose.ENABLED:
+        # Idea 2: a phase microbatch uploads up to s x stage 0's raw tokens (RTX_TST_BUDGET=time).
+        tst_rank = superpose.read_size(TRAINING_STAGES[0].batch_size, TRAINING_STAGES[0].train_max_seq_len)[0] // rtx.VIRTUAL_WORLD
+        staged_tokens = mb_tokens + [superpose.raw_microbatch_tokens(tst_rank, superpose.phase_microbatch_count(tst_rank))]
+    else:
+        staged_tokens = mb_tokens
+    staging = PinnedBatchStaging(max(max(staged_tokens), val_seq),
+                                 max(max(map(microbatch_cu_seqlens_rows, staged_tokens)), cu_seqlens_rows(val_seq)), device)
     schedule = TrainingSchedule(
         TRAINING_STAGES, args.num_scheduled_iterations, args.num_extension_iterations, device=device,
         cooldown_frac=LR_COOLDOWN_FRAC, split_embed_stage=SPLIT_EMBED_STAGE, ws_post_yarn_ext=WS_POST_YARN_EXT,
