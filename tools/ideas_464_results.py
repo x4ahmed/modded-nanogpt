@@ -2,7 +2,7 @@
 
     python tools/ideas_464_results.py [--seed 1400] [dirs ...]
 Reads every SCREEN_RESULT line in <dir>/logs/rtx461-*/console.txt; the default dirs are the four worktrees.
-Bars (docs/tst-464.md, docs/qk-damp-461.md): GO at a loss change <= -0.003, kill above -0.002.
+Bars: GO by loss at <= -0.003; GO by speed at <= +0.001 and >= 1% faster; borderline gets a 2nd seed.
 """
 import argparse
 import glob
@@ -41,7 +41,14 @@ def main():
     for r in sorted(others, key=lambda r: r["nll"]):
         d = r["nll"] - base["nll"]
         t = 100 * (r["ms"] - base["ms"]) / base["ms"]
-        verdict = "loss GO: check time" if d <= -0.003 else ("kill" if d > -0.002 else "borderline")
+        if d <= -0.003:
+            verdict = "GO by loss: 5 seeds (check time)"
+        elif d <= 0.001 and t <= -1.0:
+            verdict = "GO by speed: 5 seeds"       # same loss, >= 1% faster (idea A, idea 2 same-tokens)
+        elif d <= -0.002 or (d <= 0.003 and t <= -1.0):
+            verdict = "borderline: 2nd seed"
+        else:
+            verdict = "kill"
         print(f"{r['label']:28s} {r['nll']:9.6f} {d:+10.6f} {r['ms'] / 1000:8.1f} {t:+7.2f}%  {verdict}")
     print(f"{len(others)} runs. Time is one run each, same session: drift up to ~15 s.")
 
