@@ -58,7 +58,8 @@ from track_1_short.exact_levers import LEVERS as EXACT_LEVERS, MLP_GRAD_IN_PLACE
 from track_1_short.model.gpt import ATTN_LAYERS, GPT, PAIRED_HEAD_LAYERS, layer_windows
 from track_1_short.model.moe import MOE_EXPERTS, MOE_HIDDEN, MOE_TOPK
 from track_1_short.model.prefix_prediction import build_prefix_table_bucket
-from track_1_short.ngram_table import NGRAM_DIM, NGRAM_VOCAB_SIZE, is_update_step
+from track_1_short.ngram_table import (NGRAM_ADAM_PERIOD4_START, NGRAM_ADAM_PERIOD8_START, NGRAM_DIM, NGRAM_VOCAB_SIZE,
+                                      is_update_step)
 from track_1_short.optim.anvil import anvil_bank_update
 from track_1_short.perf.kernels import cplm, mlp_g3, moe_mlp, sampled_head
 from track_1_short.perf.kernels.cross_entropy import (
@@ -190,6 +191,10 @@ def main():
            f"{total_steps}/{schedule.total_steps}{' (PREFLIGHT)' if PREFLIGHT else ''}", console=True)
     print0(f"[config] paired-head reach by stage (tokens): {PAIRED_REACH_STAGES}; stage boundaries {schedule.boundaries}",
            console=True)
+    events = [s for s in range(schedule.total_steps) if is_update_step(s)]
+    print0(f"MULTIRATE run (PR #464 cadence): sparse table updates every 2 steps, every 4 from step "
+           f"{NGRAM_ADAM_PERIOD4_START}, every 8 from step {NGRAM_ADAM_PERIOD8_START}; {len(events)} events, "
+           f"last at step {events[-1]}", console=True)
     flush_log()
 
     ########################################
