@@ -55,7 +55,7 @@ from track_1_short.config import (
 from track_1_short.data import cu_seqlens_rows
 from track_1_short.distributed import setup_distributed
 from track_1_short.exact_levers import LEVERS as EXACT_LEVERS, MLP_GRAD_IN_PLACE
-from track_1_short.model.gpt import ATTN_LAYERS, GPT, PAIRED_HEAD_LAYERS, layer_windows
+from track_1_short.model.gpt import ATTN_BANK_ORDER, ATTN_LAYERS, GPT, PAIRED_HEAD_LAYERS, layer_windows
 from track_1_short.model.moe import MOE_EXPERTS, MOE_HIDDEN, MOE_TOPK
 from track_1_short.model.prefix_prediction import build_prefix_table_bucket
 from track_1_short.ngram_table import NGRAM_DIM, NGRAM_VOCAB_SIZE, is_update_step
@@ -81,6 +81,7 @@ from track_1_short.portable.data import (
 )
 from track_1_short.portable.grads import GradAccumulator
 from track_1_short.portable.kernel_checks import check_moe_kernels
+from track_1_short.portable import qk_damp
 from track_1_short.portable.memory import MemoryReport, gib
 from track_1_short.portable.sampled import PortableSampledSoftmax
 from track_1_short.portable.tables import LocalNgramTable, LocalTables, LocalValueEmbeds
@@ -119,6 +120,7 @@ class Trainer:
         self.grads = grads
         self.staging = staging
         self.device = device
+        self.qk_damp = None  # idea 1 (portable/qk_damp.py), RTX_QK_DAMP=1
 
     def train_step(self, step: int, slices, tables: LocalTables) -> torch.Tensor:
         """One optimizer step over the given rank slices (all 8 on the clock); returns the summed training loss
@@ -150,6 +152,8 @@ class Trainer:
                 self.grads.collect()
                 loss_sum += loss.detach()
         self.grads.release(do_adam)
+        if self.qk_damp is not None:
+            self.qk_damp.apply(step)  # qk_bank's per-matrix lr multipliers for this step
         deferred = tm.step_optimizers(step, tables, frozenset())
         assert not deferred
         # The record refreshes the fp8 weight caches right before the next forward (deferred_gathers.py); with nothing
@@ -261,6 +265,9 @@ def main():
         inplace_grads[uncompiled.mlp_bank] = uncompiled.mlp_bank_grad
     grads = GradAccumulator(optimizer.param_cfgs, inplace_grads)
     trainer = Trainer(model, uncompiled, training_manager, sampled, ngram, value_embeds, grads, staging, device)
+    if qk_damp.ENABLED:
+        trainer.qk_damp = qk_damp.QKDamp(training_manager, ATTN_BANK_ORDER, MODEL_KW["num_heads"], schedule.total_steps)
+        print0(trainer.qk_damp.describe(), console=True)
     memory.mark("after_optimizer_construction")
     memory.component("n-gram table + gradient + Adam state", ngram.nbytes)
     memory.component("fp32 gradient accumulators", grads.nbytes)
