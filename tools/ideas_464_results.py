@@ -1,0 +1,49 @@
+"""Results of the one-seed idea screen on the #464 port (tools/run_ideas_464.sh), against pr464_s<seed>.
+
+    python tools/ideas_464_results.py [--seed 1400] [dirs ...]
+Reads every SCREEN_RESULT line in <dir>/logs/rtx461-*/console.txt; the default dirs are the three worktrees.
+Bars (docs/tst-464.md, docs/qk-damp-461.md): GO at a loss change <= -0.003, kill above -0.002.
+"""
+import argparse
+import glob
+import json
+import os
+
+HOME = os.path.expanduser("~/speed-run")
+DIRS = [f"{HOME}/modded-nanogpt-multirate-461", f"{HOME}/modded-nanogpt-tst-464", f"{HOME}/modded-nanogpt-qk-damp-464"]
+BASE_461 = {1400: 3.299039}  # #461 local baseline seed 1400 (7170b28), for reference
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--seed", type=int, default=1400)
+    ap.add_argument("dirs", nargs="*", default=DIRS)
+    args = ap.parse_args()
+    rows = {}
+    for d in args.dirs:
+        for path in sorted(glob.glob(os.path.join(d, "logs", "rtx461-*", "console.txt"))):
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if line.startswith("SCREEN_RESULT "):
+                        r = json.loads(line[len("SCREEN_RESULT "):])
+                        if r["seed"] == args.seed:
+                            rows[r["label"]] = r  # a rerun replaces an earlier one (files sort by time stamp)
+    base = rows.get(f"pr464_s{args.seed}")
+    if base is None:
+        print(f"no pr464_s{args.seed} result yet; found: {sorted(rows)}")
+        return
+    print(f"baseline pr464_s{args.seed}: loss {base['nll']:.6f}, {base['ms'] / 1000:.1f} s"
+          + (f"  (#461 port s{args.seed}: {BASE_461[args.seed]:.6f}, "
+             f"#464 change {base['nll'] - BASE_461[args.seed]:+.6f})" if args.seed in BASE_461 else ""))
+    print(f"{'run':28s} {'loss':>9s} {'change':>10s} {'time s':>8s} {'time %':>8s}  verdict")
+    others = [r for k, r in rows.items() if k != base["label"] and not k.startswith(("pr464", "base"))]
+    for r in sorted(others, key=lambda r: r["nll"]):
+        d = r["nll"] - base["nll"]
+        t = 100 * (r["ms"] - base["ms"]) / base["ms"]
+        verdict = "loss GO: check time" if d <= -0.003 else ("kill" if d > -0.002 else "borderline")
+        print(f"{r['label']:28s} {r['nll']:9.6f} {d:+10.6f} {r['ms'] / 1000:8.1f} {t:+7.2f}%  {verdict}")
+    print(f"{len(others)} runs. Time is one run each, same session: drift up to ~15 s.")
+
+
+if __name__ == "__main__":
+    main()
