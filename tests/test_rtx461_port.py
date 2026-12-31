@@ -615,7 +615,7 @@ class LauncherTests(unittest.TestCase):
             hook = root / "hook.sh"
             hook.write_text('git() { echo abc1234; }\n'
                             'torchrun() { echo "FAKE settings=$SCREEN_SETTINGS out=$TRACK1_OUTPUT_DIR '
-                            'iters=$NUM_SCHEDULED_ITERATIONS polar=$POLAR_MODE"; return "${TEST_TRAIN_EXIT:-0}"; }\n',
+                            'iters=$NUM_SCHEDULED_ITERATIONS polar=$POLAR_MODE dir=${POLAR_SWITCH_DIR:-unset}"; return "${TEST_TRAIN_EXIT:-0}"; }\n',
                             encoding="utf-8")
             env = {k: v for k, v in os.environ.items() if not k.startswith(("RTX_", "SCREEN_", "TRACK1_"))}
             env.update(BASH_ENV=hook.as_posix(), TRAIN_SEED="500")
@@ -638,6 +638,20 @@ class LauncherTests(unittest.TestCase):
         self.assertIn('settings=[{"name": "idea1_s1400", "seed": 1400, "gains": [0.25, 1]},'
                       '{"name": "idea1_s1401", "seed": 1401, "gains": [0.25, 1]}]', result.stdout)
         self.assertIn("rtx461-idea1-", result.stdout)
+
+    def test_polar_switch_is_found_in_home_opt(self):
+        """5090 smoke failure 2026-12-31: No module named 'polar_switch' (the cluster has it at ~/opt/polar-switch,
+        the record's image at /opt/polar-switch)."""
+        with tempfile.TemporaryDirectory() as home:
+            (Path(home) / "opt" / "polar-switch").mkdir(parents=True)
+            result, _ = self.launch(HOME=home)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            if not Path("/opt/polar-switch").is_dir():
+                self.assertIn(f"{Path(home).name}/opt/polar-switch\n", result.stdout)  # Git Bash spells HOME as /tmp/...
+            result, _ = self.launch(HOME=home, POLAR_SWITCH_DIR="/x/ps")
+            self.assertIn("dir=/x/ps", result.stdout)
+        src = module_source("track_1_short/perf/kernels/ozl_polar.py")
+        self.assertIn('polar_dir = os.environ.get("POLAR_SWITCH_DIR", "/opt/polar-switch")', src)
 
     def test_training_failure_is_the_exit_code(self):
         result, _ = self.launch(TEST_TRAIN_EXIT="7")

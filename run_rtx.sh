@@ -10,6 +10,10 @@
 # current trial. Results: one SCREEN_RESULT line and <output>/<name>.json per trial.
 set -euo pipefail
 cd "$(dirname "$0")"
+# polar-switch (PS3_64 polar for moe_bank): the record's image has it at /opt/polar-switch, the cluster at ~/opt.
+if [ -z "${POLAR_SWITCH_DIR:-}" ] && [ ! -d /opt/polar-switch ] && [ -d "$HOME/opt/polar-switch" ]; then
+    export POLAR_SWITCH_DIR="$HOME/opt/polar-switch"
+fi
 export PORTABLE=1
 export TRAIN_SEED="${TRAIN_SEED:-500}"
 export NUM_SCHEDULED_ITERATIONS="${NUM_SCHEDULED_ITERATIONS:-1455}"

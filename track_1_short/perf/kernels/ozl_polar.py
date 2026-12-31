@@ -11,6 +11,7 @@ Implements:
 """
 from __future__ import annotations
 
+import os
 import sys
 import torch
 import triton
@@ -29,8 +30,10 @@ def _ensure_quack():
     global _QUACK_READY, _PS3_55, _PS3_64, _gemm_symmetric, _gemm_symmetric_fused_out, _gemm, _gemm_add
     if _QUACK_READY:
         return
-    if "/opt/polar-switch" not in sys.path:
-        sys.path.insert(0, "/opt/polar-switch")
+    # The record's image has polar-switch at /opt/polar-switch; the port's cluster has it elsewhere (POLAR_SWITCH_DIR).
+    polar_dir = os.environ.get("POLAR_SWITCH_DIR", "/opt/polar-switch")
+    if polar_dir not in sys.path:
+        sys.path.insert(0, polar_dir)
     from polar_switch.coefficients import PS3_55, PS3_64
     from polar_switch.gemm_symmetric_fused import gemm_symmetric_fused_out
     from quack.gemm_interface import gemm, gemm_add, gemm_symmetric

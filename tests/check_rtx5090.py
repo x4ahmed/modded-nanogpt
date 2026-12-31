@@ -57,6 +57,10 @@ def configure(args):
     # the trainer, so it sets it here (callers import torch only after configure). Without it the gate
     # measures ~4 GiB of block-splitting slack that the training run (run_rtx.sh) does not have.
     os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+    # polar-switch, as run_rtx.sh finds it: the record's /opt/polar-switch, else ~/opt/polar-switch (the cluster).
+    home_polar = Path.home() / "opt" / "polar-switch"
+    if "POLAR_SWITCH_DIR" not in os.environ and not Path("/opt/polar-switch").is_dir() and home_polar.is_dir():
+        os.environ["POLAR_SWITCH_DIR"] = str(home_polar)
 
 
 def run_check(args):
