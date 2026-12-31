@@ -31,22 +31,10 @@ shapes and routers, Canon, product memory, n-gram table init from counts, snapsh
 and window sweeps, ProRes warmup, value gate, context-demand / SSMax, LR pulses, dropping layer-0 attention, MoD.
 
 ## Plan
-1. Idea 1 on the #422 port: time-varying per-matrix Q/K learning rate (ANVIL already has per_matrix_lr_mul),
+1. Idea 1 on the #461 port (user 2026-12-30; local baseline 3.298960 +/- 0.001049, 5 seeds): time-varying per-matrix Q/K learning rate (ANVIL already has per_matrix_lr_mul),
    seed 999 pair; go to seeds 1000-1003 at < -2 mnat; H100 only if 5 seeds give <= -3.2 mnat at ~0 time.
    Open choices for the user (the paper is a 270M AdamW model): which layers are "upper" (8, 10 or 5, 8, 10),
    the factor (0.25), a fixed release at ~4% of steps instead of the paper's diagnostic trigger.
 2. Idea 2 only after the user decides whether reading s x more tokens in stage 0 is within rule 1 (no data
    pipeline changes); if yes, a port prototype on stage 0 with s=4, r=stage 0.
 3. Idea 3 only as an add-on measurement (no training runs).
-</content>
-</invoke>
-<invoke name="Bash">
-<parameter name="command">R="/c/Users/Ahmed/Desktop/HHU REPOs/speed-run/modded-nanogpt"; C:/Users/Ahmed/anaconda3/python.exe - <<'EOF'
-p = r"C:\Users\Ahmed\Desktop\HHU REPOs\speed-run\modded-nanogpt\AGENTS.md"
-s = open(p, "rb").read().decode("utf-8")
-old = "Third screen 2026-12-27 in docs/phase5.md:"
-assert s.count(old) == 1
-s = s.replace(old, "IDEAS ON #461 SCREEN 2026-12-30 (user: no H100 until a clear 5090 go; PR needs >= 0.3 s) in docs/ideas-461.md: 1 mnat buys ~93 ms on #461 (0.3 s = ~3.2 mnat free); first pick upper-layer Q/K early lr damping (2605.10504), then token superposition in stage 0 (2605.06546, rules check first); nothing built. " + old)
-open(p, "wb").write(s.encode("utf-8"))
-EOF
-wc -l "$R/AGENTS.md"; git -C "$R" add AGENTS.md docs/ideas-461.md && git -C "$R" commit -q -m "Ideas on #461: step-time map, ranked screen, plan" && git -C "$R" push -q origin HEAD 2>&1 | tail -1; git -C "$R" log --oneline -1
