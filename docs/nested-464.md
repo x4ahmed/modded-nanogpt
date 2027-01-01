@@ -196,6 +196,13 @@ True, none after the warmup, so failed checks explain neither the run-to-run noi
 time. Not visible in the logs: the silent fallback to the default kernel when cuBLAS's algorithm list for a call
 lacks the tuned one (unchecked).
 
+Late-stage split variants, skipped (user, 2027-01-01): the late stage (1254-1474) at 12,288 with 8,192 exact +
+4,096 tail or 10,240 + 2,048, and 8,192 + 2,048 at 10,240, were proposed and not built. In this project the tail,
+not the exact part, is the lever: vocab-prune's wider exact part (same 2,048 tail) was no better; #403's +1.23 mnat
+on #414 went away upstream when the tail tripled to 6,144 at the same exact part; here the 3x longer tail halved
+nested's cost. The late exact part is already at its floor (each chunk's own targets), and 10,240 would save only
+about 1.4 s per run (3.2 ms per 1,000 columns per step, from the profile).
+
 ## Commands (RTX 5090)
 
 Setup once (login node); later updates: `git -C ~/speed-run/modded-nanogpt-nested-464 pull --ff-only`.
