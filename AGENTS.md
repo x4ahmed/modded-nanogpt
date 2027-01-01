@@ -8,7 +8,7 @@
   seed, GPU allocation, environment, data and validation settings. Compare loss AND time only within
   that pair (tools/run_pair.py). Historical results alone are never the control.
 - Start with seed 999; expand to paired seeds 1000-1003 only if loss beats its paired baseline by > 0.002.
-- Never SSH/scp to the cluster. The user executes cluster commands and shares output.
+- Never SSH/scp to the cluster. The user executes cluster commands and shares output. Before giving any command, fully review the diff, the GPU-only paths and the command itself (user 2027-01-01).
 - CPU checks are not GPU validation. No speed/quality claim without full-run evidence.
 - Whether to continue or close an idea is the user's decision; report results, do not declare stops.
 - Update this file after every change/result/decision. Replace stale text; keep under 100 lines.
