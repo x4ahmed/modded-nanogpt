@@ -121,8 +121,25 @@ Time against the control by segment (s); steps 0-874 and 1275-end run the same c
   also slower before it.
 - `tests/check_rtx5090.py` with `TORCH_LOGS=graph_breaks`, knob off and `--nested --nested-width 12288`: both pass,
   0 graph breaks, so the nested loss compiles fully. No recompile-limit warnings in the pool logs.
-- Open: where the column saving goes (kernel time or CPU-side gaps). A kernel profile of a nested step against a
-  control step would separate the two.
+- Open: where the column saving goes (kernel time or CPU-side gaps): the profile below (user, 2027-01-01) measures it.
+
+## Profile (control against 8,192; `RTX_PROFILE_STEPS`, built 2027-01-01, not yet run)
+
+`track_1_short/portable/nested_profile.py`, wired into `train_gpt_rtx.py` (off unless `RTX_PROFILE_STEPS=a:b`,
+which needs `RTX_MAX_STEPS >= 2b - a`). `tools/profile_nested_464.sh` runs the control, then the 8,192 arm, each to
+step 1032 at seed 1400 with `RTX_PROFILE_STEPS=1000:1016`, and prints `tools/profile_nested_464.py`'s table. Both
+windows are 16 consecutive steps of the timed loop, after the warmup, with all 8 virtual ranks, inside the nested
+block, one stage and one attention window (checked at start-up):
+
+- steps 1000-1015, no profiler: host time of candidate construction (`build_rank`), upload (`sampled.microbatch`:
+  its copies block until the GPU catches up), the forward and backward calls and the rest; GPU time (CUDA events)
+  of upload + row gather, forward and backward.
+- steps 1016-1031, `torch.profiler` with CPU ops and shapes: GPU busy time; the output GEMMs by shape (logits,
+  dX, sampled dW, all through `nanogpt::selected_lt`); the dW op as a whole; the weighted CE kernel; the row
+  gather; host time blocked in CUDA syncs (under the profiler's overhead).
+- GPU idle (the GPU waiting on the CPU) = the clean window's wall time − the profiled window's busy time.
+- Each measure is ms per step (16 microbatches); the table also checks 16 calls per step for each lm_head part.
+  Per run: `logs/profile-nested464-<UTC>/<arm>/profile-prof-<arm>_s1400.json`, and `compare.txt`.
 
 ## Commands (RTX 5090)
 
@@ -149,3 +166,9 @@ grep -h "^PAIR_COMPLETE" logs/pool-nested464.console.txt
 
 Each finished seed also writes `logs/pairs/nested464-<UTC>-<pid>/seed-<seed>.json`. Ctrl-C stops the pool; finished
 seeds stay.
+
+Profile (about 15 min per arm; waits for any running training on the node):
+
+```bash
+bash tools/profile_nested_464.sh 2>&1 | tee logs/profile-nested464.console.txt
+```

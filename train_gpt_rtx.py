@@ -74,6 +74,7 @@ from track_1_short.perf.kernels.sampled_cross_entropy import SAMPLED_CE_KERNELS,
 from track_1_short.perf.pinned_batches import PinnedBatchStaging
 from track_1_short.portable import config as rtx
 from track_1_short.portable import nested
+from track_1_short.portable.nested_profile import NestedProfile
 from track_1_short.portable.attention import build_layer_masks, check_truncated_backward
 from track_1_short.portable.data import (
     RankSliceLoader,
@@ -121,11 +122,12 @@ class Trainer:
         self.grads = grads
         self.staging = staging
         self.device = device
+        self.profile = NestedProfile.disabled()  # RTX_PROFILE_STEPS sets a real one for a trial's timed loop
 
     def train_step(self, step: int, slices, tables: LocalTables) -> torch.Tensor:
         """One optimizer step over the given rank slices (all 8 on the clock); returns the summed training loss
         (device). `tables` decides whether this step is an update event of the n-gram table and value_embeds."""
-        tm, model, um = self.training_manager, self.model, self.uncompiled
+        tm, model, um, prof = self.training_manager, self.model, self.uncompiled, self.profile
         do_adam = tm.is_adam_step(step)
         windows, windows_bwd = layer_windows(tm.get_forward_args(), True, um.num_layers)
         stage, _ = tm.schedule.lookup(step)
@@ -133,20 +135,24 @@ class Trainer:
         loss_sum = torch.zeros((), dtype=torch.float32, device=self.device)
         for rank_slice in slices:
             # The record's candidate set(s) of this rank on this step, from its own slice (portable/sampled.py).
-            self.sampled.build_rank(step, rank_slice.rank, rank_slice.targets.numpy(), n)
+            with prof.phase("build"):
+                self.sampled.build_rank(step, rank_slice.rank, rank_slice.targets.numpy(), n)
             for m, batch in enumerate(rank_slice.microbatches(n, self.staging)):
                 tokens = batch.inputs.numel()
                 masks, live = build_layer_masks(batch.cum_seqlens, tokens, windows, windows_bwd, ATTN_LAYERS,
                                                 PAIRED_HEAD_LAYERS)
                 # After the last fp8 refresh (end of the previous step), so the gathered rows are current.
-                sampled_loss = self.sampled.microbatch(step, m, n, um.lm_head_f8_col)
+                with prof.phase("upload"):
+                    sampled_loss = self.sampled.microbatch(step, m, n, um.lm_head_f8_col)
                 sink = self.ngram.grad_sink(tokens)
-                loss = model(batch.inputs, batch.targets, batch.cum_seqlens, batch.ngram_ids,
-                             tm.get_forward_args(sampled_loss), ngram_sink=sink,
-                             value_embed_grad=self.value_embeds.grad_accum, window_masks=masks).sum()
+                with prof.phase("forward"):
+                    loss = model(batch.inputs, batch.targets, batch.cum_seqlens, batch.ngram_ids,
+                                 tm.get_forward_args(sampled_loss), ngram_sink=sink,
+                                 value_embed_grad=self.value_embeds.grad_accum, window_masks=masks).sum()
                 for window in live:
                     window.enter_backward()  # the record's narrower attention backward windows
-                loss.backward()
+                with prof.phase("backward"):
+                    loss.backward()
                 self.ngram.accumulate_grad(batch.ngram_ids, sink.grad, um.ngram_sign_pool, um.ng_norm_map[batch.inputs])
                 sink.grad = None
                 self.grads.collect()
@@ -229,6 +235,8 @@ def main():
            f"EXACT_LEVERS={','.join(sorted(EXACT_LEVERS)) or 'none'}", console=True)
     assert cplm.CPLM_LUT, "[kernels] the CPLM LUT cross-entropy kernel is not active"
     sampled = PortableSampledSoftmax(schedule, model.vocab_size, model.lm_head.in_features, max(rank_tokens), device)
+    NestedProfile(rtx.PROFILE_STEPS, rtx.MAX_STEPS, None, print0, {}, counts=sampled.counts,
+                  schedule=schedule)  # a bad RTX_PROFILE_STEPS fails here, before the warmup
     print0(f"sampled softmax: P by step change {[(s, sampled.counts[s]) for s in [0, *sampled.count_change_steps()]]}; "
            f"stratified steps {min(sampled.stratified_steps, default=None)}-{max(sampled.stratified_steps, default=None)}",
            console=True)
@@ -380,6 +388,10 @@ def main():
         ########################################
         loader = RankSliceLoader(args.train_files)
         tables = LocalTables(ngram, value_embeds, is_update_step)
+        trainer.profile = NestedProfile(
+            rtx.PROFILE_STEPS, rtx.MAX_STEPS, study / f"profile-{rates['name']}.json", print0,
+            dict(label=rates["name"], seed=run_seed, nested=rtx.NESTED, width=nested.WIDTH if rtx.NESTED else None),
+            counts=sampled.counts, schedule=schedule)
         canon_mask_builder = BackgroundCanonicalMask(model.vocab_size, owner=True, print0=print0)
         # The mask's H2D goes out in chunks between the steps after the last intermediate validation (record #404).
         canon_upload_from = max((s for s in range(total_steps) if s % args.val_loss_every == 0),
@@ -399,6 +411,7 @@ def main():
         model.prefix_table.copy_(build_prefix_table_bucket(model.vocab_size, bucket=0, num_buckets=1))
         sampled.set_prefix_table(model.prefix_table.cpu().numpy())
         for step in range(total_steps + 1):
+            trainer.profile.before_step(step)
             last_step = step == total_steps
             training_manager.advance_schedule(step)
             if last_step or (args.val_loss_every > 0 and step % args.val_loss_every == 0):
@@ -463,6 +476,7 @@ def main():
                 loss_window.zero_()
                 tokens_window = 0
 
+        trainer.profile = NestedProfile.disabled()
         gc.enable()
         gc.unfreeze()
         print0(f"final_val_loss={val_loss.item():.6f} training_time_ms={training_time_ms:.0f} "

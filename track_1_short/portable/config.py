@@ -18,6 +18,8 @@ under PORTABLE and default to values sized for one 32 GB RTX 5090:
   RTX_MAX_STEPS          stop after this many optimizer steps (smoke tests); the run then validates.
   RTX_NESTED             1 to subsample the #464 stage 2a/b candidate sets, 0 for the original port.
   RTX_NESTED_WIDTH       with RTX_NESTED=1, the subsets' width: 8192 (default) or 12288 (a 3x longer tail).
+  RTX_PROFILE_STEPS      a:b, a diagnostic profile of steps a .. 2b-a-1 (portable/nested_profile.py); needs
+                         RTX_MAX_STEPS >= 2b-a. Default off.
 """
 import math
 import os
@@ -42,6 +44,7 @@ if NESTED_WIDTH not in (8192, 12288):
     raise ValueError("RTX_NESTED_WIDTH must be 8192 or 12288")
 if "RTX_NESTED_WIDTH" in os.environ and not NESTED:
     raise ValueError("RTX_NESTED_WIDTH needs RTX_NESTED=1")
+PROFILE_STEPS = os.environ.get("RTX_PROFILE_STEPS", "")
 
 assert MAX_MICROBATCH_TOKENS % 2048 == 0, "microbatches are whole 2048-token units"
 assert NGRAM_DIVISOR >= 1 and NGRAM_DIVISOR & (NGRAM_DIVISOR - 1) == 0 and NGRAM_DIVISOR <= 2048
