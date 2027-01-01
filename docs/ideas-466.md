@@ -80,14 +80,24 @@ Idea 1 first: cheapest, not tried by #466, a clean mechanism. Then idea 3. Each 
 layer's per-expert token shares (from the router counts) and the Frobenius norms of the `qk_bank`, `vo_bank`,
 `mlp_bank` and `moe_bank` matrices. If the loads are even, drop 2; if the Q/K norms barely move, drop 3.
 
-## Diagnostic result (2027-01-01, analysis/geo-stats-466 42a6013, seed 1400)
+## Diagnostic result (2027-01-01, analysis/geo-stats-466, seed 1400; corrected after a re-check, f9e87d4)
 
-- Expert-specific geometry: **drop.** Loads stay within 9.3-16.3% of a layer's tokens after step 25 (even is 12.5%);
-  rotation and gradient agreement do not track load (rank correlations within +/-0.12, least-used / most-used 1.00).
-- Q/K angle control: **drop.** Heads rotate alike within each layer (CV 4-5%, max/min 1.1). Q/K norms grow about 6x,
-  almost all before step 800, so radius control would act like a large early Q/K learning-rate increase.
-- Asymmetric radius: up and down radii move together in the experts (0.75 correlated after removing the common
-  trend: the split changes their output-scale variance by at most 3%). In the 4 dense MLPs the residual correlation
-  is 0.23 with more noise in the up projection, where balanced would cut that variance to 0.75x. So the pool can only
-  find a small effect, from the dense layers.
-- The #466 port on seed 1400: 3.297999 at 1,463 steps (830.9 s with the logging on).
+- Expert-specific geometry: **drop.** Loads stay within 9.3-16.3% of a layer's tokens after step 25, and each
+  expert's mean share within 11.9-13.4% (even is 12.5%); rotation (within 2% across experts) and gradient agreement
+  do not track load. Experts as a group are noisier than the dense MLPs (gradient-halves agreement 0.18 against
+  0.46), but that would be a different idea (a group-level expert gain), not this one.
+- Q/K angle control: **open** (the first reading said drop; that was wrong). Its drop rule was "the Q/K norms barely
+  move": they grow about 6x from init, the most of any bank (V/O 3.9x, MLP and expert up projections 3.0-3.2x), 93%
+  of it by step 800, and Q/K's angle per step falls 17x from step 100 to the end against 9-12x elsewhere. Heads,
+  layers, Q and K rotate within a few percent of each other, so only a per-head version is out. Geo's radius damping
+  on qk_bank at g = 0.25 (angle unchanged) would raise Q/K's angle per step about 2.6-3.9x from step 800 on: a large
+  late Q/K learning-rate increase, against a poor record for Q/K learning-rate changes here. Needs a gain choice
+  before building.
+- Asymmetric radius: its stated reason (less output-scale noise) does not hold. Experts' up/down noise is 0.95
+  correlated (the split changes it by at most 1%); the dense MLPs' is 0.28 correlated (balanced 0.81x) but only about
+  0.05% of output scale per step. The arms do move norm growth between up and down in all 88 matrices (balanced: up
+  norms 16-23% smaller, down 32-88% larger at the end; reverse the opposite), an up/down step-size rebalance of roughly
+  15-90% whose sign the run cannot predict. The pool would test that. The smaller balanced-only pool no longer has a
+  reason: it rested on the dense-layer noise.
+- The #466 port on seed 1400: 3.297999 at 1,463 steps against the #464 port's 3.298781 +/- 0.000937 (5 seeds, 1,495
+  steps); 830.9 s with the logging on.
