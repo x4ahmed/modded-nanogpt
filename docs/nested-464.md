@@ -8,9 +8,9 @@ type), `perf/kernels/cplm.py` (one stratified LUT kernel per width; `NestedCPLMC
 (knobs), `train_gpt_rtx.py` (start-up check, proof lines). Built 2027-01-01 without an idea-review doc; reviewed and
 committed the same day; the 12,288 arm added by the user the same day.
 
-Status: smoke passed; pool stopped by the user after 3 of 5 seeds (2027-01-01; seed 1403's partial runs not
-counted). 8,192 costs about 1.2 mnat; the profile caps its saving at the lm_head's 19 ms per step (7 s per run,
-0.9%), and the nested run was slower outside the lm_head.
+The user stopped the pool after three complete seeds on 2027-01-01. Seed 1403 was incomplete.
+At 8,192 columns, mean validation loss rose by 1.17 mnat and the mean time saving was 0.16% (SD 2.10 percentage
+points). The output head took 41% less time under the profiler. The full runs show no reliable speedup.
 
 ## What changes
 
@@ -100,7 +100,7 @@ Cutting steps instead cost +4.3 mnat for −1.85% there (2 seeds), so pruning be
   ±0.51, pr414-stratified ±0.58), same-seed reruns ~1 mnat, paired time SD ~0.2% (vocab-prune ±0.16%), and the
   vocab-prune 681-964 analog above (+1.6 mnat / −1.64%).
 
-## Results (pool 2027-01-01, logs/pairs/nested464-20270101T164641Z-1887323; in progress)
+## Three-seed results (2027-01-01, logs/pairs/nested464-20270101T164641Z-1887323)
 
 | Seed (run order) | nested8192 loss / time | nested12288 loss / time |
 | --- | --- | --- |
@@ -128,7 +128,7 @@ Time against the control by segment (s); steps 0-874 and 1275-end run the same c
   also slower before it.
 - `tests/check_rtx5090.py` with `TORCH_LOGS=graph_breaks`, knob off and `--nested --nested-width 12288`: both pass,
   0 graph breaks, so the nested loss compiles fully. No recompile-limit warnings in the pool logs.
-- Open: where the column saving goes (kernel time or CPU-side gaps): the profile below (user, 2027-01-01) measures it.
+- The profile below tests whether the output head itself got faster.
 
 ## Profile (control against 8,192; `RTX_PROFILE_STEPS`, built 2027-01-01, run 2027-01-01)
 
@@ -144,7 +144,8 @@ block, one stage and one attention window (checked at start-up):
 - steps 1016-1031, `torch.profiler` with CPU ops and shapes: GPU busy time; the output GEMMs by shape (logits,
   dX, sampled dW, all through `nanogpt::selected_lt`); the dW op as a whole; the weighted CE kernel; the row
   gather; host time blocked in CUDA syncs (under the profiler's overhead).
-- GPU idle (the GPU waiting on the CPU) = the clean window's wall time − the profiled window's busy time.
+- Uncovered time is the profiled window's wall time minus the union of recorded device intervals in that window.
+  It can include tracing overhead. These measurements cannot isolate CPU stalls in the clean window.
 - Each measure is ms per step (16 microbatches); the table also checks 16 calls per step for each lm_head part.
   Per run: `logs/profile-nested464-<UTC>/<arm>/profile-prof-<arm>_s1400.json`, and `compare.txt`.
 
@@ -163,19 +164,26 @@ Result (2027-01-01 at 952b872, seed 1400, one run per arm; logs/profile-nested46
 | host: forward / backward call | 214.37 / 277.13 | 236.38 / 299.53 | +22.01 / +22.39 |
 | GPU: forward / backward (events) | 226.58 / 277.17 | 239.67 / 300.76 | +13.09 / +23.59 |
 | step wall time (clean window) | 628.51 | 665.88 | +37.38 |
+| step wall time (profiled window) | 1768.90 | 1825.26 | +56.36 |
+| recorded device activity (profiled window) | 1569.71 | 1609.29 | +39.58 |
+| uncovered time (profiled window) | 199.19 | 215.97 | +16.78 |
 
-- The column cut works on the GPU as designed: the lm_head kernels take 19.4 ms less per step (41%), 16 calls each
-  per step in both arms. Over the 371 nested steps that is 7.2 s per run, about 0.9%: the most the cut can save on
-  the 5090. The lm_head is only 7% of a control step here.
-- Candidate construction costs 4.5 ms more per step (1.7 s per run), as measured on the laptop.
-- Outside the lm_head kernels the nested forward and backward took about 56 ms more GPU time per step (3.5 ms per
-  microbatch), with 22 ms more host time in each call; cause not identified. One 16-step window per arm, so part of
-  it may be node noise (the pool's block segments did not show +14 s per run).
-- Tool fault: the profiled window ran 2.8x slower than the clean one and its "busy" union came out larger than the
-  clean wall time (GPU idle negative), probably because copy events span host delays under the profiler. Ignore the
-  busy, idle and profiled-wall rows.
-- Price: +1.17 mnat is about 0.11 s on #461 (93 ms per mnat, 0.44% of the record), so even the best case (0.9% minus
-  0.2% for the host build) leaves about 0.2%, far from the 0.3 s (1.2%) a PR needs.
+- Each output operation ran 16 times per step in both arms. If the measured 19.35 ms saving carried through
+  unchanged for all 371 affected steps, it would save 7.18 s (about 0.86% of an 835 s run) before overhead.
+  This extrapolation depends on the hardware and the trace.
+- In the clean window, building candidates took an extra 4.45 ms per step. Forward and backward elapsed time
+  also increased. Host and device intervals overlap. Their durations cannot be added to assign a cause.
+- The profiler slowed steps by 2.7–2.8×. Commit `952b872` subtracted busy time from a different window, producing
+  negative idle estimates. Mixing the windows also makes the apparent 56 ms increase outside the head unreliable.
+  The source of the clean-window slowdown remains unresolved.
+- Since `d400f2a`, the comparison script recomputes uncovered time from the two profiled measurements even for
+  old JSON files. It counts the dW GEMM once and compares kernel groups present in both top 30 lists.
+  Use the updated script with the original profile directory to inspect them without another GPU run.
+
+```bash
+p="$HOME/speed-run/modded-nanogpt-nested-464-prof/logs/profile-nested464-20270101T201606Z"
+python tools/profile_nested_464.py "$p/control/profile-prof-control_s1400.json" "$p/nested8192/profile-prof-nested8192_s1400.json"
+```
 
 ## Commands (RTX 5090)
 
