@@ -82,7 +82,7 @@ layer's per-expert token shares (from the router counts) and the Frobenius norms
 
 ## Diagnostic result (2027-01-01, analysis/geo-stats-466, seed 1400; corrected after a re-check, f9e87d4)
 
-- Expert-specific geometry: **drop.** Loads stay within 9.3-16.3% of a layer's tokens after step 25, and each
+- Expert-specific geometry: **drop.** Sampled loads stay within 8.5-16.9% of a layer's tokens after step 25, and each
   expert's mean share within 11.9-13.4% (even is 12.5%); rotation (within 2% across experts) and gradient agreement
   do not track load. Experts as a group are noisier than the dense MLPs (gradient-halves agreement 0.18 against
   0.46), but that would be a different idea (a group-level expert gain), not this one.
@@ -93,11 +93,11 @@ layer's per-expert token shares (from the router counts) and the Frobenius norms
   on qk_bank at g = 0.25 (angle unchanged) would raise Q/K's angle per step about 2.6-3.9x from step 800 on: a large
   late Q/K learning-rate increase, against a poor record for Q/K learning-rate changes here. Needs a gain choice
   before building.
-- Asymmetric radius: its stated reason (less output-scale noise) does not hold. Experts' up/down noise is 0.95
-  correlated (the split changes it by at most 1%); the dense MLPs' is 0.28 correlated (balanced 0.81x) but only about
-  0.05% of output scale per step. The arms do move norm growth between up and down in all 88 matrices (balanced: up
-  norms 16-23% smaller, down 32-88% larger at the end; reverse the opposite), an up/down step-size rebalance of roughly
-  15-90% whose sign the run cannot predict. The pool would test that. The smaller balanced-only pool no longer has a
-  reason: it rested on the dense-layer noise.
+- **Asymmetric radius.** The updated summary on `analysis/geo-stats-466` at `eaa3438` separates dense layers
+  and experts. At fixed #466 proposals, balanced gives 0.71× and reverse 1.42× the variance of consecutive
+  differences in the radial contribution to log output scale for layer 10. The other three dense layers and the
+  expert group are all within 5% of baseline. Layer 10 accounts for 69% of summed dense variance. Balanced stays
+  at 0.75× when excluding its five largest absolute baseline swings. These 25-step samples cannot isolate gradient
+  noise. The next useful evidence is matched validation loss with a fresh control and both splits.
 - The #466 port on seed 1400: 3.297999 at 1,463 steps against the #464 port's 3.298781 +/- 0.000937 (5 seeds, 1,495
   steps); 830.9 s with the logging on.
