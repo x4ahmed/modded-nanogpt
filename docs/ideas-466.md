@@ -51,3 +51,31 @@ so about 3 pairs show a 1 mnat change and 5-8 pairs a 0.5 mnat change. At #466's
 ## Pick
 
 Idea 1 first: cheapest, not tried by #466, a clean mechanism. Then idea 3. Each builds alone on the #466 port.
+
+## Review of three follow-ups (2027-01-01)
+
+1. **Asymmetric radius control** (radial gain moved from the up to the down projection, 2 up + down = 0.75): built as
+   `experiment/geo-radius-466` 1ac200b, balanced and reverse arms, smoke running. See docs/geo-radius-466.md there.
+
+2. **Expert-specific geometry** (each expert's update sized by how many tokens it saw). The premise holds in the code:
+   top-1 routing with a Switch balancing loss of weight 0.01, dropless, and moe.py's own note that an expert which
+   sees one or two tokens still gets a full-size update (its rank-1 gradient normalizes to sigma_max = 1/margin; the
+   1.1 margin exists for that case). After the polar step an expert's update no longer depends on its token count, so
+   Geo rotates rarely used experts as far as busy ones, on noisier gradients. Nothing published does this that I
+   found: the closest are Muon's per-matrix update scaling (Moonlight, arXiv 2502.16982), a report that Muon keeps
+   expert loads balanced (ICML 2026, "Depth scaling and Muon enable balanced expert usage in MoE training"), and in
+   this record #423's hit-scaled sparse Adam for the n-gram tables, the same principle applied to sparse rows.
+   Unknown: how uneven the loads are in this model. If every expert stays near 1/8 of its layer's tokens, scaling
+   does almost nothing. Build cost if it pays: the second Geo kernel reads one angle scale per matrix instead of four
+   per bank, computed on the GPU from the router's per-step counts (no sync). First step: measure the loads.
+
+3. **Q/K angle control** (extend #466 to `qk_bank`). Q and K are normalized per head (qk_norm_rope_forward), so their
+   weights are scale-free: scaling the rotation angle equals changing Q/K's learning rate, and the radius only sets
+   how that effective rate drifts as the norm changes. Q/K learning-rate changes have a poor record here:
+   experiment/qk-damp-461 (early damping of upper-layer Q/K) gave +0.56 / +0.04 mnat on 2 seeds, no gain, and was
+   skipped on #464; Phase 1's Q/K whitening was noise. #466 already raises every ANVIL rate by 1.15 then 1.075. The
+   only new part is radius control, which matters only if the Q/K norms drift a lot. First step: measure that drift.
+
+**Cheapest next step for 2 and 3: one diagnostic run** of the #466 control that logs, every 25 steps, each MoE
+layer's per-expert token shares (from the router counts) and the Frobenius norms of the `qk_bank`, `vo_bank`,
+`mlp_bank` and `moe_bank` matrices. If the loads are even, drop 2; if the Q/K norms barely move, drop 3.
