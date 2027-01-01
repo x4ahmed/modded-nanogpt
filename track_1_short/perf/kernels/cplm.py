@@ -48,6 +48,7 @@ from track_1_short.perf.kernels.cross_entropy import (
     _ce_lut_minb,
 )
 from track_1_short.perf.kernels.sampled_cross_entropy import sampled_densify, sampled_densify2
+from track_1_short.portable import canon_copy
 from track_1_short.sampled_softmax import ChunkedSampledLoss
 from track_1_short.stratified_softmax import WIDTH as STRATIFIED_WIDTH
 
@@ -1023,6 +1024,133 @@ def _continuation(X, Y, START, FREQ, WEIGHT):
     tl.store(WEIGHT + i, 0.5 * k * k * tl.sqrt(k))
 
 
+# ---------------------------------------------------------------------------------------------
+# PORTABLE canonical copy mass (portable/canon_copy.py, RTX_CANON_COPY=1): the pointer's and the continuation's mass on
+# tokens the canonical mask drops, at the final validation only.
+
+@triton.jit
+def _copy_drop_kernel(Q, K, S0, DOC, TOK, TGT, DSTART, MASK, V8, P_OUT, D_OUT, N, L, LB, scale,
+                      D: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr):
+    # _copy_fwd_kernel with one shift (the validation pointer), plus a second accumulator: the attention mass on sources
+    # whose token is dropped after the query's own token (MASK row TOK[i], bit TOK[j]). P_OUT repeats p_copy (a check).
+    m0 = tl.program_id(0) * BM
+    offs_m = m0 + tl.arange(0, BM)
+    offs_d = tl.arange(0, D)
+    q = tl.load(Q + offs_m[:, None] * D + offs_d[None, :])
+    s0 = tl.load(S0 + offs_m)
+    doc_q = tl.load(DOC + offs_m)
+    tok_q = tl.load(TOK + offs_m).to(tl.int64)
+    tgt = tl.load(TGT + offs_m)
+    band_lo = (m0 // L) * L - L
+    lo = tl.maximum(tl.maximum(tl.load(DSTART + m0), band_lo), m0 - LB)
+    lo = (tl.maximum(lo, 0) // BN) * BN
+    m_i = s0
+    l_i = tl.full([BM], 1.0, tl.float32)
+    acc = tl.zeros([BM], tl.float32)
+    acc_d = tl.zeros([BM], tl.float32)
+    for n0 in range(lo, m0 + BM, BN):
+        offs_n = n0 + tl.arange(0, BN)
+        k = tl.load(K + offs_n[:, None] * D + offs_d[None, :])
+        s = tl.dot(q, tl.trans(k)) * scale
+        doc_k = tl.load(DOC + offs_n)
+        valid = (offs_n[None, :] < offs_m[:, None]) & (doc_k[None, :] == doc_q[:, None]) & (offs_n[None, :] >= band_lo) \
+            & (offs_m[:, None] - offs_n[None, :] <= LB)
+        s = tl.where(valid, s, float('-inf'))
+        m_new = tl.maximum(m_i, tl.max(s, axis=1))
+        alpha = tl.exp(m_i - m_new)
+        p = tl.exp(s - m_new[:, None])
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        acc = acc * alpha
+        acc_d = acc_d * alpha
+        tok = tl.load(TOK + offs_n)
+        acc += tl.sum(tl.where(tok[None, :] == tgt[:, None], p, 0.0), axis=1)
+        byte = tl.load(MASK + tok_q[:, None] * V8 + (tok[None, :] >> 3)).to(tl.int32)
+        dropped = ((byte >> (tok[None, :] & 7)) & 1) != 0
+        acc_d += tl.sum(tl.where(dropped, p, 0.0), axis=1)
+        m_i = m_new
+    tl.store(P_OUT + offs_m, acc / l_i)
+    tl.store(D_OUT + offs_m, acc_d / l_i)
+
+
+@torch.library.custom_op("nanogpt::cplm_copy_drop", mutates_args=())
+def cplm_copy_drop(q: Tensor, k: Tensor, s0: Tensor, doc: Tensor, tok: Tensor, tgt: Tensor, dstart: Tensor,
+                   mask: Tensor, L: int, LB: int) -> tuple[Tensor, Tensor]:
+    N, D = q.shape
+    BM, BN, nw, ns = _copy_tiles(D, L, is_dk=False)
+    assert N % L == 0 and L % BM == 0 and L % BN == 0 and D in (64, 128, 256)
+    assert mask.dtype == torch.uint8 and mask.is_contiguous() and mask.dim() == 2
+    P = torch.empty(N, dtype=torch.float32, device=q.device)
+    Dm = torch.empty_like(P)
+    _copy_drop_kernel[(N // BM,)](q.contiguous(), k.contiguous(), s0.contiguous(), doc.contiguous(), tok.contiguous(),
+                                  tgt.contiguous(), dstart.contiguous(), mask, mask.size(1), P, Dm, N, L, LB, D ** -0.5,
+                                  D=D, BM=BM, BN=BN, num_warps=nw, num_stages=ns)
+    return P, Dm
+
+
+@cplm_copy_drop.register_fake
+def _(q, k, s0, doc, tok, tgt, dstart, mask, L, LB):
+    N = q.shape[0]
+    return q.new_empty(N, dtype=torch.float32), q.new_empty(N, dtype=torch.float32)
+
+
+def copy_drop_mass(q, k, k_sink, input_seq, target_seq, seqlens, L, mask):
+    """copy_sink_probs' pointer (same documents, band, sink) -> (p_copy again, the mass on dropped tokens)."""
+    N, d = q.shape
+    dev = input_seq.device
+    cu = seqlens.long().clamp(max=N)
+    j = torch.searchsorted(cu, torch.arange(N, device=dev), right=True)
+    cu_ext = torch.cat([cu.new_zeros(1), cu, cu.new_full((1,), N)])
+    doc, dstart = j.to(torch.int32), cu_ext[j].to(torch.int32)
+    s0 = (q.float() @ k_sink.float()) * d ** -0.5
+    return torch.ops.nanogpt.cplm_copy_drop(q, k, s0, doc, input_seq.to(torch.int32), target_seq.to(torch.int32),
+                                            dstart, mask, L, N)
+
+
+@triton.jit
+def _continuation_drop(X, Y, START, MASK, V8, FREQ, WEIGHT, DROP):
+    # _continuation, plus the share of the tied continuations that the mask drops after X[i].
+    i = tl.program_id(0)
+    start = tl.load(START + i)
+    x_i = tl.load(X + i).to(tl.int64)
+    best, count, hits, drops = 0, 0, 0, 0
+    for base in range(start + 1, i, 256):
+        j = base + tl.arange(0, 256)
+        match = j < i
+        length = tl.full((256,), 0, tl.int32)
+        for d in tl.static_range(16):
+            prev = tl.load(X + j - d - 1, match & (j > start + d), other=-1)
+            match = match & (prev == tl.load(X + i - d, i >= start + d, other=-2))
+            length += match.to(tl.int32)
+        depth = tl.maximum(best, tl.max(length, 0))
+        keep = (length == depth) & (depth > 0)
+        token = tl.load(X + j, keep, other=-1)
+        safe = tl.where(keep, token, 0)
+        byte = tl.load(MASK + x_i * V8 + (safe >> 3), keep, other=0).to(tl.int32)
+        dropped = keep & (((byte >> (safe & 7)) & 1) != 0)
+        count = tl.where(depth > best, 0, count) + tl.sum(keep.to(tl.int32), 0)
+        hits = tl.where(depth > best, 0, hits) + tl.sum((token == tl.load(Y + i)).to(tl.int32), 0)
+        drops = tl.where(depth > best, 0, drops) + tl.sum(dropped.to(tl.int32), 0)
+        best = depth
+    tl.store(FREQ + i, hits / tl.maximum(count, 1))
+    tl.store(DROP + i, drops / tl.maximum(count, 1))
+    k = best * (1.0 / 16)
+    tl.store(WEIGHT + i, 0.5 * k * k * tl.sqrt(k))
+
+
+@torch.library.custom_op("nanogpt::cplm_continuation_drop", mutates_args=())
+def cplm_continuation_drop(x: Tensor, y: Tensor, start: Tensor, mask: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    N = x.numel()
+    freq, weight, drop = (torch.empty(N, dtype=torch.float32, device=x.device) for _ in range(3))
+    _continuation_drop[(N,)](x.contiguous(), y.contiguous(), start.contiguous(), mask, mask.size(1), freq, weight, drop)
+    return freq, weight, drop
+
+
+@cplm_continuation_drop.register_fake
+def _(x, y, start, mask):
+    N = x.numel()
+    return tuple(x.new_empty(N, dtype=torch.float32) for _ in range(3))
+
+
 def cplm_loss(m, x, input_seq, target_seq, seqlens, mtp_weights, prefix_weight, sampled_loss, slab_rows):
     """Per-token loss with the next-token CE replaced by the copy-sink mixture.
 
@@ -1062,8 +1190,13 @@ def cplm_loss(m, x, input_seq, target_seq, seqlens, mtp_weights, prefix_weight, 
             m._lm_head_f8_col, m._lm_head_f8_row, m.lm_head.x_s, m.lm_head.w_s, m.lm_head.grad_s,
             p_copy, a_sink, m.copy_col_full)
     # Validation, over slab_rows-row slabs.
-    freq, weight = torch.empty_like(p_copy), torch.empty_like(p_copy)
-    _continuation[(xf.size(0),)](input_seq.contiguous(), target_seq.contiguous(), dstart, freq, weight)
+    if canon_copy.ENABLED:
+        # PORTABLE canonical copy mass: the same continuation (and pointer) plus their mass on dropped tokens.
+        freq, weight, d_cont = torch.ops.nanogpt.cplm_continuation_drop(input_seq, target_seq, dstart, m.canon_mask)
+        p_check, d_ptr = copy_drop_mass(q, k, m.copy_k_sink, input_seq, target_seq, seqlens, block, m.canon_mask)
+    else:
+        freq, weight = torch.empty_like(p_copy), torch.empty_like(p_copy)
+        _continuation[(xf.size(0),)](input_seq.contiguous(), target_seq.contiguous(), dstart, freq, weight)
     rows = xf.shape[0]
     parts = []
     shifts = torch.arange(8, dtype=torch.uint8, device=xf.device)
@@ -1088,7 +1221,21 @@ def cplm_loss(m, x, input_seq, target_seq, seqlens, mtp_weights, prefix_weight, 
         p = (1.0 - w) * p_t * (1.0 - alpha * (1.0 - asink)) + copy_mass
         nll = -torch.log(p.clamp_min(1e-30))   # exact fp32 NLL: p is normalized, so only floor it (+1e-9 per class would sum to 1 + 5e-5)
         lm_nll = -torch.log(p_t + 1e-30)
+        if canon_copy.ENABLED:
+            # The LM's mass on dropped tokens over the real vocabulary (~e^-60 each), then the renormalized target.
+            d_lm = torch.exp(logits.masked_fill(~dropped, float("-inf")).logsumexp(-1) - lse) / (1.0 - alpha).clamp_min(1e-6)
+            t_drop = dropped.gather(1, target_seq[lo:hi, None])[:, 0]
+            p_new, lost_lm, lost_ptr, lost_cont = canon_copy.renormalized(
+                p_t, alpha, asink, pc, freq[lo:hi], w, d_lm, d_ptr[lo:hi], d_cont[lo:hi], t_drop)
+            nll_new = -torch.log(p_new.clamp_min(1e-30))
+            lost = lost_lm + lost_ptr + lost_cont
+            m.canon_copy_diag.add_(torch.stack([
+                torch.ones_like(nll).sum().double(), nll.double().sum(), nll_new.double().sum(),
+                (nll.double() - nll_new.double()).sum(), lost.double().sum(), lost_lm.double().sum(),
+                lost_ptr.double().sum(), lost_cont.double().sum(), t_drop.double().sum(), (lost > 0).double().sum(),
+                torch.zeros((), dtype=torch.float64, device=nll.device)]))
+            m.canon_copy_diag[-1] = torch.maximum(m.canon_copy_diag[-1], (p_check[lo:hi] - pc).abs().max().double())
         m.cplm_diag.add_(torch.stack([torch.ones_like(nll).sum(), nll.sum(), lm_nll.sum(), alpha.sum(),
                                       asink.sum(), (copy_mass / p.clamp_min(1e-9)).sum()]))
-        parts.append(nll)
+        parts.append(nll_new if canon_copy.ENABLED else nll)
     return torch.cat(parts) if len(parts) > 1 else parts[0]

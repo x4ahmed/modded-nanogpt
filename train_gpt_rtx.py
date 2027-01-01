@@ -72,6 +72,7 @@ from track_1_short.perf.kernels.mlp import mlp_block_n, prime_stage_cache
 from track_1_short.perf.kernels.moe_mlp import prime_grouped_stage_cache
 from track_1_short.perf.kernels.sampled_cross_entropy import SAMPLED_CE_KERNELS, SAMPLED_CE_LUT_KERNELS
 from track_1_short.perf.pinned_batches import PinnedBatchStaging
+from track_1_short.portable import canon_copy
 from track_1_short.portable import config as rtx
 from track_1_short.portable.attention import build_layer_masks, check_truncated_backward
 from track_1_short.portable.data import (
@@ -195,6 +196,8 @@ def main():
     print0(f"MULTIRATE run (PR #464 cadence): sparse table updates every 2 steps, every 4 from step "
            f"{NGRAM_ADAM_PERIOD4_START}, every 8 from step {NGRAM_ADAM_PERIOD8_START}; {len(events)} events, "
            f"last at step {events[-1]}", console=True)
+    if canon_copy.ENABLED:
+        print0(canon_copy.describe(), console=True)
     flush_log()
 
     ########################################
@@ -410,6 +413,8 @@ def main():
                 val_windows = layer_windows(cfg, False, uncompiled.num_layers)
                 val_loss = torch.zeros((), dtype=torch.float32, device=device)
                 uncompiled.cplm_diag.zero_()
+                if canon_copy.ENABLED:
+                    uncompiled.canon_copy_diag.zero_()
                 with torch.no_grad():
                     for batch in val_batches:
                         masks, _ = build_layer_masks(batch.cum_seqlens, val_seq, *val_windows, ATTN_LAYERS,
@@ -425,6 +430,15 @@ def main():
                 print0(f"step:{step} cplm_diag nll:{diag[1]/n_tokens:.4f} lm_nll:{diag[2]/n_tokens:.4f} "
                        f"alpha:{diag[3]/n_tokens:.4f} a_sink:{diag[4]/n_tokens:.4f} copy_share:{diag[5]/n_tokens:.4f}",
                        console=True)
+                if canon_copy.ENABLED:
+                    # Only the final validation has a canonical mask: every earlier line reads lost=0, gain=0.
+                    cd = dict(zip(canon_copy.DIAG_FIELDS, uncompiled.canon_copy_diag.tolist()))
+                    n = max(cd["tokens"], 1.0)
+                    print0(f"step:{step} CANON_COPY_DIAG tokens={cd['tokens']:.0f} nll_base={cd['nll_base'] / n:.7f} "
+                           f"nll_new={cd['nll_new'] / n:.7f} gain_mnat={1000 * cd['gain'] / n:.4f} "
+                           f"lost_mean={cd['lost'] / n:.3e} lost_lm={cd['lost_lm'] / n:.3e} lost_ptr={cd['lost_ptr'] / n:.3e} "
+                           f"lost_cont={cd['lost_cont'] / n:.3e} rows_with_loss={cd['rows_with_loss'] / n:.4f} "
+                           f"dropped_targets={cd['dropped_targets']:.0f} ptr_check={cd['ptr_check']:.2e}", console=True)
                 flush_log()
                 gc.collect()
                 model.train()
