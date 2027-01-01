@@ -40,7 +40,7 @@ def configure(args):
             del os.environ[key]
     # run.sh's environment (the record's defaults), then the port's.
     os.environ.update(
-        NUM_SCHEDULED_ITERATIONS="1455", THREE_MAP_BANKS="vo_bank,mlp_bank,qk_bank,moe_bank", TAPER_BATCH_UNITS="20",
+        NUM_SCHEDULED_ITERATIONS="1423", THREE_MAP_BANKS="vo_bank,mlp_bank,qk_bank,moe_bank", TAPER_BATCH_UNITS="20",
         MLP_TANGENT_GAIN="0", PR416_PARALLEL_RANK="256", PR416_PARALLEL_RELU="1", PR416_FACTOR_LR="0.35",
         SPEC_LARGE="1", SPEC_SMALL="1", FILTER_POWER="1024", FILTER_BANKS="vo_bank", SPECTRUM_SOURCE="momentum",
         POLAR_MODE="ps3_64_moe", MOE_MARGIN_OVERRIDE="1.0", SCREEN_SERIES="rtx461-check")

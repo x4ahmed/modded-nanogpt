@@ -88,7 +88,9 @@ def _finish(
 def finish(bank, proposal):
     count, rows, dim = proposal.shape
     experts = 8 if bank.label == "moe_bank" else 1
-    assert (count, rows, dim) == ((10, 1024, 512) if experts == 8 else (1, 2048, 512))
+    # The record's 8-GPU shard (10 or 1 matrices), or the whole bank in the one-process port (80 or 8).
+    assert (rows, dim) == ((1024, 512) if experts == 8 else (2048, 512))
+    assert count in ((10, 80) if experts == 8 else (1, 8)), count
     n = rows * dim // BLOCK
     args = (proposal, bank.p_slice.view(torch.uint16), bank.mantissa, bank.scratch)
     assert all(t.is_contiguous() for t in (*args, bank.geo))

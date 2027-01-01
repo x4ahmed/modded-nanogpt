@@ -27,6 +27,19 @@ VALUE_EMBED_WD_MUL_PERIOD8 = 10.0
 VALUE_EMBED_LR_SCALE_PERIOD8 = 2.0 ** 0.5
 
 
+def geo_schedule(step: int, total_steps: int) -> tuple[tuple[float, float, float, float], float]:
+    """#466's Geo gains [reader radial, reader angular, writer radial, writer angular] and ANVIL LR gain at step.
+
+    Geo runs only on the feed-forward banks; the zero-initialized output (writer) projections take the plain
+    proposal for steps 0-63 to establish their scale before they rotate."""
+    gains = (0.25, 0.7)
+    matrix_lr_gain = 1.15
+    if step >= round(0.61 * total_steps):
+        gains = (0.25, 0.625)
+        matrix_lr_gain = 1.075
+    return gains + ((1., 1.) if step < 64 else gains), matrix_lr_gain
+
+
 def value_embed_betas_and_wd_mul(step: int) -> tuple[tuple[float, float], float, float]:
     if step >= NGRAM_ADAM_PERIOD8_START:
         return (VALUE_EMBED_BETAS[0] ** 4, VALUE_EMBED_BETAS[1] ** 4), VALUE_EMBED_WD_MUL_PERIOD8, VALUE_EMBED_LR_SCALE_PERIOD8
@@ -245,14 +258,8 @@ class TrainingManager():
     def step_optimizers(self, step: int, row_prefetch: RowPrefetch,
                         deferred_labels: frozenset[str]) -> dict[str, torch.futures.Future]:
         """The optimizer step; returns the gathers of `deferred_labels` it left in flight."""
-        # Apply Geo only to the feed-forward banks. Let the zero-initialized
-        # output projections establish their scale before rotating them.
-        gains = (0.25, 0.7)
-        matrix_lr_gain = 1.15
-        if step >= round(0.61 * self.schedule.total_steps):
-            gains = (0.25, 0.625)
-            matrix_lr_gain = 1.075
-        self.optimizer.geo_gains = gains + ((1., 1.) if step < 64 else gains)
+        # Geo on the feed-forward banks (#466; geo_schedule above, the same values as #466's inline code).
+        self.optimizer.geo_gains, matrix_lr_gain = geo_schedule(step, self.schedule.total_steps)
         step_lr = self.schedule.get_lr(step) * self.global_lr_gain
         rail_beta = get_rail_beta(step, self.schedule.total_steps)
         # Before the engage step ANVIL reads the fast rail alone, on the scheduled beta.

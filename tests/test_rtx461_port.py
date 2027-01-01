@@ -664,7 +664,7 @@ class LauncherTests(unittest.TestCase):
         result, consoles = self.launch()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('settings=[{"name": "base_s500", "seed": 500, "gains": [0.25, 1]}]', result.stdout)
-        self.assertIn("iters=1455 polar=ps3_64_moe", result.stdout)
+        self.assertIn("iters=1423 polar=ps3_64_moe", result.stdout)  # #466: 1,423 scheduled
         self.assertEqual(len(consoles), 1)
 
     def test_seeds_become_trials_after_one_warmup(self):

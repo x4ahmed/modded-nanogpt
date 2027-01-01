@@ -16,7 +16,7 @@ if [ -z "${POLAR_SWITCH_DIR:-}" ] && [ ! -d /opt/polar-switch ] && [ -d "$HOME/o
 fi
 export PORTABLE=1
 export TRAIN_SEED="${TRAIN_SEED:-500}"
-export NUM_SCHEDULED_ITERATIONS="${NUM_SCHEDULED_ITERATIONS:-1455}"
+export NUM_SCHEDULED_ITERATIONS="${NUM_SCHEDULED_ITERATIONS:-1423}"
 export THREE_MAP_BANKS="${THREE_MAP_BANKS:-vo_bank,mlp_bank,qk_bank,moe_bank}"
 export TAPER_BATCH_UNITS="${TAPER_BATCH_UNITS:-20}"
 export MLP_TANGENT_GAIN="${MLP_TANGENT_GAIN:-0}"

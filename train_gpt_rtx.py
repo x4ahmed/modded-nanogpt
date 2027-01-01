@@ -88,7 +88,7 @@ from track_1_short.portable.tables import LocalNgramTable, LocalTables, LocalVal
 from track_1_short.sampled_softmax import ALL_CANDIDATE_COUNTS
 from track_1_short.schedule import TrainingSchedule
 from track_1_short.tail_average import TailAverages
-from track_1_short.training import TrainingManager
+from track_1_short.training import TrainingManager, geo_schedule
 
 dynamo.config.recompile_limit = 64
 PRINT_EVERY = 25
@@ -258,6 +258,11 @@ def main():
 
     model = torch.compile(model, dynamic=False, fullgraph=True)
     training_manager = TrainingManager(model, schedule, bank_update=anvil_bank_update, moe_publish=publish_moe)
+    switch = round(0.61 * schedule.total_steps)
+    (g0, lr0), (g64, _), (g_late, lr_late) = (geo_schedule(s, schedule.total_steps) for s in (0, 64, switch))
+    print0(f"GEO run (#466) gains [reader r, reader a, writer r, writer a] step 0 {list(g0)} step 64 {list(g64)} "
+           f"step {switch} {list(g_late)}; anvil lr x{lr0} -> x{lr_late} at step {switch}; steps {schedule.total_steps}",
+           console=True)
     optimizer = training_manager.optimizer
     value_embeds = LocalValueEmbeds(uncompiled.value_embeds, optimizer, device)
     # The experts' backward (and, with EXACT_LEVERS=bankinplace, the dense MLPs') writes the bank's gradient in place.
