@@ -48,6 +48,7 @@ from track_1_short.perf.kernels.cross_entropy import (
     _ce_lut_minb,
 )
 from track_1_short.perf.kernels.sampled_cross_entropy import sampled_densify, sampled_densify2
+from track_1_short.portable import adapt_cont
 from track_1_short.sampled_softmax import ChunkedSampledLoss
 from track_1_short.stratified_softmax import WIDTH as STRATIFIED_WIDTH
 
@@ -1066,6 +1067,7 @@ def cplm_loss(m, x, input_seq, target_seq, seqlens, mtp_weights, prefix_weight, 
     _continuation[(xf.size(0),)](input_seq.contiguous(), target_seq.contiguous(), dstart, freq, weight)
     rows = xf.shape[0]
     parts = []
+    q_parts = []   # PORTABLE adaptive continuation: the CPLM target probability before the continuation, per row
     shifts = torch.arange(8, dtype=torch.uint8, device=xf.device)
     for lo in range(0, rows, slab_rows):
         hi = min(lo + slab_rows, rows)
@@ -1091,4 +1093,20 @@ def cplm_loss(m, x, input_seq, target_seq, seqlens, mtp_weights, prefix_weight, 
         m.cplm_diag.add_(torch.stack([torch.ones_like(nll).sum(), nll.sum(), lm_nll.sum(), alpha.sum(),
                                       asink.sum(), (copy_mass / p.clamp_min(1e-9)).sum()]))
         parts.append(nll)
+        if adapt_cont.ENABLED:
+            q_parts.append(p_t * (1.0 - alpha * (1.0 - asink)) + alpha * pc)
+    if adapt_cont.ENABLED:
+        # PORTABLE adaptive continuation (portable/adapt_cont.py): the Bayesian mixture of the K scaled weights, per document.
+        nll_base = torch.cat(parts)
+        logp = adapt_cont.expert_log_probs(torch.cat(q_parts), freq, weight)
+        nll_mix, post = adapt_cont.mixture(logp, dstart, adapt_cont.log_prior(device=xf.device))
+        base_col = adapt_cont.SCALES.index(1.0)
+        m.adapt_cont_diag[:5] += torch.stack([
+            torch.ones_like(nll_mix).sum(), nll_base.double().sum(), nll_mix.sum(), (nll_base.double() - nll_mix).sum(),
+            (weight > 0).double().sum()])
+        m.adapt_cont_diag[5] = torch.maximum(m.adapt_cont_diag[5], (logp[:, base_col] + nll_base.double()).abs().max())
+        k = logp.size(1)
+        m.adapt_cont_diag[6:6 + k] += -logp.sum(0)
+        m.adapt_cont_diag[6 + k:6 + 2 * k] += post.sum(0)
+        return nll_mix.to(nll_base.dtype)
     return torch.cat(parts) if len(parts) > 1 else parts[0]

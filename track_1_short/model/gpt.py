@@ -36,6 +36,7 @@ from track_1_short.perf.kernels.ngram_embed import ngram_embedding
 from track_1_short.perf.kernels.qkv_rope import compute_ssmax_log_n
 from track_1_short.perf.kernels.value_embed import value_embed_lookup
 from track_1_short.perf.residual_fusion import rms_norm_with_head, scale, scale_add
+from track_1_short.portable import adapt_cont as portable_adapt_cont
 from track_1_short.portable import config as portable_config
 from track_1_short.sampled_softmax import SampledLoss
 
@@ -254,6 +255,10 @@ class GPT(MoEMixin, nn.Module):
         self.register_buffer("copy_col_full", torch.full((1,), COPY_TOKEN_ID, dtype=torch.int32), persistent=False)
         # validation diagnostics, summed over tokens: [count, nll, lm-only nll, alpha, a_sink, copy share of p(y)]
         self.register_buffer("cplm_diag", torch.zeros(6, dtype=torch.float32), persistent=False)
+        if portable_adapt_cont.ENABLED:
+            # PORTABLE adaptive continuation (portable/adapt_cont.py): validation sums, adapt_cont.DIAG_HEAD then per expert.
+            self.register_buffer("adapt_cont_diag", torch.zeros(portable_adapt_cont.diag_size(), dtype=torch.float64),
+                                 persistent=False)
 
     def init_attn(self, model_dim, head_dim, num_heads, max_seq_len):
         # One attention module per attention layer, at the layer's head widths (no learned params --

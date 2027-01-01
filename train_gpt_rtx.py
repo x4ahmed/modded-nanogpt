@@ -72,6 +72,7 @@ from track_1_short.perf.kernels.mlp import mlp_block_n, prime_stage_cache
 from track_1_short.perf.kernels.moe_mlp import prime_grouped_stage_cache
 from track_1_short.perf.kernels.sampled_cross_entropy import SAMPLED_CE_KERNELS, SAMPLED_CE_LUT_KERNELS
 from track_1_short.perf.pinned_batches import PinnedBatchStaging
+from track_1_short.portable import adapt_cont
 from track_1_short.portable import config as rtx
 from track_1_short.portable.attention import build_layer_masks, check_truncated_backward
 from track_1_short.portable.data import (
@@ -195,6 +196,8 @@ def main():
     print0(f"MULTIRATE run (PR #464 cadence): sparse table updates every 2 steps, every 4 from step "
            f"{NGRAM_ADAM_PERIOD4_START}, every 8 from step {NGRAM_ADAM_PERIOD8_START}; {len(events)} events, "
            f"last at step {events[-1]}", console=True)
+    if adapt_cont.ENABLED:
+        print0(adapt_cont.describe(), console=True)
     flush_log()
 
     ########################################
@@ -410,6 +413,8 @@ def main():
                 val_windows = layer_windows(cfg, False, uncompiled.num_layers)
                 val_loss = torch.zeros((), dtype=torch.float32, device=device)
                 uncompiled.cplm_diag.zero_()
+                if adapt_cont.ENABLED:
+                    uncompiled.adapt_cont_diag.zero_()
                 with torch.no_grad():
                     for batch in val_batches:
                         masks, _ = build_layer_masks(batch.cum_seqlens, val_seq, *val_windows, ATTN_LAYERS,
@@ -425,6 +430,16 @@ def main():
                 print0(f"step:{step} cplm_diag nll:{diag[1]/n_tokens:.4f} lm_nll:{diag[2]/n_tokens:.4f} "
                        f"alpha:{diag[3]/n_tokens:.4f} a_sink:{diag[4]/n_tokens:.4f} copy_share:{diag[5]/n_tokens:.4f}",
                        console=True)
+                if adapt_cont.ENABLED:
+                    ad = uncompiled.adapt_cont_diag.tolist()
+                    head, k = dict(zip(adapt_cont.DIAG_HEAD, ad)), len(adapt_cont.SCALES)
+                    n = max(head["tokens"], 1.0)
+                    experts = " ".join(f"c{c:g}:{v / n:.6f}" for c, v in zip(adapt_cont.SCALES, ad[6:6 + k]))
+                    weights = " ".join(f"c{c:g}:{v / n:.3f}" for c, v in zip(adapt_cont.SCALES, ad[6 + k:6 + 2 * k]))
+                    print0(f"step:{step} ADAPT_CONT_DIAG tokens={head['tokens']:.0f} nll_base={head['nll_base'] / n:.7f} "
+                           f"nll_mix={head['nll_mix'] / n:.7f} gain_mnat={1000 * head['gain'] / n:.4f} "
+                           f"matched={head['matched'] / n:.4f} base_check={head['base_check']:.2e} expert_nll=[{experts}] "
+                           f"mean_posterior=[{weights}]", console=True)
                 flush_log()
                 gc.collect()
                 model.train()
