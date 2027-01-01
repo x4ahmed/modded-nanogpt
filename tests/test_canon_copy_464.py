@@ -108,7 +108,42 @@ class RenormalizationTests(unittest.TestCase):
         self.assertLess(float(lost_lm), 1e-20, "the record's -60 fill leaves the LM almost nothing on dropped tokens")
 
 
+    def test_rows_without_lost_mass_keep_the_trainers_exact_value(self):
+        g = torch.Generator().manual_seed(6)
+        n = 4096
+        p_t, alpha, asink, pc, freq = (torch.rand(n, generator=g) for _ in range(5))
+        alpha, w = alpha * 0.3, 0.5 * torch.rand(n, generator=g) ** 4
+        copy_mass = (1.0 - w) * alpha * pc + w * freq                    # cplm_loss, verbatim
+        p = (1.0 - w) * p_t * (1.0 - alpha * (1.0 - asink)) + copy_mass
+        zero = torch.zeros(n)
+        p_new, *_ = canon_copy.renormalized(p_t, alpha, asink, pc, freq, w, zero, zero, zero, torch.zeros(n, dtype=torch.bool))
+        self.assertTrue(torch.equal(p_new, p), "bit for bit: the gain of such a row is exactly 0")
+
+
 class ReferenceTests(unittest.TestCase):
+    def test_only_the_pointer_can_lose_mass_under_a_correct_mask(self):
+        """A correct mask drops only pairs the text never contains. The continuation proposes x[j] after a match with
+        x[j - 1] == x[i], a pair the document contains, so it loses nothing; the pointer copies any earlier token."""
+        g = torch.Generator().manual_seed(7)
+        V, N = 30, 400
+        x = torch.randint(V, (N + 1,), generator=g)
+        for _ in range(20):                                   # repeated spans, so the continuation has matches
+            s = int(torch.randint(0, N - 40, (1,), generator=g))
+            d = int(torch.randint(s + 10, N - 10, (1,), generator=g))
+            x[d:d + 8] = x[s:s + 8]
+        occurs = torch.zeros(V, V, dtype=torch.bool)
+        occurs[x[:-1], x[1:]] = True
+        dropped = ~occurs                                     # the largest correct mask for this text
+        inp, tgt = x[:-1], x[1:]
+        dstart = torch.zeros(N, dtype=torch.long)
+        freq, weight, d_cont = canon_copy.continuation_reference(inp, tgt, dstart, dropped)
+        self.assertGreater(int((weight > 0).sum()), 50)
+        self.assertEqual(float(d_cont.abs().max()), 0.0)
+        q, k = torch.randn(N, 8, generator=g), torch.randn(N, 8, generator=g)
+        _, d_ptr = canon_copy.pointer_reference(q, k, torch.zeros(N), inp, tgt, dstart, 128, dropped)
+        self.assertGreater(float(d_ptr.mean()), 0.05)
+        self.assertFalse(bool(dropped[inp, tgt].any()), "a correct mask never drops a target")
+
     def test_mask_bits_read_like_the_trainer(self):
         V = 64
         bits = torch.zeros(V, V, dtype=torch.bool)
@@ -192,6 +227,7 @@ class WiringTests(unittest.TestCase):
         self.assertIn("CANON_COPY_DIAG tokens=", TRAINER)
         self.assertEqual(len(canon_copy.DIAG_FIELDS), 11)
         self.assertEqual(canon_copy.DIAG_FIELDS[-1], "ptr_check")
+        self.assertIn("((lost_ptr + lost_cont) > 0).double().sum()", CPLM)
 
 
 if __name__ == "__main__":

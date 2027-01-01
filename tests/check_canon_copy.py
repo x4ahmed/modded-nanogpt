@@ -57,6 +57,7 @@ def packed(dropped):
 
 def main():
     dev = torch.device("cuda")
+    torch.backends.cuda.matmul.allow_tf32 = False   # the references' fp32 matmuls must be fp32
     g = torch.Generator().manual_seed(0)
     V = 1024
     dropped = torch.rand(V, V, generator=g) < 0.2

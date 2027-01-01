@@ -1232,7 +1232,8 @@ def cplm_loss(m, x, input_seq, target_seq, seqlens, mtp_weights, prefix_weight, 
             m.canon_copy_diag.add_(torch.stack([
                 torch.ones_like(nll).sum().double(), nll.double().sum(), nll_new.double().sum(),
                 (nll.double() - nll_new.double()).sum(), lost.double().sum(), lost_lm.double().sum(),
-                lost_ptr.double().sum(), lost_cont.double().sum(), t_drop.double().sum(), (lost > 0).double().sum(),
+                lost_ptr.double().sum(), lost_cont.double().sum(), t_drop.double().sum(),
+                ((lost_ptr + lost_cont) > 0).double().sum(),
                 torch.zeros((), dtype=torch.float64, device=nll.device)]))
             m.canon_copy_diag[-1] = torch.maximum(m.canon_copy_diag[-1], (p_check[lo:hi] - pc).abs().max().double())
         m.cplm_diag.add_(torch.stack([torch.ones_like(nll).sum(), nll.sum(), lm_nll.sum(), alpha.sum(),

@@ -14,6 +14,11 @@ from a second pass of the pointer kernel, the continuation's from the continuati
 target that can occur this only raises p(y): the loss cannot go up if the mask is right. A dropped target gets zero
 (every part); `dropped_targets` in the diagnostics counts them and must be 0.
 
+Where the gain can come from: only the pointer. The continuation proposes x[j] only when its suffix match has length
+>= 1, i.e. x[j - 1] == x[i], so every pair (x[i], x[j]) it proposes already occurred in this document, and a correct
+mask never drops an occurring pair: d_cont must be 0, and is kept as a check of the mask on real text. The pointer
+copies any earlier x[j] whatever precedes it, so its mass can sit on dropped pairs. The LM's part is ~e^-75 (nothing).
+
 Only the final validation has a mask (canonical_mask.py fills it at the last step), so training and every earlier
 validation are untouched; the validation forwards are off the clock. Knob off: no buffer, the trainer is unchanged.
 
@@ -28,12 +33,12 @@ ENABLED = os.environ.get("RTX_CANON_COPY", "0") == "1"
 
 # Sums over the final validation's tokens (float64), in this order.
 DIAG_FIELDS = ("tokens", "nll_base", "nll_new", "gain", "lost", "lost_lm", "lost_ptr", "lost_cont", "dropped_targets",
-               "rows_with_loss", "ptr_check")
+               "rows_with_loss", "ptr_check")   # rows_with_loss: rows where the pointer or the continuation lost mass
 
 
 def describe() -> str:
-    return ("CANON_COPY run: the final validation drops the LM's, the copy pointer's and the continuation's mass on "
-            "non-canonical tokens and renormalizes (RTX_CANON_COPY=1)")
+    return ("CANON_COPY run: the final validation drops the copy pointer's (and, as a mask check, the continuation's) mass "
+            "on non-canonical tokens and renormalizes (RTX_CANON_COPY=1)")
 
 
 def mask_bits(mask_u8: torch.Tensor) -> torch.Tensor:
@@ -49,10 +54,12 @@ def renormalized(p_t, alpha, a_sink, p_copy, freq, w, d_lm, d_ptr, d_cont, targe
     p_copy: the pointer's mass on the target; freq, w: the continuation's target frequency and weight; d_lm, d_ptr,
     d_cont: the LM's (over the real vocabulary), the pointer's and the continuation's mass on dropped tokens;
     target_dropped: whether the target itself is dropped. Returns (p', lost_lm, lost_ptr, lost_cont)."""
+    # The numerator is cplm_loss's p, term for term and in the same order, so a row without lost mass keeps its exact
+    # fp32 value (the gain is then exactly 0, not rounding).
     lm_w = 1.0 - alpha * (1.0 - a_sink)
     keep = ~target_dropped
-    num = (1.0 - w) * (torch.where(keep, p_t, 0.0) * lm_w + alpha * torch.where(keep, p_copy, 0.0)) \
-        + w * torch.where(keep, freq, 0.0)
+    copy_mass = (1.0 - w) * alpha * torch.where(keep, p_copy, 0.0) + w * torch.where(keep, freq, 0.0)
+    num = (1.0 - w) * torch.where(keep, p_t, 0.0) * lm_w + copy_mass
     lost_lm = (1.0 - w) * lm_w * d_lm
     lost_ptr = (1.0 - w) * alpha * d_ptr
     lost_cont = w * d_cont

@@ -4,7 +4,8 @@
 # 1. tests/check_canon_copy.py: the two drop kernels against the trainer's kernels and the references.
 # 2. tests/check_rtx5090.py with the knob off (no proof line) and on: warmup, 2 updates, the final validation with the
 #    canonical mask. The on check needs its proof line and a CANON_COPY_DIAG line with dropped_targets=0,
-#    ptr_check < 1e-4 and gain_mnat >= 0.
+#    ptr_check < 1e-4, gain_mnat >= 0 and lost_ptr > 0 (the mask reached the pointer: not a vacuous pass). lost_cont > 0
+#    is printed as a warning (a correct mask never drops a pair the document already contains).
 # 3. RTX_PREFLIGHT=1 run_rtx.sh with the knob: memory at the real validation length (262,144 tokens).
 # Waits first until no train_gpt_rtx.py runs. Ends with SMOKE_SUMMARY; start the runs only if it says all=pass.
 set -u
@@ -49,6 +50,8 @@ if float(f["dropped_targets"]) != 0: bad.append("dropped_targets != 0 (the mask 
 if float(f["ptr_check"]) >= 1e-4: bad.append("ptr_check >= 1e-4 (the drop kernel's pointer differs)")
 if float(f["gain_mnat"]) < 0: bad.append("gain_mnat < 0")
 if float(f["tokens"]) <= 0: bad.append("no tokens")
+if float(f["lost_ptr"]) <= 0: bad.append("lost_ptr = 0 (the mask never reached the pointer: nothing was tested)")
+if float(f["lost_cont"]) > 0: print("SMOKE on WARNING: lost_cont > 0: the mask drops pairs that occur in the text")
 print("SMOKE on diag:", "ok" if not bad else "; ".join(bad))
 sys.exit(1 if bad else 0)
 EOF
@@ -59,7 +62,7 @@ done
 
 echo "SMOKE preflight on (validation at 262,144 tokens)"
 log=logs/smoke-canon-preflight.txt
-RTX_CANON_COPY=1 RTX_PREFLIGHT=1 RTX_LABEL=canon-preflight bash run_rtx.sh > "$log" 2>&1
+RTX_CANON_COPY=1 RTX_PREFLIGHT=1 RTX_LABEL=smoke-canon-preflight bash run_rtx.sh > "$log" 2>&1
 grep -E "CANON_COPY run|PREFLIGHT|headroom|Error|error:" "$log" | cut -c1-240
 grep -q "PREFLIGHT PASS" "$log" && grep -q "CANON_COPY run" "$log" && mark preflight 1 || mark preflight 0
 

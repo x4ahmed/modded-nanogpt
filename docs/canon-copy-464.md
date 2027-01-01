@@ -19,7 +19,9 @@ the mixture is renormalized over the tokens that can occur:
 - d_ptr: the pointer's attention mass on sources whose token is dropped after the query's token (a second pass of the
   validation pointer kernel with one more accumulator; it also recomputes p_copy, checked against the trainer's).
 - d_cont: the share of the continuation's tied tokens that are dropped (the continuation kernel with one more counter;
-  freq and weight stay bit-identical).
+  freq and weight stay bit-identical). Expected 0: the continuation proposes x[j] only after a match with x[j - 1] ==
+  x[i], so the pair already occurred in the document and a correct mask never drops it. It is a mask check, not a gain.
+  **The gain can only come from the pointer**, which copies any earlier token whatever preceded it.
 - d_lm: the LM's own leftover mass on dropped tokens (~e^-60).
 - A dropped target gets zero from every part; `dropped_targets` counts them and must be 0.
 
@@ -33,7 +35,8 @@ and the same tokens (`gain_mnat`), so training noise does not enter it. Priced a
 
 - **GO** (check on 8xH100 next to a PR): gain ≥ 3.2 mnat (≥ 0.3 s on its own).
 - **Small** (keep as a free add-on for a later PR, no pool of its own): 1 ≤ gain < 3.2 mnat.
-- **Close**: gain < 1 mnat, or any dropped target (the mask would be wrong for real text).
+- **Close**: gain < 1 mnat, or any dropped target (the mask would be wrong for real text). lost_cont > 0 means
+  the same (the mask drops pairs the text contains): report it.
 - Control: the paired off run (same seed, same session) should give a final loss about `gain` above the on run, within
   the port's same-seed rerun noise (~1 mnat), and the same time within drift.
 
