@@ -52,7 +52,7 @@ from track_1_short.sampled_softmax import ChunkedSampledLoss
 from track_1_short.stratified_softmax import WIDTH as STRATIFIED_WIDTH
 
 STRATIFIED_CE_LUT_SMEM = (3 * 256 * 32 + 256) * 4
-STRATIFIED_CPLM_LUT_KERNEL = None
+STRATIFIED_CPLM_LUT_KERNELS = {}  # width is a compile-time constant and the row stride
 
 COPY_BLOCK = 2048      # training copy band: one to two blocks (queries of block b see key blocks b-1 and b)
 
@@ -734,14 +734,14 @@ def _compile_stratified_lut(vocab: int):
     return k
 
 
-def check_stratified_cplm_lut_matches_torch(n_rows: int = 64) -> bool:
+def check_stratified_cplm_lut_matches_torch(n_rows: int = 64, *, width=STRATIFIED_WIDTH,
+                                           population=CE_KERNEL_VOCAB_SIZE, num_exact=6144) -> bool:
     """Startup self-test (untimed): verify stratified 256-entry LUT kernel against fp32 analytical formula."""
-    if STRATIFIED_CPLM_LUT_KERNEL is None:
+    if width not in STRATIFIED_CPLM_LUT_KERNELS:
         return False
     dev = torch.cuda.current_device()
-    P = STRATIFIED_WIDTH
-    num_exact = 6144
-    tail_w = float((CE_KERNEL_VOCAB_SIZE - num_exact) / (P - num_exact))
+    P = width
+    tail_w = float((population - num_exact) / (P - num_exact))
     g_rng = torch.Generator(device=dev).manual_seed(777)
     logits_f8 = (torch.randn((n_rows, P), device=dev, generator=g_rng) * 2.0).to(torch.float8_e4m3fn)
     targets = torch.randint(0, num_exact - 1, (n_rows,), device=dev, generator=g_rng, dtype=torch.int64)
@@ -755,7 +755,7 @@ def check_stratified_cplm_lut_matches_torch(n_rows: int = 64) -> bool:
     grad_s = (0.75 / 8.0) / 448.0
     lw, dpcw, dasw = (torch.zeros(n_rows, device=dev) for _ in range(3))
     gw = torch.zeros((n_rows, P), dtype=torch.float8_e5m2, device=dev)
-    STRATIFIED_CPLM_LUT_KERNEL(
+    STRATIFIED_CPLM_LUT_KERNELS[P](
         (n_rows // 8, 1, 1), (CE_KERNEL_BLOCK_SIZE, 1, 1),
         (logits_f8.view(torch.uint8), targets, mtp, prefix, pw, lw, gw, n_rows, 1,
          SOFTCAP_A, SOFTCAP_B, SOFTCAP_C, grad_s, pc, as_, dpcw, dasw, copy_col, tail_meta),
@@ -792,17 +792,20 @@ def check_stratified_cplm_lut_matches_torch(n_rows: int = 64) -> bool:
     return bool((loss_err < 3e-3) and (dpc_err < 3e-3) and (das_err < 3e-3) and (grad_cos > 0.99))
 
 
+def init_stratified_width(width):
+    if width not in STRATIFIED_CPLM_LUT_KERNELS:
+        STRATIFIED_CPLM_LUT_KERNELS[width] = _compile_stratified_lut(width)
+
+
 def cplm_init(p_values):
     """Compile the CPLM CE kernels for the full vocabulary and for every sampled-softmax candidate count. Called ONCE
     from main() BEFORE torch.compile (nvrtc is untimed)."""
-    global STRATIFIED_CPLM_LUT_KERNEL
     for v in (CE_KERNEL_VOCAB_SIZE, *p_values):
         if v not in CPLM_CE_KERNELS:
             CPLM_CE_KERNELS[v] = _compile(v)
         if v not in CPLM_LUT_KERNELS:
             CPLM_LUT_KERNELS[v] = _compile_lut(v)
-    if STRATIFIED_CPLM_LUT_KERNEL is None:
-        STRATIFIED_CPLM_LUT_KERNEL = _compile_stratified_lut(STRATIFIED_WIDTH)
+    init_stratified_width(STRATIFIED_WIDTH)
 
 
 @torch.library.custom_op("nanogpt::cplm_ce_fwd_bwd", mutates_args={"losses", "grad_input", "d_pc", "d_as"})
@@ -833,8 +836,8 @@ def stratified_cplm_ce_fwd_bwd_lut(
     assert n_rows % 8 == 0
     args = (logits, targets, mtp_weights, prefix_targets, prefix_weight, losses, grad_input,
             n_rows, n_predict, A, B, C, grad_s, p_copy, a_sink, d_pc, d_as, copy_col, tail_meta)
-    STRATIFIED_CPLM_LUT_KERNEL((n_rows // 8, 1, 1), (CE_KERNEL_BLOCK_SIZE, 1, 1), args,
-                               shared_mem=STRATIFIED_CE_LUT_SMEM)
+    kernel = STRATIFIED_CPLM_LUT_KERNELS[logits.shape[1]]
+    kernel((n_rows // 8, 1, 1), (CE_KERNEL_BLOCK_SIZE, 1, 1), args, shared_mem=STRATIFIED_CE_LUT_SMEM)
 
 
 def _run(logits, targets, mtp_weights, prefix_targets, prefix_weight, p_copy, a_sink, copy_col, grad_s):
@@ -920,7 +923,7 @@ class SampledCPLMCrossEntropy(torch.autograd.Function):
 
 
 class StratifiedCPLMCrossEntropy(torch.autograd.Function):
-    """256-entry LUT Stratified Sampled Softmax + CPLM copy-sink mixture over two equal chunks at width P = 12,288,
+    """256-entry LUT Stratified Sampled Softmax + CPLM copy-sink mixture over equal chunks,
     with sampled positive lm_head dW per chunk and fused 2-chunk densify (sampled_densify2)."""
     @staticmethod
     def forward(ctx, x, mtp_weights, target_pos, prefix_pos, prefix_weight, lm_head_weight, tail_meta,
@@ -969,6 +972,9 @@ class StratifiedCPLMCrossEntropy(torch.autograd.Function):
         rows_t = saved[chunks:2 * chunks]
         vocab_pos = saved[2 * chunks:3 * chunks]
         chunk_rows = x_f8.shape[0] // chunks
+        # A nested microbatch replaces an ordinary sampled head. Keep its fused
+        # dW transpose + densify and leave the original late-stage path alone.
+        direct = chunks == 1 and grad_inputs[0].shape[1] != STRATIFIED_WIDTH
         grad_x, grad_ws = [], []
         for k in range(chunks):
             r = slice(k * chunk_rows, (k + 1) * chunk_rows)
@@ -976,7 +982,10 @@ class StratifiedCPLMCrossEntropy(torch.autograd.Function):
             copy_col = vocab_pos[k][COPY_TOKEN_ID:COPY_TOKEN_ID + 1]
             gx_k, gw_k = sampled_head.ce_backward(
                 grad_inputs[k], rows_t[k], x_f8[r], *ctx.scales, ctx.n_predict, copy_col,
-                tpos[r], ppos[r], prefix_weight=pw)
+                tpos[r], ppos[r], prefix_weight=pw, vocab_pos=vocab_pos[k] if direct else None)
+            if direct:
+                return (gx_k, None, None, None, None, gw_k, None, None, None, None,
+                        d_pc_cat * grad_output, d_as_cat * grad_output, None, None, None)
             grad_x.append(gx_k)
             grad_ws.append(gw_k.contiguous())
         V = vocab_pos[0].numel()

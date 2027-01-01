@@ -73,6 +73,7 @@ from track_1_short.perf.kernels.moe_mlp import prime_grouped_stage_cache
 from track_1_short.perf.kernels.sampled_cross_entropy import SAMPLED_CE_KERNELS, SAMPLED_CE_LUT_KERNELS
 from track_1_short.perf.pinned_batches import PinnedBatchStaging
 from track_1_short.portable import config as rtx
+from track_1_short.portable import nested
 from track_1_short.portable.attention import build_layer_masks, check_truncated_backward
 from track_1_short.portable.data import (
     RankSliceLoader,
@@ -235,6 +236,14 @@ def main():
     cplm.cplm_init(ALL_CANDIDATE_COUNTS)  # nvrtc, untimed
     assert set(cplm.CPLM_CE_KERNELS) == set(cplm.CPLM_LUT_KERNELS) == {CE_KERNEL_VOCAB_SIZE, *ALL_CANDIDATE_COUNTS}
     assert cplm.check_stratified_cplm_lut_matches_torch(), "[kernels] stratified CPLM LUT CE kernel failed startup verification"
+    if rtx.NESTED:
+        cplm.init_stratified_width(nested.WIDTH)
+        for exact in (nested.EXACT_IDS, nested.EXACT_IDS + 8):
+            if not cplm.check_stratified_cplm_lut_matches_torch(
+                    width=nested.WIDTH, population=nested.PARENT, num_exact=exact):
+                raise RuntimeError(f"Nested CPLM LUT failed numerical check at {exact} exact columns")
+        print0(f"NESTED run parent={nested.PARENT} width={nested.WIDTH} steps={nested.STEPS.start}-"
+               f"{nested.STEPS.stop - 1} lut=pass", console=True)
     # The record's start-up checks: the 256-entry-table CE kernels reproduce the plain ones byte for byte on this card.
     assert check_ce_lut_matches_plain(ce_fwd_bwd_lut_kernel, ce_fwd_bwd_kernel, CE_KERNEL_VOCAB_SIZE), \
         "[kernels] the LUT cross-entropy kernel differs from the plain one at the full vocabulary"
@@ -300,6 +309,10 @@ def main():
             memory.mark("after_first_warmup_step")
     torch.cuda.synchronize()
     print0(f"Warmup done in {time.perf_counter() - warmup_start:.0f}s", console=True)
+    if rtx.NESTED:
+        if not sampled.nested_chunks:
+            raise RuntimeError("Warmup missed nested sampling")
+        print0(f"NESTED warmup chunks={sampled.nested_chunks}", console=True)
     memory.mark("after_warmup")
     del warmup_loader
 
@@ -454,6 +467,14 @@ def main():
         gc.unfreeze()
         print0(f"final_val_loss={val_loss.item():.6f} training_time_ms={training_time_ms:.0f} "
                f"peak_memory_allocated={gib(torch.cuda.max_memory_allocated())}", console=True)
+        if rtx.NESTED and full_run:
+            print0(f"NESTED complete chunks={sampled.nested_chunks} grown={sampled.nested_grown}", console=True)
+            expected = len(nested.STEPS) * rtx.VIRTUAL_WORLD * 2
+            if sampled.nested_chunks != expected:
+                # After final_val_loss, so a miscounted run keeps its numbers in the log; no SCREEN_RESULT or
+                # result file, so it cannot be counted as a valid trial.
+                flush_log()
+                raise RuntimeError(f"Incomplete nested sampling: {sampled.nested_chunks} of {expected} chunks")
         screening.record(study, os.environ["SCREEN_SERIES"], rates, run_seed, schedule, float(val_loss),
                          training_time_ms)
         # The record's spectral-filter audit file, after the result is safe (the audit is diagnostics only).

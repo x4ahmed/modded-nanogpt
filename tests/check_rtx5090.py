@@ -57,10 +57,49 @@ def configure(args):
     # the trainer, so it sets it here (callers import torch only after configure). Without it the gate
     # measures ~4 GiB of block-splitting slack that the training run (run_rtx.sh) does not have.
     os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+    if args.nested:
+        os.environ["RTX_NESTED"] = "1"
     # polar-switch, as run_rtx.sh finds it: the record's /opt/polar-switch, else ~/opt/polar-switch (the cluster).
     home_polar = Path.home() / "opt" / "polar-switch"
     if "POLAR_SWITCH_DIR" not in os.environ and not Path("/opt/polar-switch").is_dir() and home_polar.is_dir():
         os.environ["POLAR_SWITCH_DIR"] = str(home_polar)
+
+
+def check_nested_data(trainer):
+    """Replay the actual host builds, including all eight rank histories, before training."""
+    import torch
+    import numpy as np
+
+    hp = trainer.Hyperparameters()
+    schedule = trainer.TrainingSchedule(
+        trainer.TRAINING_STAGES, hp.num_scheduled_iterations, hp.num_extension_iterations, device="cpu",
+        cooldown_frac=trainer.LR_COOLDOWN_FRAC, split_embed_stage=trainer.SPLIT_EMBED_STAGE,
+        ws_post_yarn_ext=trainer.WS_POST_YARN_EXT)
+    spec = trainer.nested
+    sampler = trainer.PortableSampledSoftmax(schedule, trainer.CE_KERNEL_VOCAB_SIZE, 8, 2 * spec.CHUNK_ROWS,
+                                             torch.device("cpu"))
+    loader = trainer.RankSliceLoader(hp.train_files)
+    chunks = max_exact = 0
+    for step in range(spec.STEPS.stop):
+        stage, _ = schedule.lookup(step)
+        for batch in loader.next_step(stage.batch_size, stage.train_max_seq_len):
+            targets = batch.targets.numpy()
+            sampler.build_rank(step, batch.rank, targets, trainer.microbatch_count(stage.batch_size))
+            if step not in spec.STEPS:
+                continue
+            _, _, width, ids, pos, _, meta = sampler.built
+            for block, offsets, actual, (exact, weight) in zip(
+                    ids.reshape(2, width), pos.reshape(2, -1), targets.reshape(2, -1), meta):
+                exact = int(exact)
+                if (offsets.min() < 0 or offsets.max() >= exact or not np.array_equal(block[offsets], actual)
+                        or spec.COPY_TOKEN_ID not in block[:exact] or np.unique(block).size != width
+                        or not np.isclose(exact + (width - exact) * weight, spec.PARENT)):
+                    raise RuntimeError(f"Bad nested set at step {step}, rank {batch.rank}")
+                chunks += 1
+                max_exact = max(max_exact, exact)
+    if chunks != 5936:
+        raise RuntimeError(f"Only {chunks} nested chunks checked")
+    print(f"CHECK nested data chunks={chunks} grown={sampler.nested_grown} max_exact={max_exact}")
 
 
 def run_check(args):
@@ -89,6 +128,14 @@ def run_check(args):
     finally:
         sys.argv[0] = entry_path
 
+    if args.nested:
+        threads = torch.get_num_threads()
+        try:
+            torch.set_num_threads(1)
+            check_nested_data(trainer)
+        finally:
+            torch.set_num_threads(threads)
+    nested_steps = set()
     state = {"reset": False, "updates": 0, "final_loss": None, "memory": False}
 
     def finite(label, tensor):
@@ -153,6 +200,18 @@ def run_check(args):
 
         def checked_forward(*args, **kwargs):
             nonlocal microbatch
+            if step in trainer.nested.STEPS and trainer.rtx.NESTED:
+                spec = trainer.nested
+                inputs = instance.sampled.loss_inputs[spec.WIDTH]
+                inverse = inputs.slabs[2]
+                targets = args[1]
+                pos = inputs.target_pos[:targets.numel()]
+                exact, weight = inputs.tail_meta[0].tolist()
+                if (not torch.equal(inverse[targets].long(), pos) or pos.min().item() < 0
+                        or pos.max().item() >= exact or not 0 <= inverse[spec.COPY_TOKEN_ID].item() < exact
+                        or not math.isclose(exact + weight * (spec.WIDTH - exact), spec.PARENT, rel_tol=1e-6)):
+                    raise RuntimeError(f"Bad nested device mapping at step {step}")
+                nested_steps.add(step)
             loss = compiled_model(*args, **kwargs)
             finite(f"forward loss at step {step}, microbatch {microbatch}", loss)
             microbatch += 1
@@ -193,6 +252,8 @@ def run_check(args):
 
     trainer.MemoryReport.verdict = checked_verdict
     trainer.main()
+    if args.nested and not {883, 1253}.issubset(nested_steps):
+        raise RuntimeError(f"Nested warmup missed a boundary: {nested_steps}")
     if state["updates"] != 2 or state["final_loss"] is None or not state["memory"]:
         raise RuntimeError(f"Incomplete verification: {state}")
     print(f"RTX5090_CHECK status=pass updates=2 final_val_loss={state['final_loss']:.6f}")
@@ -201,6 +262,7 @@ def run_check(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=int, default=999)
+    parser.add_argument("--nested", action="store_true", help="Exercise nested #464 sampling during warmup")
     parser.add_argument("--val-seq-len", type=int, choices=(65536, 262144), default=65536,
                         help="Diagnostic validation packing; default 65536, not a frozen baseline.")
     args = parser.parse_args()
