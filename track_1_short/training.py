@@ -27,17 +27,25 @@ VALUE_EMBED_WD_MUL_PERIOD8 = 10.0
 VALUE_EMBED_LR_SCALE_PERIOD8 = 2.0 ** 0.5
 
 
+# Geo's radial gains (reader = up projection, writer = down projection). #466 uses 0.25 for both; the port's
+# RTX_GEO_RADIUS sets another pair at start-up (portable/config.py, docs/geo-radius-466.md).
+GEO_RADIAL = (0.25, 0.25)
+
+
 def geo_schedule(step: int, total_steps: int) -> tuple[tuple[float, float, float, float], float]:
     """#466's Geo gains [reader radial, reader angular, writer radial, writer angular] and ANVIL LR gain at step.
 
     Geo runs only on the feed-forward banks; the zero-initialized output (writer) projections take the plain
-    proposal for steps 0-63 to establish their scale before they rotate."""
-    gains = (0.25, 0.7)
+    proposal for steps 0-63 to establish their scale before they rotate. The radial gains come from GEO_RADIAL;
+    with #466's pair this is #466's schedule exactly."""
+    up_radial, down_radial = GEO_RADIAL
+    angular = 0.7
     matrix_lr_gain = 1.15
     if step >= round(0.61 * total_steps):
-        gains = (0.25, 0.625)
+        angular = 0.625
         matrix_lr_gain = 1.075
-    return gains + ((1., 1.) if step < 64 else gains), matrix_lr_gain
+    writer = (1., 1.) if step < 64 else (down_radial, angular)
+    return (up_radial, angular) + writer, matrix_lr_gain
 
 
 def value_embed_betas_and_wd_mul(step: int) -> tuple[tuple[float, float], float, float]:

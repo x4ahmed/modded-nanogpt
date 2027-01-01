@@ -20,10 +20,10 @@ from track_1_short.portable.geo_reference import geo_reference, writer_slot  # n
 TRAINING = (ROOT / "track_1_short/training.py").read_text(encoding="utf-8")
 
 
-def function(source, name):
+def function(source, name, **globals_):
     tree = ast.parse(source)
     fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
-    namespace = {}
+    namespace = dict(globals_)
     exec(compile(ast.Module([fn], []), name, "exec"), namespace)
     return namespace[name]
 
@@ -63,7 +63,7 @@ class TestReference(unittest.TestCase):
 
 class TestSchedule(unittest.TestCase):
     def test_gains_as_in_466(self):
-        geo_schedule = function(TRAINING, "geo_schedule")
+        geo_schedule = function(TRAINING, "geo_schedule", GEO_RADIAL=(0.25, 0.25))  # #466's pair (knob off)
         total = 1463
         self.assertEqual(round(0.61 * total), 892)
         expected = {0: ((0.25, 0.7, 1.0, 1.0), 1.15), 63: ((0.25, 0.7, 1.0, 1.0), 1.15),
@@ -89,7 +89,7 @@ class TestWiring(unittest.TestCase):
     def test_sources(self):
         self.assertIn("self.optimizer.geo_gains, matrix_lr_gain = geo_schedule(step, self.schedule.total_steps)",
                       TRAINING)
-        self.assertEqual(TRAINING.count("gains = (0.25, 0.7)"), 1)  # only inside geo_schedule
+        self.assertIn("GEO_RADIAL = (0.25, 0.25)\n", TRAINING)  # #466's radial gains unless RTX_GEO_RADIUS is set
         geo = (ROOT / "track_1_short/optim/geo.py").read_text(encoding="utf-8")
         self.assertIn("assert count in ((10, 80) if experts == 8 else (1, 8)), count", geo)
         self.assertIn('NUM_SCHEDULED_ITERATIONS="${NUM_SCHEDULED_ITERATIONS:-1423}"',

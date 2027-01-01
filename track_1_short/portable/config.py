@@ -16,6 +16,9 @@ under PORTABLE and default to values sized for one 32 GB RTX 5090:
   RTX_WARMUP_RANKS       rank slices per warmup step (default 1: compiles every graph and exercises the
                          accumulation path; the warmup is untimed and its state is discarded).
   RTX_MAX_STEPS          stop after this many optimizer steps (smoke tests); the run then validates.
+  RTX_GEO_RADIUS         Geo's radial gains for the up (reader) and down (writer) projections of the MLPs and
+                         experts: off (#466: 0.25 and 0.25), balanced (0.1875, 0.375) or reverse (0.3125, 0.125);
+                         all keep 2 up + down = 0.75 (docs/geo-radius-466.md).
 """
 import math
 import os
@@ -32,6 +35,11 @@ VAL_SEQ_LEN = int(os.environ.get("RTX_VAL_SEQ_LEN", "262144"))
 EVAL_CE_SLAB_ROWS = int(os.environ.get("RTX_EVAL_CE_SLAB_ROWS", "4096"))
 WARMUP_RANKS = int(os.environ.get("RTX_WARMUP_RANKS", "1"))
 MAX_STEPS = int(os.environ["RTX_MAX_STEPS"]) if os.environ.get("RTX_MAX_STEPS") else None
+GEO_RADIUS_CHOICES = {"off": None, "balanced": (0.1875, 0.375), "reverse": (0.3125, 0.125)}
+GEO_RADIUS = os.environ.get("RTX_GEO_RADIUS", "off")
+if GEO_RADIUS not in GEO_RADIUS_CHOICES:
+    raise ValueError(f"RTX_GEO_RADIUS must be one of {sorted(GEO_RADIUS_CHOICES)}, got {GEO_RADIUS!r}")
+GEO_RADIAL = GEO_RADIUS_CHOICES[GEO_RADIUS]  # (up, down) radial gains, or None for #466's
 
 assert MAX_MICROBATCH_TOKENS % 2048 == 0, "microbatches are whole 2048-token units"
 assert NGRAM_DIVISOR >= 1 and NGRAM_DIVISOR & (NGRAM_DIVISOR - 1) == 0 and NGRAM_DIVISOR <= 2048

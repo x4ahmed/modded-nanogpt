@@ -88,6 +88,7 @@ from track_1_short.portable.tables import LocalNgramTable, LocalTables, LocalVal
 from track_1_short.sampled_softmax import ALL_CANDIDATE_COUNTS
 from track_1_short.schedule import TrainingSchedule
 from track_1_short.tail_average import TailAverages
+from track_1_short import training as training_module
 from track_1_short.training import TrainingManager, geo_schedule
 
 dynamo.config.recompile_limit = 64
@@ -257,6 +258,10 @@ def main():
         return uncompiled.gather_moe_f8()
 
     model = torch.compile(model, dynamic=False, fullgraph=True)
+    if rtx.GEO_RADIAL is not None:
+        training_module.GEO_RADIAL = rtx.GEO_RADIAL
+        up, down = rtx.GEO_RADIAL
+        print0(f"GEO_RADIUS run {rtx.GEO_RADIUS} up={up} down={down} (2 up + down = {2 * up + down})", console=True)
     training_manager = TrainingManager(model, schedule, bank_update=anvil_bank_update, moe_publish=publish_moe)
     switch = round(0.61 * schedule.total_steps)
     (g0, lr0), (g64, _), (g_late, lr_late) = (geo_schedule(s, schedule.total_steps) for s in (0, 64, switch))
