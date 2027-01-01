@@ -74,16 +74,33 @@ final loss 3.297999, 830.9 s with the logging on, peak 17.34 GiB, 59 records.
 - **Expert loads are even.** After step 25 every expert holds 9.3-16.3% of its layer's tokens (10.1-14.3% from stage
   2; even is 12.5%). The only starved experts were at step 25 (layer 8 one expert at 0 tokens, layers 1 and 6 at
   2.0-2.4%). Rotation does not track load (rank correlation up -0.12, down -0.05; least-used / most-used 1.00), nor does
-  the gradient-halves agreement (+0.10 / +0.12; difference -0.01 / -0.02).
-- **Q/K heads rotate alike.** Within a layer the heads' rotation differs by a CV of 4-5% (max/min 1.1). The Q/K norms
-  grow about 6x (4 to 24), almost all before step 800, then stay flat. Rotation per step falls from 5.8e-2 rad at
-  step 0 to 2.1e-3 at step 1450, as in the other banks.
-- **Up/down radius.** The proposed log-radius changes mostly move together (raw correlation 0.94 dense, 1.00 experts).
-  After removing each step's common trend: experts still 0.75 correlated, so balanced and reverse change their
-  output-scale variance by at most 3%; the 4 dense MLPs 0.23 correlated with more noise in the up projection (sd 7.6e-4
-  vs 4.6e-4), where balanced would cut that variance to 0.75x and reverse raise it to 1.36x.
-- Bank norms grow 3-6x over the run (Q/K per head 5.8-6.0x, V/O 3.9x, dense 3.0x, experts 3.2x).
+  the gradient-halves agreement (+0.10 / +0.12; difference -0.01 / -0.02)). Each expert's mean share over steps >= 64 is
+  11.9-13.4% and its rotation within 2% of its layer's mean. As a group, expert gradients are noisier than dense ones
+  (gradient-halves agreement median 0.18 against 0.46; 0.14-0.25 by layer, lower in later layers).
+- **Q/K heads rotate alike, but their norms drift the most.** Within a layer the heads' rotation differs by a CV of
+  4-5% (max/min 1.1); layers differ by at most 3%, Q and K by 2%. The Q/K norms grow about 6x from init (per-head
+  median Q 5.99x, K 5.78x), the most of any bank (V/O 3.90x, dense up 3.00x, expert up 3.15x; from step 100, when every
+  matrix is nonzero: Q/K 3.9x against 2.6-3.4x for every MLP and expert projection), 93% of it by step 800. Q/K's angle
+  per step falls 17x from step 100 to 1450 against 9-12x in the other banks, matching the extra norm growth (the angle
+  per step goes as the learning rate over the norm).
+- **Up/down radius noise is too small to matter.** The applied log-radius changes stay positive and fall with the
+  learning rate (about 2e-3 per step at step 200, 5e-5 to 1e-4 at step 1200): the norms never settle at a
+  weight-decay equilibrium (the decay sits inside ANVIL's proposal, so the radial gain scales it too). Noise, as the
+  change between consecutive records of the same matrix: experts' up and down are 0.95 correlated, so balanced and
+  reverse change their output-scale noise by at most 1%; the 4 dense MLPs are 0.28 correlated (balanced 0.81x, reverse
+  1.29x), but that noise is about 5.5e-4 of log output scale per step (0.05%), against a mean growth of 2.5e-3.
+- **What the radius arms change instead.** Moving radial gain between the projections moves norm growth between them,
+  in all 88 matrices: balanced would leave the up norms about 16-23% smaller and the down norms 32-88% larger at the
+  end than #466; reverse the up norms 16-30% larger and the down norms 32-47% smaller (low ends if the norm's absolute
+  growth scales with the gain, high ends if its log growth does). The angle per step goes as 1/norm, so this is an
+  up/down step-size rebalance of roughly 15-90%, whose sign this run cannot predict.
+- The summary tool's items 4 and 5 mislead: item 4's variances are across steps, so the training trend dominates them
+  (hence its 0.98 correlation); item 5 divides by step 0, where the down projections are zero, so its MLP and expert
+  numbers cover the up projections only. The numbers above come from the raw records.
 
-Verdicts (docs/ideas-466.md): expert-specific geometry, drop (balanced loads, no load dependence); Q/K angle control,
-drop (no per-head spread; the norm growth is early, so radius control would act like a large early Q/K LR increase);
-asymmetric radius, at most a small effect in the 4 dense MLPs, none in the experts.
+Verdicts (corrected 2027-01-01 after a re-check; docs/ideas-466.md): expert-specific geometry, drop (loads stay near
+1/8; nothing tracks load). Q/K angle control, open: its drop rule was "the Q/K norms barely move", and they drift the
+most of any bank; only a per-head or per-layer version is ruled out. Geo's radius damping on qk_bank at #466's
+g = 0.25 (angle unchanged) would raise Q/K's angle per step by about 2.6-3.9x from step 800 on, so it needs a gain
+choice first. Asymmetric radius: its stated reason (less output-scale noise) does not hold anywhere; a pool would test
+the up/down step-size rebalance above instead, with no prior on its sign.
