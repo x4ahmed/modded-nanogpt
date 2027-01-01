@@ -143,7 +143,10 @@ class TestReport(unittest.TestCase):
                              counts=counts(8192 if width == 8192 else None), schedule=schedule(),
                              event=FakeEvent, sync=lambda: None, profiler=lambda: FakeProfiler(events))
         for step in range(1000, 1033):
-            prof.before_step(step)
+            # The traced window takes 40 ms/step, unlike the 10 ms/step clean window.
+            now = (min(step, 1016) - 1000) * .010 + max(0, step - 1016) * .040
+            with patch.object(nested_profile, "time", types.SimpleNamespace(perf_counter=lambda: now)):
+                prof.before_step(step)
             if step == 1032:
                 break
             for _ in range(8):
@@ -170,7 +173,8 @@ class TestReport(unittest.TestCase):
         kern = result["kernels"]
         # Per step: 16 microbatches; busy 1.1 + 0.3 ms each (the 100 us gap is idle).
         self.assertAlmostEqual(kern["busy_ms"], 16 * 1.4)
-        self.assertAlmostEqual(clean["gpu_idle_ms"], clean["wall_ms"] - 16 * 1.4)
+        self.assertNotIn("gpu_idle_ms", clean)
+        self.assertAlmostEqual(kern["uncovered_ms"], 40 - 16 * 1.4)
         self.assertEqual(kern["lm_head_ms"], {"dw_gemm": 8.0, "dw_op": 12.8, "dx_gemm": 24.0, "logit_gemm": 32.0,
                                               "row_gather": 1.6, "weighted_ce": 16.0})
         self.assertEqual(set(kern["calls_per_step"].values()), {16})
@@ -178,7 +182,29 @@ class TestReport(unittest.TestCase):
         self.assertEqual(kern["top_kernels_ms"][0][0], "stratified_cplm_ce_fwd_bwd_lut_kernel")
         self.assertAlmostEqual(dict(kern["top_kernels_ms"])["triton_poi_fused_add"], 16 * 0.3)  # numbers dropped
         self.assertTrue(printed and printed[-1].startswith("PROFILE_SUMMARY "))
-        json.loads(printed[-1].removeprefix("PROFILE_SUMMARY "))
+        summary = json.loads(printed[-1].removeprefix("PROFILE_SUMMARY "))
+        self.assertNotIn("idle", summary)
+        self.assertAlmostEqual(summary["profiled_uncovered_ms"], 17.6)
+        # A trace whose activity exceeds the wall interval cannot measure the gap.
+        self.assertIsNone(prof.report(100.0)["kernels"]["uncovered_ms"])
+
+    def test_compare_old_json_uses_profiled_wall_and_counts_dw_once(self):
+        def old(wall, traced, busy, head, group):
+            return dict(clean_steps=[1000, 1016], kernel_steps=[1016, 1032], microbatches_per_step={},
+                        clean=dict(wall_ms=wall, gpu_idle_ms=wall-busy),
+                        kernels=dict(wall_ms=traced, busy_ms=busy,
+                                     lm_head_ms=dict(zip(profile_nested_464.CALLS, head)),
+                                     top_kernels_ms=[["shared", group], [str(group), 90.]]))
+        base = old(628.51, 1768.90, 1569.71, [15.54, 17.28, 4.01, 6.31, 7.47, 0.13], 100.)
+        cand = old(665.88, 1825.26, 1609.29, [9.93, 9.09, 2.50, 4.05, 4.23, 0.08], 109.)
+        table = profile_nested_464.compare(base, cand)
+        self.assertRegex(table, r"uncovered.*199\.19\s+215\.97\s+\+16\.78")
+        self.assertRegex(table, r"lm_head: sum.*46\.73\s+27\.38\s+-19\.35")
+        self.assertNotIn("-941.20", table)
+        self.assertRegex(table, r"shared\s+100\.00\s+109\.00\s+\+9\.00")
+        self.assertNotIn("90.00", table)  # missing from the other top 30 does not mean zero
+        cand["kernels"]["busy_ms"] = 2000.
+        self.assertRegex(profile_nested_464.compare(base, cand), r"uncovered.*199\.19\s+-\s+-")
 
     def test_compare_table(self):
         with tempfile.TemporaryDirectory() as d:

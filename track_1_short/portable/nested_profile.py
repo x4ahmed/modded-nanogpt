@@ -14,9 +14,9 @@ virtual ranks, inside one candidate count, stage and attention-window setting:
                        the sampled dW g^T @ x -> [P, D]), the sampled dW op as a whole, the weighted CE kernel, the row
                        gather kernel, and host time blocked in CUDA synchronizations (under the profiler's overhead).
 
-GPU idle, the GPU waiting on the CPU, is the clean window's wall time minus the busy time of the same kind of steps in
-the kernel window. Everything is per step in TRACK1_OUTPUT_DIR/profile-<label>.json and one PROFILE_SUMMARY line;
-tools/profile_nested_464.py compares two runs.
+Uncovered time is the part of the profiled window outside the union of its recorded device intervals. It includes
+tracing overhead and cannot identify CPU stalls or idle time in the clean window. All times are per step in
+TRACK1_OUTPUT_DIR/profile-<label>.json and one PROFILE_SUMMARY line. tools/profile_nested_464.py compares two runs.
 """
 import contextlib
 import json
@@ -212,11 +212,13 @@ class NestedProfile:
         gpu = {k: sum(s.elapsed_time(e) for s, e in self.gpu[k]) / n for k in GPU_PHASES}
         busy_us, lm, calls, sync_us, groups = summarize_kernels(self.prof.events(), self.width, DeviceType.CUDA)
         busy = busy_us / 1000 / n
+        traced_wall = kernel_ms / n
+        uncovered = traced_wall - busy if 0 < busy <= traced_wall else None
         result = dict(
             arm=self.describe, width=self.width, clean_steps=[a, b], kernel_steps=[b, self.kernel_end],
             microbatches_per_step=dict(clean=clean_mb / n, kernels=self.kernel_microbatches / n),
-            clean=dict(wall_ms=self.clean_ms / n, host_ms=host, gpu_ms=gpu, gpu_idle_ms=self.clean_ms / n - busy),
-            kernels=dict(wall_ms=kernel_ms / n, busy_ms=busy, host_sync_ms=sync_us / 1000 / n,
+            clean=dict(wall_ms=self.clean_ms / n, host_ms=host, gpu_ms=gpu),
+            kernels=dict(wall_ms=traced_wall, busy_ms=busy, uncovered_ms=uncovered, host_sync_ms=sync_us / 1000 / n,
                          lm_head_ms={k: v / 1000 / n for k, v in sorted(lm.items())},
                          calls_per_step={k: v / n for k, v in sorted(calls.items())},
                          top_kernels_ms=[[k, v / 1000 / n] for k, v in
@@ -228,7 +230,8 @@ class NestedProfile:
         short = dict(arm=self.describe, wall=round(result["clean"]["wall_ms"], 2),
                      build=round(host["build"], 2), upload=round(host["upload"], 2),
                      gpu_backward=round(gpu["backward"], 2), busy=round(busy, 2),
-                     idle=round(result["clean"]["gpu_idle_ms"], 2),
+                     profiled_wall=round(traced_wall, 2),
+                     profiled_uncovered_ms=round(uncovered, 2) if uncovered is not None else None,
                      lm_head={k: round(v, 2) for k, v in result["kernels"]["lm_head_ms"].items()})
         self.print0("PROFILE_SUMMARY " + json.dumps(short), console=True)
         return result
