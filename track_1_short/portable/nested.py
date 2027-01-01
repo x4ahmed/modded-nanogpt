@@ -3,14 +3,16 @@
 The original stride sweep still chooses a sorted parent set once per virtual rank.
 Conditioned on that set, the weighted sum of exponentials estimates its normalizer
 without bias. Taking the log or dividing by that estimate introduces bias.
+WIDTH is RTX_NESTED_WIDTH: 8,192 (default) or 12,288 (6,144 exact + 6,144 tail at the floor).
 """
 import numpy as np
 
 from track_1_short.config import COPY_TOKEN_ID
+from track_1_short.portable.config import NESTED_WIDTH
 from track_1_short.stratified_softmax import CHUNK_ROWS, EXACT_IDS, MIN_TAIL_IDS
 
 PARENT = 14336
-WIDTH = 8192
+WIDTH = NESTED_WIDTH
 STEPS = range(883, 1254)  # zero based, pinned to the 1,495-update #464 schedule
 
 

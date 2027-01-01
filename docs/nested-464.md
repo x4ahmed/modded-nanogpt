@@ -1,42 +1,59 @@
 # Nested stage-2 sampling (#464 port)
 
 Branch `experiment/nested-464` from `experiment/multirate-461` c374595 (the #464 port; local baseline 3.298781 ±
-0.000937, 835.2 s, seeds 1400-1404). Knob `RTX_NESTED=1` (default 0 = the #464 port). A speed idea: fewer lm_head
-columns on stage 2a/b. Code: `track_1_short/portable/nested.py` (the subsample), `portable/sampled.py` (host build and
-upload), `perf/kernels/cplm.py` (one stratified LUT kernel per width; direct dW densify for the nested width),
-`portable/config.py` (knob), `train_gpt_rtx.py` (start-up check, proof lines). Built 2027-01-01 without an idea-review
-doc; reviewed and committed the same day. Status: **built, CPU-tested, not yet run on a GPU.**
+0.000937, 835.2 s, seeds 1400-1404). Knobs `RTX_NESTED=1` (default 0 = the #464 port) and `RTX_NESTED_WIDTH=8192`
+(default) or `12288`. A speed idea: fewer lm_head columns on stage 2a/b. Code: `track_1_short/portable/nested.py`
+(the subsample), `portable/sampled.py` (host build, upload, warmup edges), `sampled_softmax.py` (the `NestedSampledLoss`
+type), `perf/kernels/cplm.py` (one stratified LUT kernel per width; `NestedCPLMCrossEntropy`), `portable/config.py`
+(knobs), `train_gpt_rtx.py` (start-up check, proof lines). Built 2027-01-01 without an idea-review doc; reviewed and
+committed the same day; the 12,288 arm added by the user the same day.
+
+Status: 8,192 smoke **passed** at c557268 (below); the 12,288 arm and the loss-type change need the smoke again
+(all three checks). Pool not run.
 
 ## What changes
 
 On steps 883-1253 (371 steps, stage 2a/b) the record gives each rank one 14,336-wide candidate set for its 49,152
 rows: every target, `<copy>`, and stride-sweep negatives (`CandidateBuilder`). The port runs a rank's rows as two
 24,576-row microbatches that share that set. With the knob, the host still builds the record's 14,336 set (the
-parent), then each microbatch gets its own 8,192-wide subset of it:
+parent), then each microbatch gets its own subset of it, `RTX_NESTED_WIDTH` columns wide:
 
 - **exact part**: the microbatch's own targets and `<copy>`, filled up to 6,144 with the parent's most frequent ids
   (the rank's target counts before this step), rounded up to a multiple of 8 (the fp8 kernel loads 8 columns at a
   time). Weight 1.
-- **tail**: 8,192 − exact ids drawn uniformly, without replacement, from the rest of the parent, weight
-  (14,336 − exact) / (8,192 − exact) = 4 at exact 6,144.
+- **tail**: width − exact ids drawn uniformly, without replacement, from the rest of the parent, weight
+  (14,336 − exact) / (width − exact).
+
+| Arm | Exact (floor) | Tail | Tail weight | Columns removed |
+| --- | --- | --- | --- | --- |
+| nested8192 | 6,144 | 2,048 | 4 | 6,144 of 14,336 (43%) |
+| nested12288 | 6,144 | 6,144 | 1.33 | 2,048 of 14,336 (14%) |
+
+12,288 is the tail length of the upstream stratified record (2026-12-02, #403's estimator with 6,144 exact + 6,144
+tail, now #464's late stage), but here the tail is drawn from the 14,336 set, not the whole vocabulary.
 
 The weighted sum of exponentials is an unbiased estimate of the parent's normalizer, so the loss approximates the
 record's own 14,336-wide loss (not the full softmax). Its log is biased low (Jensen), and the gradient is biased too;
 both shrink with the tail's share of the mass. The kernel is the late stage's stratified LUT kernel (exact-first
-sets), compiled for width 8,192. Steps outside 883-1253 keep the control's sets: the parent build is the record's,
-so the stride-sweep offsets and the rank target counts match the control after every step, and the late stratified
-stage (1254-1474) gets the same sets.
+sets), compiled for the nested width. Nested sets have their own loss type (`NestedSampledLoss`, through
+`NestedCPLMCrossEntropy`), so at both widths the backward keeps the fused dW densify of the ordinary head they
+replace, and a 12,288-wide subset never shares the late stratified input. Steps outside 883-1253 keep the control's
+sets: the parent build is the record's, so the stride-sweep offsets and the rank target counts match the control
+after every step, and the late stratified stage (1254-1474) gets the same sets. The warmup visits both edges of the
+block (882-883 and 1253-1254) at both widths: 1254 is not a stage start, and at 12,288 the width does not change
+there, so without this the late graph would compile on the clock.
 
 Cost: on 5,936 microbatches per run (371 steps × 8 ranks × 2), the logit GEMM, the CE kernel, the dX GEMM and the
-sampled dW (1 row in 4) run over 8,192 instead of 14,336 columns. Host side, each rank's build gets slower: 0.89 vs
-0.40 ms (laptop CPU, synthetic Zipf targets), so about +1.5 s per run on the clock. Start-up (untimed): one more
-NVRTC compile and two numerical checks of the 8,192-wide kernel.
+sampled dW (1 row in 4) run over the nested width instead of 14,336 columns. Host side, each rank's build gets
+slower: 0.89 vs 0.40 ms at 8,192 (laptop CPU, synthetic Zipf targets), about +1.5 s per run on the clock. Start-up
+(untimed): two numerical checks of the nested-width kernel (and one NVRTC compile at 8,192).
 
-## Choices made by the builder (not from a paper; confirm)
+## Choices made by the builder (not from a paper)
 
-- Width 8,192 (vocab-prune's best width), exact floor 6,144 and minimum tail 256 (the stratified builder's constants).
+- Width 8,192 (vocab-prune's best width); 12,288 added by the user (2027-01-01) for the upstream tail length. Exact
+  floor 6,144 and minimum tail 256 (the stratified builder's constants).
 - Frequency fill of the exact part (as the stratified builder does), and the tail drawn from the parent, not the
-  full vocabulary.
+  full vocabulary (user, 2027-01-01, for the 12,288 arm too).
 - Tail RNG seeded by (464, step, rank): the same draws for every training seed, like the record's stratified tail RNG.
 - Only steps 883-1253 (the 14,336 block). Next-token loss only: the start-up check refuses MTP or a prefix weight
   there (the #464 schedule has neither).
@@ -56,49 +73,54 @@ Cutting steps instead cost +4.3 mnat for −1.85% there (2 seeds), so pruning be
 
 ## Checks
 
-- CPU (`tests/test_nested_464.py`): the schedule (only 883-1253 change, 14,336 → 8,192, 5,936 chunks), sweep and
-  histogram parity with the control, every target in its set and mapped, `<copy>` exact, no duplicates, the weight
-  identity, the unbiased normalizer (4 disjoint draws), overflow and missing-`<copy>` errors, LUT dispatch by the live
-  width, the direct backward only for the nested width, the run-end check order, and the pair runner.
+- CPU (`tests/test_nested_464.py`, both widths): the schedule (only 883-1253 change, 5,936 chunks), warmup edges equal
+  to the control's, sweep and histogram parity with the control, every target in its set and mapped, `<copy>` exact,
+  no duplicates, the weight identity, the unbiased normalizer (4 equally likely draws), overflow and missing-`<copy>`
+  errors, the late 12,288 input kept apart and uncounted, the width knob, LUT dispatch by the live width, the backward
+  path by loss type, the run-end check order, and the pool runner.
 - GPU smoke (`tools/smoke_nested_464.sh`): `tests/check_rtx5090.py` with the knob off (no NESTED line), then
-  `--nested`: host replay of steps 0-1253 on all 8 ranks on the real data (all 5,936 sets checked), the 8,192 kernel
-  check at 6,144 and 6,152 exact columns, the device mapping on warmup steps 883 and 1253, 2 updates, validation.
-- Every pool run needs its proof lines: `NESTED run parent=14336 width=8192 steps=883-1253 lut=pass`,
+  `--nested --nested-width 8192` and `12288`: host replay of steps 0-1253 on all 8 ranks on the real data (all
+  5,936 sets checked), the nested-width kernel check at 6,144 and 6,152 exact columns, the device mapping on warmup
+  steps 883 and 1253, 2 updates, validation.
+- **Smoke 2027-01-01 at c557268 (8,192 only): all pass.** Off 9.123910, on 9.123918 (val loss after 2 updates);
+  762 of 5,936 chunks (13%) needed a bigger exact part, max 6,776, so the smallest 8,192 tail is 1,416 ids at weight
+  5.34 (at 12,288: 5,512 ids at weight 1.37); 40 nested warmup chunks.
+- Every pool run needs its proof lines: `NESTED run parent=14336 width=<W> steps=883-1253 lut=pass`,
   `NESTED warmup chunks=...`, `NESTED complete chunks=5936 grown=...`; the control must have none. A run that
   misses a chunk prints `final_val_loss` and then fails without a `SCREEN_RESULT`.
 
 ## Judging (user, 2027-01-01: no fixed rule)
 
-- One pool: 5 pairs, seeds 1400-1404, one allocation, one command (`tools/run_nested_464.py`). Each pair has a fresh
-  control (pr464): the vocab-prune analog saved 1.64%, less than the 1.8% drift seen between sessions (MoD,
-  2027-01-01). Even seeds run the control first, odd seeds the candidate first.
-- Per pair: loss delta (candidate − control, mnat) and time change (%). The result is judged against the noise this
+- One pool: seeds 1400-1404, one allocation, one command (`tools/run_nested_464.py`): per seed a fresh control
+  (pr464) and both arms, 15 runs. Fresh controls because the vocab-prune analog saved 1.64%, less than the 1.8% drift
+  seen between sessions (MoD, 2027-01-01). The order rotates with the seed (seed % 3), so each arm takes every slot.
+- Per seed and arm: loss delta (arm − control, mnat) and time change (%). The result is judged against the noise this
   project has measured, not a fixed threshold: paired same-session loss deltas SD ~0.5 mnat (vocab-prune 965-1106
   ±0.51, pr414-stratified ±0.58), same-seed reruns ~1 mnat, paired time SD ~0.2% (vocab-prune ±0.16%), and the
   vocab-prune 681-964 analog above (+1.6 mnat / −1.64%).
 
 ## Commands (RTX 5090)
 
-Setup once (login node):
+Setup once (login node); later updates: `git -C ~/speed-run/modded-nanogpt-nested-464 pull --ff-only`.
 
 ```bash
 cd ~/speed-run/modded-nanogpt && git fetch -q origin && git worktree add ../modded-nanogpt-nested-464 experiment/nested-464 && mkdir -p ../modded-nanogpt-nested-464/logs
 ```
 
-In a GPU shell inside tmux (`tmux new -s nested464`, then `srun --gres=gpu:rtx5090:1 --time=05:00:00 --pty bash`):
+In a GPU shell inside tmux (`tmux new -s nested464`, then `srun --gres=gpu:rtx5090:1 --time=06:00:00 --pty bash`):
 
 ```bash
 . ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt-nested-464 && export DATA_PATH=$HOME/speed-run/modded-nanogpt
 bash tools/smoke_nested_464.sh 2>&1 | tee logs/smoke-nested464.console.txt
 ```
 
-Only if it ends with `SMOKE_SUMMARY all=pass` (10 runs; at ~15 min per run, as in the ideas-464 pool, about
-2.5 h):
+Only if it ends with `SMOKE_SUMMARY all=pass` (15 runs; at ~15 min per run, as in the ideas-464 pool, about
+3.75 h):
 
 ```bash
 python -u tools/run_nested_464.py --seeds 1400 1401 1402 1403 1404 2>&1 | tee logs/pool-nested464.console.txt
 grep -h "^PAIR_COMPLETE" logs/pool-nested464.console.txt
 ```
 
-Each finished pair also writes `logs/pairs/nested464-<UTC>-<pid>/seed-<seed>.json`. Ctrl-C stops the pool; finished
-pairs stay.
+Each finished seed also writes `logs/pairs/nested464-<UTC>-<pid>/seed-<seed>.json`. Ctrl-C stops the pool; finished
+seeds stay.

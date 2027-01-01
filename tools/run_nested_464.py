@@ -1,11 +1,12 @@
 """Paired RTX 5090 runs of nested stage-2 sampling (docs/nested-464.md): per seed a fresh #464 control (pr464) and
-the candidate (nested464, RTX_NESTED=1) in the same allocation, order alternating by seed parity.
+both candidates (nested8192, nested12288: RTX_NESTED=1 at RTX_NESTED_WIDTH 8192 / 12288) in the same allocation.
+The arm order rotates with the seed (seed % 3), so each arm takes every position.
 
     python -u tools/run_nested_464.py --seeds 1400 1401 1402 1403 1404
 
 Each arm is one run_rtx.sh process. A run is accepted only with the #464 cadence line, the final validation, one
-SCREEN_RESULT and its result file, and (candidate) the three NESTED proof lines; the control must have none.
-Per seed: logs/pairs/nested464-<UTC>-<pid>/seed-<seed>.json and a PAIR_COMPLETE line.
+SCREEN_RESULT and its result file, and (candidates) the three NESTED proof lines at the arm's width; the control must
+have none. Per seed: logs/pairs/nested464-<UTC>-<pid>/seed-<seed>.json and one PAIR_COMPLETE line per candidate.
 """
 import argparse
 from datetime import datetime, timezone
@@ -21,6 +22,14 @@ ROOT = Path(__file__).resolve().parents[1]
 OVERRIDES = """TRAIN_SEED NUM_SCHEDULED_ITERATIONS THREE_MAP_BANKS TAPER_BATCH_UNITS MLP_TANGENT_GAIN
 PR416_PARALLEL_RANK PR416_PARALLEL_RELU PR416_FACTOR_LR SPEC_LARGE SPEC_SMALL FILTER_POWER FILTER_BANKS
 SPECTRUM_SOURCE POLAR_MODE MOE_MARGIN_OVERRIDE""".split()
+CONTROL = "pr464"
+ARMS = {CONTROL: None, "nested8192": 8192, "nested12288": 12288}  # label -> RTX_NESTED_WIDTH (None: control)
+
+
+def arm_order(seed):
+    arms = list(ARMS)
+    shift = seed % len(arms)
+    return arms[shift:] + arms[:shift]
 
 
 def read_result(out, arm, seed):
@@ -30,11 +39,12 @@ def read_result(out, arm, seed):
     if len(lines) != 1 or "MULTIRATE run (PR #464 cadence)" not in log or "step:1495/1495 val_loss:" not in log:
         raise ValueError(f"{label}: missing #464 cadence, final validation or single result")
     proofs = re.findall(r"^NESTED .+$", log, re.M)
-    if arm == "nested464":
-        if (len(proofs) != 3 or proofs[0] != "NESTED run parent=14336 width=8192 steps=883-1253 lut=pass"
+    width = ARMS[arm]
+    if width:
+        if (len(proofs) != 3 or proofs[0] != f"NESTED run parent=14336 width={width} steps=883-1253 lut=pass"
                 or not re.fullmatch(r"NESTED warmup chunks=[1-9]\d*", proofs[1])
                 or not re.fullmatch(r"NESTED complete chunks=5936 grown=\d+", proofs[2])):
-            raise ValueError(f"{label}: missing nested proof")
+            raise ValueError(f"{label}: missing nested proof at width {width}")
     elif proofs:
         raise ValueError(f"{label}: nested sampling enabled on control")
     result = json.loads(lines[0])
@@ -46,30 +56,34 @@ def read_result(out, arm, seed):
     return result
 
 
-def run_pair(folder, seed):
-    order = ["pr464", "nested464"]
-    if seed % 2:
-        order.reverse()
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("RTX_", "SCREEN_", "TRACK1_", "SPEEDRUN_")) and k not in OVERRIDES}
-    env.setdefault("DATA_PATH", str(Path.home() / "speed-run" / "modded-nanogpt"))
+def run_seed(folder, seed):
+    order = arm_order(seed)
+    base_env = {k: v for k, v in os.environ.items()
+                if not k.startswith(("RTX_", "SCREEN_", "TRACK1_", "SPEEDRUN_")) and k not in OVERRIDES}
+    base_env.setdefault("DATA_PATH", str(Path.home() / "speed-run" / "modded-nanogpt"))
     results = {}
     for arm in order:
         out = folder / f"seed-{seed}" / arm
         out.mkdir(parents=True, exist_ok=False)
-        env.update(RTX_NESTED=str(int(arm == "nested464")), RTX_SEEDS=str(seed),
-                   RTX_LABEL=arm, TRACK1_OUTPUT_DIR=str(out))
+        # A fresh environment per arm: nothing of one arm's knobs reaches the next.
+        env = dict(base_env, RTX_NESTED=str(int(ARMS[arm] is not None)), RTX_SEEDS=str(seed), RTX_LABEL=arm,
+                   TRACK1_OUTPUT_DIR=str(out))
+        if ARMS[arm]:
+            env["RTX_NESTED_WIDTH"] = str(ARMS[arm])
         print(f"PAIR_START seed={seed} arm={arm} out={out}", flush=True)
-        subprocess.run(["bash", "run_rtx.sh"], cwd=ROOT, env=env.copy(), check=True)
+        subprocess.run(["bash", "run_rtx.sh"], cwd=ROOT, env=env, check=True)
         results[arm] = read_result(out, arm, seed)
-    base, candidate = results["pr464"], results["nested464"]
-    loss_delta = candidate["nll"] - base["nll"]
-    time_pct = 100 * (candidate["ms"] / base["ms"] - 1)
-    summary = dict(seed=seed, order=order, runs=results, loss_delta=loss_delta, time_change_percent=time_pct)
+    base = results[CONTROL]
+    deltas = {}
+    for arm, width in ARMS.items():
+        if width:
+            deltas[arm] = dict(loss_delta=results[arm]["nll"] - base["nll"],
+                               time_change_percent=100 * (results[arm]["ms"] / base["ms"] - 1))
     with (folder / f"seed-{seed}.json").open("x", encoding="utf-8") as file:
-        json.dump(summary, file, indent=2)
-    print(f"PAIR_COMPLETE seed={seed} loss_delta={loss_delta:+.6f} time_change_percent={time_pct:+.3f} "
-          f"dir={folder}", flush=True)
+        json.dump(dict(seed=seed, order=order, runs=results, deltas=deltas), file, indent=2)
+    for arm, d in deltas.items():
+        print(f"PAIR_COMPLETE seed={seed} arm={arm} loss_delta={d['loss_delta']:+.6f} "
+              f"time_change_percent={d['time_change_percent']:+.3f} dir={folder}", flush=True)
 
 
 def main():
@@ -82,7 +96,7 @@ def main():
     folder = ROOT / "logs" / "pairs" / f"nested464-{stamp}-{os.getpid()}"
     folder.mkdir(parents=True, exist_ok=False)
     for seed in args.seeds:
-        run_pair(folder, seed)
+        run_seed(folder, seed)
 
 
 if __name__ == "__main__":

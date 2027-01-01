@@ -59,6 +59,7 @@ def configure(args):
     os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
     if args.nested:
         os.environ["RTX_NESTED"] = "1"
+        os.environ["RTX_NESTED_WIDTH"] = str(args.nested_width)
     # polar-switch, as run_rtx.sh finds it: the record's /opt/polar-switch, else ~/opt/polar-switch (the cluster).
     home_polar = Path.home() / "opt" / "polar-switch"
     if "POLAR_SWITCH_DIR" not in os.environ and not Path("/opt/polar-switch").is_dir() and home_polar.is_dir():
@@ -202,7 +203,7 @@ def run_check(args):
             nonlocal microbatch
             if step in trainer.nested.STEPS and trainer.rtx.NESTED:
                 spec = trainer.nested
-                inputs = instance.sampled.loss_inputs[spec.WIDTH]
+                inputs = instance.sampled.nested_inputs
                 inverse = inputs.slabs[2]
                 targets = args[1]
                 pos = inputs.target_pos[:targets.numel()]
@@ -263,9 +264,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=int, default=999)
     parser.add_argument("--nested", action="store_true", help="Exercise nested #464 sampling during warmup")
+    parser.add_argument("--nested-width", type=int, choices=(8192, 12288), default=8192,
+                        help="With --nested: the subsets' width (RTX_NESTED_WIDTH)")
     parser.add_argument("--val-seq-len", type=int, choices=(65536, 262144), default=65536,
                         help="Diagnostic validation packing; default 65536, not a frozen baseline.")
     args = parser.parse_args()
+    if args.nested_width != 8192 and not args.nested:
+        parser.error("--nested-width needs --nested")
     os.chdir(ROOT)
     sys.path.insert(0, str(ROOT))
     (ROOT / "logs").mkdir(exist_ok=True)

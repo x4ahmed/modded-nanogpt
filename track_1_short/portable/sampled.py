@@ -7,7 +7,8 @@ P = 24576. Here every virtual rank r keeps the record's own two builders at rank
 (portable/data.py), so every set is the one rank r would build. A rank slice runs as microbatches_per_rank
 microbatches: on a shared-set step they all read the rank's one set; on a stratified step the slice has as many
 microbatches as the record has chunks, so microbatch m IS chunk m (a one-chunk ChunkedSampledLoss).
-With RTX_NESTED=1 each of the two microbatches subsamples the shared 14,336 set independently (nested.py).
+With RTX_NESTED=1 each of the two microbatches subsamples the shared 14,336 set independently (nested.py), at
+RTX_NESTED_WIDTH columns, through its own NestedSampledLoss (so a 12,288-wide subset is never taken for a late set).
 
 Each microbatch's rows are gathered from the current fp8 lm_head cache right before its forward, after the step's fp8
 refresh. Microbatches run forward and backward one after another on one stream, so a set's buffers are never
@@ -23,6 +24,7 @@ from track_1_short.portable.config import NESTED, VIRTUAL_WORLD
 from track_1_short.sampled_softmax import (
     CandidateBuilder,
     ChunkedSampledLoss,
+    NestedSampledLoss,
     SampledLoss,
     _gather_dual_fp8_kernel,
     _stage_index,
@@ -48,9 +50,10 @@ class PortableSampledSoftmax:
                 if len(stage.mtp_weights_start) != 1 or schedule.prefix_weight(step) != 0:
                     raise ValueError("Nested sampling supports next-token loss only")
                 self.counts[step] = nested.WIDTH
-        p_values = sorted(set(self.counts) - {0})
+        nested_steps = set(nested.STEPS) if NESTED else set()
+        p_values = sorted({c for s, c in enumerate(self.counts) if c and s not in nested_steps})
         assert p_values
-        # The host still builds the full 14,336 parent even when the device sees only 8,192 columns.
+        # The host still builds the full 14,336 parent even when the device sees only nested.WIDTH columns.
         max_p = max(max(p_values), nested.PARENT) if NESTED else max(p_values)
         self.builders = [CandidateBuilder(vocab_size, max_p, max_rank_rows) for _ in range(VIRTUAL_WORLD)]
         self.stratified = ([StratifiedBuilder(vocab_size, max_rank_rows, r) for r in range(VIRTUAL_WORLD)]
@@ -66,13 +69,21 @@ class PortableSampledSoftmax:
         for p in p_values:
             rows = torch.zeros(p, model_dim, dtype=e4m3, device=device)
             rows_t = torch.zeros(model_dim, p, dtype=e4m3, device=device)
-            if (p == STRATIFIED_WIDTH and self.stratified_steps) or (NESTED and p == nested.WIDTH):
+            if p == STRATIFIED_WIDTH and self.stratified_steps:
                 tail_meta = torch.tensor([[float(p), 1.0]], dtype=torch.float32, device=device)
                 self.loss_inputs[p] = ChunkedSampledLoss(slabs=(rows, rows_t, vocab_pos), target_pos=target_pos,
                                                          prefix_pos=prefix_pos, tail_meta=tail_meta, chunks=1, width=p)
             else:
                 self.loss_inputs[p] = SampledLoss(rows=rows, rows_t=rows_t, target_pos=target_pos,
                                                   prefix_pos=prefix_pos, vocab_pos=vocab_pos)
+        self.nested_inputs = None
+        if NESTED:
+            w = nested.WIDTH
+            self.nested_inputs = NestedSampledLoss(
+                slabs=(torch.zeros(w, model_dim, dtype=e4m3, device=device),
+                       torch.zeros(model_dim, w, dtype=e4m3, device=device), vocab_pos),
+                target_pos=target_pos, prefix_pos=prefix_pos,
+                tail_meta=torch.tensor([[float(w), 1.0]], dtype=torch.float32, device=device), chunks=1, width=w)
         self.built = None
         self.reset()
 
@@ -89,7 +100,12 @@ class PortableSampledSoftmax:
         self.prefix_table = prefix_table
 
     def count_change_steps(self) -> list[int]:
-        return [s for s in range(1, len(self.counts)) if self.counts[s] != self.counts[s - 1]]
+        steps = {s for s in range(1, len(self.counts)) if self.counts[s] != self.counts[s - 1]}
+        if NESTED:
+            # The set's kind changes at both ends of the nested block even where its width does not (12,288 meets
+            # the late stratified width at 1254): warm up both sides, so no graph compiles on the clock.
+            steps |= {nested.STEPS.start, nested.STEPS.stop}
+        return sorted(steps)
 
     def assert_warmup_covers(self, warmup_steps):
         key = lambda s: (self.counts[s], _stage_index(self.schedule, s))
@@ -134,11 +150,12 @@ class PortableSampledSoftmax:
         T = target_pos.shape[0]
         mb = T // num_microbatches
         lo, hi = m * mb, (m + 1) * mb
-        inputs = self.loss_inputs[P]
+        nested_step = NESTED and step in nested.STEPS
+        inputs = self.nested_inputs if nested_step else self.loss_inputs[P]
         inputs.target_pos[:mb].copy_(torch.from_numpy(target_pos[lo:hi]))
         if prefix_pos is not None:
             inputs.prefix_pos[:mb].copy_(torch.from_numpy(prefix_pos[lo:hi]))
-        elif NESTED and P == nested.WIDTH:
+        elif nested_step:
             # The shared buffer can still hold prefix indices from stage 1.
             inputs.prefix_pos[:mb].fill_(-1)
             self.nested_chunks += 1

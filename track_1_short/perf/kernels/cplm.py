@@ -48,7 +48,7 @@ from track_1_short.perf.kernels.cross_entropy import (
     _ce_lut_minb,
 )
 from track_1_short.perf.kernels.sampled_cross_entropy import sampled_densify, sampled_densify2
-from track_1_short.sampled_softmax import ChunkedSampledLoss
+from track_1_short.sampled_softmax import ChunkedSampledLoss, NestedSampledLoss
 from track_1_short.stratified_softmax import WIDTH as STRATIFIED_WIDTH
 
 STRATIFIED_CE_LUT_SMEM = (3 * 256 * 32 + 256) * 4
@@ -962,6 +962,7 @@ class StratifiedCPLMCrossEntropy(torch.autograd.Function):
         ctx.n_predict = mtp_c.shape[0]
         ctx.scales = (x_s, w_s, grad_s)
         ctx.chunks = chunks
+        ctx.direct = False  # NestedCPLMCrossEntropy sets it
         return losses
 
     @staticmethod
@@ -972,9 +973,10 @@ class StratifiedCPLMCrossEntropy(torch.autograd.Function):
         rows_t = saved[chunks:2 * chunks]
         vocab_pos = saved[2 * chunks:3 * chunks]
         chunk_rows = x_f8.shape[0] // chunks
-        # A nested microbatch replaces an ordinary sampled head. Keep its fused
-        # dW transpose + densify and leave the original late-stage path alone.
-        direct = chunks == 1 and grad_inputs[0].shape[1] != STRATIFIED_WIDTH
+        # A nested set (NestedCPLMCrossEntropy) replaces an ordinary sampled head: keep that head's fused
+        # dW transpose + densify. The late stratified path stays as it was, at any width.
+        direct = ctx.direct
+        assert chunks == 1 or not direct
         grad_x, grad_ws = [], []
         for k in range(chunks):
             r = slice(k * chunk_rows, (k + 1) * chunk_rows)
@@ -1000,6 +1002,17 @@ class StratifiedCPLMCrossEntropy(torch.autograd.Function):
                 grad_w.add_(dense)
         return (torch.cat(grad_x), None, None, None, None, grad_w, None, None, None, None,
                 d_pc_cat * grad_output, d_as_cat * grad_output, *([None] * (3 * chunks)))
+
+
+class NestedCPLMCrossEntropy(StratifiedCPLMCrossEntropy):
+    """StratifiedCPLMCrossEntropy for a NestedSampledLoss (the port's RTX_NESTED=1): same forward, and the backward
+    keeps the fused dW densify of the ordinary sampled head it replaces. Chosen by type, not width, because a
+    12,288-wide nested set has the late stratified width."""
+    @staticmethod
+    def forward(ctx, *args):
+        losses = StratifiedCPLMCrossEntropy.forward(ctx, *args)
+        ctx.direct = True
+        return losses
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1053,7 +1066,8 @@ def cplm_loss(m, x, input_seq, target_seq, seqlens, mtp_weights, prefix_weight, 
     if m.training:
         if isinstance(sampled_loss, ChunkedSampledLoss):
             n = target_seq.size(0)
-            return StratifiedCPLMCrossEntropy.apply(
+            loss_fn = NestedCPLMCrossEntropy if isinstance(sampled_loss, NestedSampledLoss) else StratifiedCPLMCrossEntropy
+            return loss_fn.apply(
                 xf, mtp_weights, sampled_loss.target_pos[:n], sampled_loss.prefix_pos[:n], prefix_weight,
                 m.lm_head.weight, sampled_loss.tail_meta,
                 m.lm_head.x_s, m.lm_head.w_s, m.lm_head.grad_s, p_copy, a_sink, *sampled_loss.slabs)

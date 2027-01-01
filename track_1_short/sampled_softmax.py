@@ -134,6 +134,13 @@ class ChunkedSampledLoss:
         return tuple(out)
 
 
+class NestedSampledLoss(ChunkedSampledLoss):
+    """A one-chunk exact-first set that stands in for an ordinary sampled head (the port's RTX_NESTED=1,
+    portable/nested.py). Same fields; the loss gives it that head's fused dW densify
+    (cplm.NestedCPLMCrossEntropy), whatever its width."""
+    __slots__ = ()
+
+
 class CandidateBuilder:
     """Host half of the candidate build: numpy only, no device work, so it can run on a worker thread.
 
