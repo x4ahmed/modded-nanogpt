@@ -8,7 +8,8 @@ type), `perf/kernels/cplm.py` (one stratified LUT kernel per width; `NestedCPLMC
 (knobs), `train_gpt_rtx.py` (start-up check, proof lines). Built 2027-01-01 without an idea-review doc; reviewed and
 committed the same day; the 12,288 arm added by the user the same day.
 
-Status: smoke passed; pool running (2 of 5 seeds below). No speed gain seen; 8,192 costs about 1 mnat.
+Status: smoke passed; pool running (3 of 5 seeds below). No speed gain seen; 8,192 costs about 1.2 mnat.
+Profile hook built (below), waiting for the pool to finish.
 
 ## What changes
 
@@ -104,6 +105,8 @@ Cutting steps instead cost +4.3 mnat for −1.85% there (2 seeds), so pruning be
 | --- | --- | --- |
 | 1400 (12288, control, 8192) | +0.92 mnat / +2.19% | +0.28 mnat / +3.12% |
 | 1401 (control, 8192, 12288) | +1.16 mnat / −1.82% | +0.43 mnat / +4.00% |
+| 1402 (8192, 12288, control) | +1.43 mnat / −0.87% | +0.96 mnat / −0.90% |
+| **mean, n = 3** | **+1.17 ± 0.26 SD mnat / -0.16 ± 2.10 SD%** | **+0.56 ± 0.36 SD mnat / +2.07 ± 2.61 SD%** |
 
 Time against the control by segment (s); steps 0-874 and 1275-end run the same code in every arm:
 
@@ -114,7 +117,10 @@ Time against the control by segment (s); steps 0-874 and 1275-end run the same c
 | 1401 nested8192 | −5.9 | −5.6 | −3.8 |
 | 1401 nested12288 | +19.1 | +16.0 | −1.4 |
 
-- Loss: 8,192 about +1 mnat in both seeds (vocab-prune's 965-1106 cut: +1.0); 12,288 within noise.
+- Loss: 8,192 costs about +1.2 mnat, positive in all 3 seeds with SD 0.26 (vocab-prune's cuts: +1.0 and +1.6);
+  12,288 about +0.6 mnat, also 3 of 3, smaller.
+- Time after 3 seeds: no gain in either arm. Pair SD is 2.1-2.6%, so even 5 seeds leave a standard error near 1%;
+  the pool cannot settle a ~2% speed change. (Segment split below: seeds 1400-1401.)
 - Time: identical-code segments swing by up to 19 s (~4%) between runs in one allocation, as large as the
   effect, so wall time cannot resolve ~2% here in a few seeds. In the block, 8,192 got +6.5 / −5.6 s against about
   −18 s expected from the vocab-prune analog (13.7 s over 284 steps); 12,288 was slower in the block both times, but
