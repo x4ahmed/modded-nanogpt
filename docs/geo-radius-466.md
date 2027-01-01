@@ -3,7 +3,11 @@
 Branch `experiment/geo-radius-466` from `experiment/rtx-466` 82ef865 (the #466 port, docs/rtx-466.md). Knob
 `RTX_GEO_RADIUS` = `off` (default, #466: 0.25 and 0.25) | `balanced` (up 0.1875, down 0.375) | `reverse` (up 0.3125,
 down 0.125). Proposed 2027-01-01 in an idea review, built at the user's request with both variants. Status: **built,
-CPU-tested, not yet run on a GPU.**
+CPU-tested; smoke passed 2027-01-01.** Pool not run yet.
+
+Smoke (2027-01-01 at 1ac200b, all pass): #466's Geo kernels match the fp64 reference on the RTX 5090 (worst error
+1.1e-5 of the update's size, tolerance 2e-3, all four gain cases); off, balanced and reverse each passed with their
+proof lines and step-64 gains; validation after 2 updates 9.106134 / 9.106215 / 9.106082.
 
 ## What changes
 
