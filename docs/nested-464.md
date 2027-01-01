@@ -166,7 +166,7 @@ Result (2027-01-01 at 952b872, seed 1400, one run per arm; logs/profile-nested46
 | step wall time (clean window) | 628.51 | 665.88 | +37.38 |
 | step wall time (profiled window) | 1768.90 | 1825.26 | +56.36 |
 | recorded device activity (profiled window) | 1569.71 | 1609.29 | +39.58 |
-| uncovered time (profiled window) | 199.19 | 215.97 | +16.78 |
+| uncovered time (profiled window) | 199.20 | 215.97 | +16.78 |
 
 - Each output operation ran 16 times per step in both arms. If the measured 19.35 ms saving carried through
   unchanged for all 371 affected steps, it would save 7.18 s (about 0.86% of an 835 s run) before overhead.
@@ -176,6 +176,11 @@ Result (2027-01-01 at 952b872, seed 1400, one run per arm; logs/profile-nested46
 - The profiler slowed steps by 2.7–2.8×. Commit `952b872` subtracted busy time from a different window, producing
   negative idle estimates. Mixing the windows also makes the apparent 56 ms increase outside the head unreliable.
   The source of the clean-window slowdown remains unresolved.
+- Reanalysis of the original JSON files with `d400f2a` found that the largest increase among groups in both
+  top 30 lists was 0.33 ms/step (attention backward). The largest decrease was 17.25 ms/step (a cuBLAS GEMM).
+  The ten displayed group deltas sum to −16.63 ms/step. They can overlap the output-head measurements.
+  The comparison excludes groups appearing in only one list and smaller kernels. It cannot establish the cause
+  of the slowdown. The table uses the original JSON precision before rounding each displayed value.
 - Since `d400f2a`, the comparison script recomputes uncovered time from the two profiled measurements even for
   old JSON files. It counts the dW GEMM once and compares kernel groups present in both top 30 lists.
   Use the updated script with the original profile directory to inspect them without another GPU run.
