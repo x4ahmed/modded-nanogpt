@@ -65,3 +65,25 @@ run (about 16 min, 59 logged steps) and the summary, into `logs/rtx461-geostats-
 . ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt-geo-stats-466 && git pull --ff-only && export DATA_PATH=$HOME/speed-run/modded-nanogpt
 bash tools/run_geo_stats_466.sh 2>&1 | tee logs/geostats.console.txt
 ```
+
+## Result (2027-01-01, d6dec16, seed 1400, one run)
+
+Run `logs/rtx461-geostats-20270101T220321Z-1940608` (copied locally under this worktree's `logs/`): 1,463 steps,
+final loss 3.297999, 830.9 s with the logging on, peak 17.34 GiB, 59 records.
+
+- **Expert loads are even.** After step 25 every expert holds 9.3-16.3% of its layer's tokens (10.1-14.3% from stage
+  2; even is 12.5%). The only starved experts were at step 25 (layer 8 one expert at 0 tokens, layers 1 and 6 at
+  2.0-2.4%). Rotation does not track load (rank correlation up -0.12, down -0.05; least-used / most-used 1.00), nor does
+  the gradient-halves agreement (+0.10 / +0.12; difference -0.01 / -0.02).
+- **Q/K heads rotate alike.** Within a layer the heads' rotation differs by a CV of 4-5% (max/min 1.1). The Q/K norms
+  grow about 6x (4 to 24), almost all before step 800, then stay flat. Rotation per step falls from 5.8e-2 rad at
+  step 0 to 2.1e-3 at step 1450, as in the other banks.
+- **Up/down radius.** The proposed log-radius changes mostly move together (raw correlation 0.94 dense, 1.00 experts).
+  After removing each step's common trend: experts still 0.75 correlated, so balanced and reverse change their
+  output-scale variance by at most 3%; the 4 dense MLPs 0.23 correlated with more noise in the up projection (sd 7.6e-4
+  vs 4.6e-4), where balanced would cut that variance to 0.75x and reverse raise it to 1.36x.
+- Bank norms grow 3-6x over the run (Q/K per head 5.8-6.0x, V/O 3.9x, dense 3.0x, experts 3.2x).
+
+Verdicts (docs/ideas-466.md): expert-specific geometry, drop (balanced loads, no load dependence); Q/K angle control,
+drop (no per-head spread; the norm growth is early, so radius control would act like a large early Q/K LR increase);
+asymmetric radius, at most a small effect in the 4 dense MLPs, none in the experts.
