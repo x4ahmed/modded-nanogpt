@@ -8,8 +8,8 @@ type), `perf/kernels/cplm.py` (one stratified LUT kernel per width; `NestedCPLMC
 (knobs), `train_gpt_rtx.py` (start-up check, proof lines). Built 2027-01-01 without an idea-review doc; reviewed and
 committed the same day; the 12,288 arm added by the user the same day.
 
-Status: smoke passed; pool running (3 of 5 seeds below). No speed gain seen; 8,192 costs about 1.2 mnat.
-Profile hook built (below), waiting for the pool to finish.
+Status: smoke passed; pool stopped by the user after 3 of 5 seeds (2027-01-01; seed 1403's partial runs not
+counted). No speed gain seen; 8,192 costs about 1.2 mnat. Profile (below) running.
 
 ## What changes
 
