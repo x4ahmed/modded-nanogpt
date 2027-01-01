@@ -14,9 +14,13 @@ Every 25 steps of the timed run (all 8 virtual ranks), one line of `geo-stats-<l
 - `experts`: each MoE layer's per-expert token counts over the whole step, all microbatches (the router's counts, summed
   on the device in `model/moe.py`; off by default, the compiled graph is then unchanged).
 - `banks`: for every matrix of `qk_bank`, `vo_bank`, `mlp_bank` and `moe_bank`, from the fp32 master before and after
-  the optimizer step: radius, applied change in log radius, applied rotation angle. `qk_q` and `qk_k`: the same per head
-  for the Q rows and the K rows.
+  the optimizer step: radius, applied change in log radius, applied rotation angle (NaN for a zero matrix, such as
+  the zero-initialized down projections at step 0). `qk_q` and `qk_k`: the same per Q head and per K head, in the
+  model's own layout: slot j of `qk_bank` belongs to layer `ATTN_BANK_ORDER[j]` and holds all its Q heads, then all
+  its K heads, paired into ANVIL groups (so one group is two Q heads or two K heads); narrow layers read only the first
+  64 of each head's 128 rows, and only the rows a layer reads are measured. Each record also carries this layout.
 - `grads`: per matrix, the first four rank slices' gradient against the last four's: cosine and both norms.
+- A check: every MoE layer's counts must add up to the step's tokens, or the run stops.
 
 A console line per logged step: `GEO_STATS step N; expert share min .. max ..; theta median ..; moe grad cos median ..`.
 
@@ -40,9 +44,13 @@ How the numbers feed the ideas (judged on what they show, no fixed thresholds):
 
 CPU (`tests/test_geo_stats.py`): the fp32 master from its halves, rotation and radius against known rotations, the
 halves cosine, the hooks on a logged and a skipped step (a fake optimizer), the summary on synthetic records, the
-wiring and the knob. CPU 59/59. Not yet run on a GPU.
+wiring and the knob. CPU 62/62. Quick check of d2cc7a3 passed on the 5090 (2027-01-01); the fixed version not yet run.
 
-## Commands (RTX 5090, after the geo-radius pool)
+Fix 2027-01-01 (from a parallel session's review of d2cc7a3): the first version split each `qk_bank` group into
+rows 0-127 and 128-255 as if they were one head's Q and K; they are two heads of the same kind. Logs from d2cc7a3
+have no layout and the summary refuses them.
+
+## Commands (RTX 5090)
 
 Setup once (login node):
 
@@ -50,11 +58,10 @@ Setup once (login node):
 cd ~/speed-run/modded-nanogpt && git fetch -q origin && git worktree add ../modded-nanogpt-geo-stats-466 analysis/geo-stats-466 && mkdir -p ../modded-nanogpt-geo-stats-466/logs
 ```
 
-In a GPU shell: a quick check (warmup, 2 updates, one logged step), then the run (about 16 min) and the summary:
+In a GPU shell, `tools/run_geo_stats_466.sh` runs the quick check (warmup, 2 updates, one logged step), the seed-1400
+run (about 16 min, 59 logged steps) and the summary, into `logs/rtx461-geostats-<UTC>-<pid>/`:
 
 ```bash
-. ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt-geo-stats-466 && export DATA_PATH=$HOME/speed-run/modded-nanogpt
-python tests/check_rtx5090.py --env RTX_GEO_STATS=1 2>&1 | grep -E "RTX5090_CHECK|GEO_STATS"
-RTX_GEO_STATS=1 RTX_SEEDS=1400 RTX_LABEL=geostats bash run_rtx.sh 2>&1 | grep -E "^GEO_STATS run|^final_val_loss"
-python tools/geo_stats_summary.py logs/rtx461-geostats-*/geo-stats-geostats_s1400.jsonl
+. ~/venvs/nanogpt/bin/activate && cd ~/speed-run/modded-nanogpt-geo-stats-466 && git pull --ff-only && export DATA_PATH=$HOME/speed-run/modded-nanogpt
+bash tools/run_geo_stats_466.sh 2>&1 | tee logs/geostats.console.txt
 ```

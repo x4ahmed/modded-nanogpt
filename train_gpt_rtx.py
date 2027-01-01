@@ -55,8 +55,8 @@ from track_1_short.config import (
 from track_1_short.data import cu_seqlens_rows
 from track_1_short.distributed import setup_distributed
 from track_1_short.exact_levers import LEVERS as EXACT_LEVERS, MLP_GRAD_IN_PLACE
-from track_1_short.model.gpt import ATTN_LAYERS, GPT, PAIRED_HEAD_LAYERS, layer_windows
-from track_1_short.model.moe import MOE_EXPERTS, MOE_HIDDEN, MOE_TOPK
+from track_1_short.model.gpt import ATTN_BANK_ORDER, ATTN_LAYERS, GPT, PAIRED_HEAD_LAYERS, layer_windows
+from track_1_short.model.moe import MOE_EXPERTS, MOE_HIDDEN, MOE_LAYERS, MOE_TOPK
 from track_1_short.model.prefix_prediction import build_prefix_table_bucket
 from track_1_short.ngram_table import (NGRAM_ADAM_PERIOD4_START, NGRAM_ADAM_PERIOD8_START, NGRAM_DIM, NGRAM_VOCAB_SIZE,
                                       is_update_step)
@@ -133,7 +133,7 @@ class Trainer:
         n = microbatch_count(stage.batch_size)
         loss_sum = torch.zeros((), dtype=torch.float32, device=self.device)
         stats = self.stats
-        stats.begin_step(step)
+        stats.begin_step(step, stage.batch_size)
         for i, rank_slice in enumerate(slices):
             # The record's candidate set(s) of this rank on this step, from its own slice (portable/sampled.py).
             self.sampled.build_rank(step, rank_slice.rank, rank_slice.targets.numpy(), n)
@@ -383,7 +383,8 @@ def main():
         tables = LocalTables(ngram, value_embeds, is_update_step)
         if rtx.GEO_STATS:
             stats_out = study / f"geo-stats-{rates['name']}.jsonl"
-            trainer.stats = GeoStats(rtx.GEO_STATS_EVERY, stats_out, print0, uncompiled, optimizer, grads)
+            trainer.stats = GeoStats(rtx.GEO_STATS_EVERY, stats_out, print0, uncompiled, optimizer, grads,
+                                     ATTN_BANK_ORDER, MOE_LAYERS)
             print0(f"GEO_STATS run every {rtx.GEO_STATS_EVERY} steps out={stats_out}", console=True)
         canon_mask_builder = BackgroundCanonicalMask(model.vocab_size, owner=True, print0=print0)
         # The mask's H2D goes out in chunks between the steps after the last intermediate validation (record #404).

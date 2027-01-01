@@ -5,7 +5,7 @@
 1. Expert loads: each MoE layer's per-expert token share per logged step (min, max, how often an expert is below 5%).
 2. Expert rotation and gradient noise against load (steps >= 64, when Geo also moves the down projections): the rank
    correlation across a layer's 8 experts between share and rotation angle, and between share and the two halves'
-   gradient cosine; and the least-used expert's value over the most-used one's.
+   gradient cosine. Compare angles by ratio and signed gradient cosines by difference.
 3. Q/K per head: the spread of rotation angles across heads (Q and K rows apart), and how far their norms drift.
 4. Up/down radius: the proposed log-radius changes of each MLP and expert pair (applied change / 0.25), their
    correlation, and the output-scale variance 2 g_up x_up + g_down x_down would have for #466, balanced and reverse.
@@ -53,6 +53,12 @@ def moe_index(layer, proj, expert):
 
 
 def summarize(records):
+    if not records or "layout" not in records[0]:
+        raise ValueError("Missing head layout. Re-run the diagnostic with the corrected Q/K logger.")
+    layout = records[0]["layout"]
+    if any(r["layout"] != layout for r in records):
+        raise ValueError("Inconsistent head layouts")
+    n = layout["num_heads"]
     lines = [f"{len(records)} logged steps, {records[0]['step']}..{records[-1]['step']}"]
     # 1. Expert loads.
     lines.append("1. expert token shares per layer: median over steps of min / max share, steps with an expert < 5%")
@@ -64,37 +70,49 @@ def summarize(records):
         mins = [min(s[k]) for s in shares.values()]
         maxs = [max(s[k]) for s in shares.values()]
         low = sum(1 for m in mins if m < 0.05) / max(len(mins), 1)
-        lines.append(f"   layer {k}: min {med(mins):.3f} max {med(maxs):.3f}; below 5% in {100 * low:.0f}% of steps; "
+        lines.append(f"   layer {layout['moe_layers'][k]}: min {med(mins):.3f} max {med(maxs):.3f}; below 5% in {100 * low:.0f}% of steps; "
                      f"lowest seen {min(mins, default=float('nan')):.4f}")
     # 2. Rotation and gradient noise against load.
     late = [r for r in records if r["step"] >= GEO_FROM and r["step"] in shares]
     for name, get in (("rotation angle", lambda r: r["banks"]["moe_bank"]["theta"]),
                       ("gradient halves cosine", lambda r: r["grads"]["moe_bank"]["cos"])):
-        rho, ratio = {0: [], 1: []}, {0: [], 1: []}
+        rho, contrast = {0: [], 1: []}, {0: [], 1: []}
+        cosine = name == "gradient halves cosine"
         for rec in late:
             values = get(rec)
             for k in range(LAYERS):
                 s = shares[rec["step"]][k]
-                lo, hi = min(range(EXPERTS), key=lambda e: s[e]), max(range(EXPERTS), key=lambda e: s[e])
                 for proj in (0, 1):
-                    v = [values[moe_index(k, proj, e)] for e in range(EXPERTS)]
-                    rho[proj].append(spearman(s, v))
-                    if v[hi]:
-                        ratio[proj].append(v[lo] / v[hi])
+                    ids = [moe_index(k, proj, e) for e in range(EXPERTS)]
+                    valid = list(range(EXPERTS))
+                    if cosine:
+                        grad = rec["grads"]["moe_bank"]
+                        valid = [e for e, i in enumerate(ids) if grad["n1"][i] and grad["n2"][i]]
+                    if len(valid) < 2:
+                        continue
+                    v = [values[i] for i in ids]
+                    rho[proj].append(spearman([s[e] for e in valid], [v[e] for e in valid]))
+                    lo, hi = min(valid, key=s.__getitem__), max(valid, key=s.__getitem__)
+                    if s[lo] != s[hi] and (cosine or v[hi]):
+                        contrast[proj].append(v[lo] - v[hi] if cosine else v[lo] / v[hi])
+        op = "-" if cosine else "/"
         lines.append(f"2. experts, share vs {name} (steps >= {GEO_FROM}): median rank correlation up {med(rho[0]):+.2f} "
-                     f"down {med(rho[1]):+.2f}; least-used / most-used up {med(ratio[0]):.2f} down {med(ratio[1]):.2f}")
+                     f"down {med(rho[1]):+.2f}; least-used {op} most-used up {med(contrast[0]):.2f} down {med(contrast[1]):.2f}")
     # 3. Q/K per head.
     for half in ("q", "k"):
         cvs, spans, drift = [], [], []
         for rec in records:
             b = rec["banks"][f"qk_{half}"]
-            th = [t for t, r in zip(b["theta"], b["r"]) if r > 0]
-            if len(th) > 1 and st.mean(th) > 0:
-                cvs.append(st.pstdev(th) / st.mean(th))
-                spans.append(max(th) / max(min(th), 1e-30))
+            if len(b["theta"]) != n * len(layout["attention_layers"]):
+                raise ValueError("Invalid number of Q/K heads")
+            for start in range(0, len(b["theta"]), n):
+                th = [b["theta"][i] for i in range(start, start + n) if b["r"][i] > 0]
+                if len(th) > 1 and st.mean(th) > 0:
+                    cvs.append(st.pstdev(th) / st.mean(th))
+                    spans.append(max(th) / max(min(th), 1e-30))
         first, last = records[0]["banks"][f"qk_{half}"]["r"], records[-1]["banks"][f"qk_{half}"]["r"]
         drift = [b / a for a, b in zip(first, last) if a > 0]
-        lines.append(f"3. {half.upper()} heads: rotation spread across heads, median CV {med(cvs):.2f}, max/min "
+        lines.append(f"3. {half.upper()} heads: rotation spread within layers, median CV {med(cvs):.2f}, max/min "
                      f"{med(spans):.1f}; norm last/first median {med(drift):.3f} (range {min(drift, default=0):.3f}-"
                      f"{max(drift, default=0):.3f})")
     # 4. Up/down radius.
@@ -118,7 +136,7 @@ def summarize(records):
         base = var["off (#466)"]
         lines.append(f"4. up/down proposed log-radius changes: sd up {math.sqrt(vu):.2e} down {math.sqrt(vd):.2e}, "
                      f"correlation {corr:+.2f}; output-scale variance vs #466: " +
-                     ", ".join(f"{k} {v / base:.2f}x" for k, v in var.items()))
+                     (", ".join(f"{k} {v / base:.2f}x" for k, v in var.items()) if base > 0 else "undefined (zero variance)"))
     # 5. Norm drift per bank.
     drift = []
     for bank in ("qk_bank", "vo_bank", "mlp_bank", "moe_bank"):
