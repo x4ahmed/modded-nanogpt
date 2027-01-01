@@ -9,7 +9,8 @@ type), `perf/kernels/cplm.py` (one stratified LUT kernel per width; `NestedCPLMC
 committed the same day; the 12,288 arm added by the user the same day.
 
 Status: smoke passed; pool stopped by the user after 3 of 5 seeds (2027-01-01; seed 1403's partial runs not
-counted). No speed gain seen; 8,192 costs about 1.2 mnat. Profile (below) running.
+counted). 8,192 costs about 1.2 mnat; the profile caps its saving at the lm_head's 19 ms per step (7 s per run,
+0.9%), and the nested run was slower outside the lm_head.
 
 ## What changes
 
@@ -129,7 +130,7 @@ Time against the control by segment (s); steps 0-874 and 1275-end run the same c
   0 graph breaks, so the nested loss compiles fully. No recompile-limit warnings in the pool logs.
 - Open: where the column saving goes (kernel time or CPU-side gaps): the profile below (user, 2027-01-01) measures it.
 
-## Profile (control against 8,192; `RTX_PROFILE_STEPS`, built 2027-01-01, not yet run)
+## Profile (control against 8,192; `RTX_PROFILE_STEPS`, built 2027-01-01, run 2027-01-01)
 
 `track_1_short/portable/nested_profile.py`, wired into `train_gpt_rtx.py` (off unless `RTX_PROFILE_STEPS=a:b`,
 which needs `RTX_MAX_STEPS >= 2b - a`). `tools/profile_nested_464.sh` runs the control, then the 8,192 arm, each to
@@ -146,6 +147,35 @@ block, one stage and one attention window (checked at start-up):
 - GPU idle (the GPU waiting on the CPU) = the clean window's wall time − the profiled window's busy time.
 - Each measure is ms per step (16 microbatches); the table also checks 16 calls per step for each lm_head part.
   Per run: `logs/profile-nested464-<UTC>/<arm>/profile-prof-<arm>_s1400.json`, and `compare.txt`.
+
+Result (2027-01-01 at 952b872, seed 1400, one run per arm; logs/profile-nested464-20270101T201606Z in the
+../modded-nanogpt-nested-464-prof worktree), ms per step (16 microbatches):
+
+| Measure | Control | nested8192 | Difference |
+| --- | --- | --- | --- |
+| lm_head: logit GEMM | 15.54 | 9.93 | −5.61 |
+| lm_head: dX GEMM | 17.28 | 9.09 | −8.20 |
+| lm_head: dW op (incl. its GEMM 4.01 → 2.50) | 6.31 | 4.05 | −2.26 |
+| lm_head: weighted CE kernel | 7.47 | 4.23 | −3.24 |
+| lm_head: row gather | 0.13 | 0.08 | −0.05 |
+| **lm_head total** | **46.73** | **27.38** | **−19.35** |
+| host: candidate construction | 7.03 | 11.48 | +4.45 |
+| host: forward / backward call | 214.37 / 277.13 | 236.38 / 299.53 | +22.01 / +22.39 |
+| GPU: forward / backward (events) | 226.58 / 277.17 | 239.67 / 300.76 | +13.09 / +23.59 |
+| step wall time (clean window) | 628.51 | 665.88 | +37.38 |
+
+- The column cut works on the GPU as designed: the lm_head kernels take 19.4 ms less per step (41%), 16 calls each
+  per step in both arms. Over the 371 nested steps that is 7.2 s per run, about 0.9%: the most the cut can save on
+  the 5090. The lm_head is only 7% of a control step here.
+- Candidate construction costs 4.5 ms more per step (1.7 s per run), as measured on the laptop.
+- Outside the lm_head kernels the nested forward and backward took about 56 ms more GPU time per step (3.5 ms per
+  microbatch), with 22 ms more host time in each call; cause not identified. One 16-step window per arm, so part of
+  it may be node noise (the pool's block segments did not show +14 s per run).
+- Tool fault: the profiled window ran 2.8x slower than the clean one and its "busy" union came out larger than the
+  clean wall time (GPU idle negative), probably because copy events span host delays under the profiler. Ignore the
+  busy, idle and profiled-wall rows.
+- Price: +1.17 mnat is about 0.11 s on #461 (93 ms per mnat, 0.44% of the record), so even the best case (0.9% minus
+  0.2% for the host build) leaves about 0.2%, far from the 0.3 s (1.2%) a PR needs.
 
 ## Commands (RTX 5090)
 
