@@ -8,8 +8,7 @@ type), `perf/kernels/cplm.py` (one stratified LUT kernel per width; `NestedCPLMC
 (knobs), `train_gpt_rtx.py` (start-up check, proof lines). Built 2027-01-01 without an idea-review doc; reviewed and
 committed the same day; the 12,288 arm added by the user the same day.
 
-Status: 8,192 smoke **passed** at c557268 (below); the 12,288 arm and the loss-type change need the smoke again
-(all three checks). Pool not run.
+Status: smoke passed; pool running (2 of 5 seeds below). No speed gain seen; 8,192 costs about 1 mnat.
 
 ## What changes
 
@@ -98,6 +97,32 @@ Cutting steps instead cost +4.3 mnat for −1.85% there (2 seeds), so pruning be
   project has measured, not a fixed threshold: paired same-session loss deltas SD ~0.5 mnat (vocab-prune 965-1106
   ±0.51, pr414-stratified ±0.58), same-seed reruns ~1 mnat, paired time SD ~0.2% (vocab-prune ±0.16%), and the
   vocab-prune 681-964 analog above (+1.6 mnat / −1.64%).
+
+## Results (pool 2027-01-01, logs/pairs/nested464-20270101T164641Z-1887323; in progress)
+
+| Seed (run order) | nested8192 loss / time | nested12288 loss / time |
+| --- | --- | --- |
+| 1400 (12288, control, 8192) | +0.92 mnat / +2.19% | +0.28 mnat / +3.12% |
+| 1401 (control, 8192, 12288) | +1.16 mnat / −1.82% | +0.43 mnat / +4.00% |
+
+Time against the control by segment (s); steps 0-874 and 1275-end run the same code in every arm:
+
+| Seed, arm | Steps 0-874 | Steps 875-1274 (block) | Steps 1275-end |
+| --- | --- | --- | --- |
+| 1400 nested8192 | +11.2 | +6.5 | +0.4 |
+| 1400 nested12288 | +14.1 | +12.0 | −0.3 |
+| 1401 nested8192 | −5.9 | −5.6 | −3.8 |
+| 1401 nested12288 | +19.1 | +16.0 | −1.4 |
+
+- Loss: 8,192 about +1 mnat in both seeds (vocab-prune's 965-1106 cut: +1.0); 12,288 within noise.
+- Time: identical-code segments swing by up to 19 s (~4%) between runs in one allocation, as large as the
+  effect, so wall time cannot resolve ~2% here in a few seeds. In the block, 8,192 got +6.5 / −5.6 s against about
+  −18 s expected from the vocab-prune analog (13.7 s over 284 steps); 12,288 was slower in the block both times, but
+  also slower before it.
+- `tests/check_rtx5090.py` with `TORCH_LOGS=graph_breaks`, knob off and `--nested --nested-width 12288`: both pass,
+  0 graph breaks, so the nested loss compiles fully. No recompile-limit warnings in the pool logs.
+- Open: where the column saving goes (kernel time or CPU-side gaps). A kernel profile of a nested step against a
+  control step would separate the two.
 
 ## Commands (RTX 5090)
 
