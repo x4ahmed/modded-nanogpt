@@ -7,8 +7,8 @@
    correlation across a layer's 8 experts between share and rotation angle, and between share and the two halves'
    gradient cosine. Compare angles by ratio and signed gradient cosines by difference.
 3. Q/K per head: the spread of rotation angles across heads (Q and K rows apart), and how far their norms drift.
-4. Up/down radius: the proposed log-radius changes of each MLP and expert pair (applied change / 0.25), their
-   correlation, and the output-scale variance 2 g_up x_up + g_down x_down would have for #466, balanced and reverse.
+4. Up/down radius: compare consecutive samples of each matrix's proposed log-radius change. Evaluate the variance
+   of 2 g_up x_up + g_down x_down at fixed proposals, separately by dense layer and for experts.
 5. Norm drift of every bank over the run.
 """
 import json
@@ -115,35 +115,37 @@ def summarize(records):
         lines.append(f"3. {half.upper()} heads: rotation spread within layers, median CV {med(cvs):.2f}, max/min "
                      f"{med(spans):.1f}; norm last/first median {med(drift):.3f} (range {min(drift, default=0):.3f}-"
                      f"{max(drift, default=0):.3f})")
-    # 4. Up/down radius.
-    xu, xd = [], []
-    for rec in records:
-        if rec["step"] < GEO_FROM:
+    # 4. Separate the common training trend from short-term differences. Samples are 25 updates apart
+    # by default, so these changes still include drift. Keep each projection paired with its own history.
+    lines.append("4. Differences between successive logged updates from step 64, fixed #466 proposals.")
+    lines.append("   Log output-scale variance ratios are descriptive, not predicted validation losses.")
+    post = [r for r in records if r["step"] >= GEO_FROM]
+    dense = (0, 2, 4, 10)  # #466 _MLP_LIVE_LAYERS in gpt.py
+    groups = [(f"dense layer {layer}", "mlp_bank", [(2*i, 2*i+1)]) for i, layer in enumerate(dense)]
+    groups.append(("all experts", "moe_bank", [(moe_index(k, 0, e), moe_index(k, 1, e))
+                                              for k in range(LAYERS) for e in range(EXPERTS)]))
+    for label, bank, pairs in groups:
+        rows = [r["banks"][bank]["dlogr"] for r in post]
+        deltas = [((b[i] - a[i]) / G, (b[j] - a[j]) / G)
+                  for a, b in zip(rows, rows[1:]) for i, j in pairs]
+        if len(deltas) < 2:
             continue
-        mlp, moe = rec["banks"]["mlp_bank"]["dlogr"], rec["banks"]["moe_bank"]["dlogr"]
-        pairs = [(mlp[2 * s], mlp[2 * s + 1]) for s in range(len(mlp) // 2)]
-        pairs += [(moe[moe_index(k, 0, e)], moe[moe_index(k, 1, e)]) for k in range(LAYERS) for e in range(EXPERTS)]
-        for u, d in pairs:
-            if u or d:
-                xu.append(u / G)
-                xd.append(d / G)
-    if len(xu) > 2:
+        xu, xd = zip(*deltas)
         vu, vd = st.pvariance(xu), st.pvariance(xd)
         mu, md = st.mean(xu), st.mean(xd)
         cov = sum((a - mu) * (b - md) for a, b in zip(xu, xd)) / len(xu)
         corr = cov / math.sqrt(vu * vd) if vu and vd else float("nan")
         var = {k: 4 * u * u * vu + d * d * vd + 4 * u * d * cov for k, (u, d) in VARIANTS.items()}
         base = var["off (#466)"]
-        lines.append(f"4. up/down proposed log-radius changes: sd up {math.sqrt(vu):.2e} down {math.sqrt(vd):.2e}, "
-                     f"correlation {corr:+.2f}; output-scale variance vs #466: " +
+        lines.append(f"   {label}: baseline SD {math.sqrt(max(base, 0)):.2e}, correlation {corr:+.2f}, " +
                      (", ".join(f"{k} {v / base:.2f}x" for k, v in var.items()) if base > 0 else "undefined (zero variance)"))
     # 5. Norm drift per bank.
     drift = []
     for bank in ("qk_bank", "vo_bank", "mlp_bank", "moe_bank"):
         first, last = records[0]["banks"][bank]["r"], records[-1]["banks"][bank]["r"]
         ratios = [b / a for a, b in zip(first, last) if a > 0]
-        drift.append(f"{bank} {med(ratios):.3f}")
-    lines.append("5. norm last/first, median per bank: " + ", ".join(drift))
+        drift.append(f"{bank} {med(ratios):.3f} ({len(ratios)}/{len(first)})")
+    lines.append("5. Median norm last/first, nonzero starting weights only (included/total): " + ", ".join(drift))
     return "\n".join(lines)
 
 

@@ -26,19 +26,14 @@ A console line per logged step: `GEO_STATS step N; expert share min .. max ..; t
 
 ## Summary
 
-`python tools/geo_stats_summary.py <file>` prints: (1) expert shares per layer (median min and max, how often an expert
-is below 5%, lowest seen); (2) for steps >= 64, the rank correlation across a layer's experts between share and
-rotation angle, and between share and gradient-halves cosine, with the least-used over most-used ratio; (3) Q and K
-rotation spread across heads and their norm drift; (4) the up/down pairs' proposed log-radius changes (applied / 0.25),
-their correlation, and the output-scale variance #466, balanced and reverse would give under that covariance; (5) norm
-drift per bank.
+Run `python tools/geo_stats_summary.py <file>` to see per-layer expert shares, rotation, gradient agreement,
+within-layer Q/K head spread and changes in matrix norms. For the least-used and most-used experts the tool compares
+angles by ratio and gradient cosines by difference. The norm comparison excludes weights initialized at zero.
 
-How the numbers feed the ideas (judged on what they show, no fixed thresholds):
-- Expert-specific geometry is worth building if some experts stay well under 1/8 of their layer's tokens and their
-  rotation or gradient noise tracks their load.
-- Q/K angle control is worth building only if rotation differs a lot across heads; if it is even, it is a Q/K
-  learning-rate change, which had no gain here before (qk-damp-461).
-- For the radius variants being pooled, section 4 says which split the measured covariance favours.
+Section 4 compares consecutive samples of each matrix's proposed log-radius change (applied change divided by 0.25)
+after the first 64 steps. It reports the variance of the change in the radial contribution to log output scale,
+holding the observed proposals fixed. Sampling every 25 updates leaves some training drift in this measure.
+The experiment itself would change the optimization trajectory. Only matched runs can measure the effect on loss.
 
 ## Checks
 
@@ -71,7 +66,7 @@ bash tools/run_geo_stats_466.sh 2>&1 | tee logs/geostats.console.txt
 Run `logs/rtx461-geostats-20270101T220321Z-1940608` (copied locally under this worktree's `logs/`): 1,463 steps,
 final loss 3.297999, 830.9 s with the logging on, peak 17.34 GiB, 59 records.
 
-- **Expert loads are even.** After step 25 every expert holds 9.3-16.3% of its layer's tokens (10.1-14.3% from stage
+- **Expert loads are even.** After step 25 the sampled shares span 8.5-16.9% of its layer's tokens (10.1-14.3% from stage
   2; even is 12.5%). The only starved experts were at step 25 (layer 8 one expert at 0 tokens, layers 1 and 6 at
   2.0-2.4%). Rotation does not track load (rank correlation up -0.12, down -0.05; least-used / most-used 1.00), nor does
   the gradient-halves agreement (+0.10 / +0.12; difference -0.01 / -0.02)). Each expert's mean share over steps >= 64 is
@@ -83,24 +78,25 @@ final loss 3.297999, 830.9 s with the logging on, peak 17.34 GiB, 59 records.
   matrix is nonzero: Q/K 3.9x against 2.6-3.4x for every MLP and expert projection), 93% of it by step 800. Q/K's angle
   per step falls 17x from step 100 to 1450 against 9-12x in the other banks, matching the extra norm growth (the angle
   per step goes as the learning rate over the norm).
-- **Up/down radius noise is too small to matter.** The applied log-radius changes stay positive and fall with the
-  learning rate (about 2e-3 per step at step 200, 5e-5 to 1e-4 at step 1200): the norms never settle at a
-  weight-decay equilibrium (the decay sits inside ANVIL's proposal, so the radial gain scales it too). Noise, as the
-  change between consecutive records of the same matrix: experts' up and down are 0.95 correlated, so balanced and
-  reverse change their output-scale noise by at most 1%; the 4 dense MLPs are 0.28 correlated (balanced 0.81x, reverse
-  1.29x), but that noise is about 5.5e-4 of log output scale per step (0.05%), against a mean growth of 2.5e-3.
-- **What the radius arms change instead.** Moving radial gain between the projections moves norm growth between them,
-  in all 88 matrices: balanced would leave the up norms about 16-23% smaller and the down norms 32-88% larger at the
-  end than #466; reverse the up norms 16-30% larger and the down norms 32-47% smaller (low ends if the norm's absolute
-  growth scales with the gain, high ends if its log growth does). The angle per step goes as 1/norm, so this is an
-  up/down step-size rebalance of roughly 15-90%, whose sign this run cannot predict.
-- The summary tool's items 4 and 5 mislead: item 4's variances are across steps, so the training trend dominates them
-  (hence its 0.98 correlation); item 5 divides by step 0, where the down projections are zero, so its MLP and expert
-  numbers cover the up projections only. The numbers above come from the raw records.
+- **The radius effect is concentrated in dense layer 10.** The original pooled summary mixed the training trend
+  with short-term changes. Its correlation of 0.98 cannot establish the size of gradient noise. Recomputing on
+  55 differences between consecutive samples from steps 75 through 1450 yields the following variance ratios.
+  The original GPU log and summary remain unchanged.
 
-Verdicts (corrected 2027-01-01 after a re-check; docs/ideas-466.md): expert-specific geometry, drop (loads stay near
-1/8; nothing tracks load). Q/K angle control, open: its drop rule was "the Q/K norms barely move", and they drift the
-most of any bank; only a per-head or per-layer version is ruled out. Geo's radius damping on qk_bank at #466's
-g = 0.25 (angle unchanged) would raise Q/K's angle per step by about 2.6-3.9x from step 800 on, so it needs a gain
-choice first. Asymmetric radius: its stated reason (less output-scale noise) does not hold anywhere; a pool would test
-the up/down step-size rebalance above instead, with no prior on its sign.
+| Projection pairs | Balanced vs #466 | Reverse vs #466 |
+|---|---:|---:|
+| Dense layer 0 | 1.04× | 1.03× |
+| Dense layer 2 | 1.03× | 1.01× |
+| Dense layer 4 | 1.03× | 1.00× |
+| Dense layer 10 | 0.71× | 1.42× |
+| All 40 experts | 0.99× | 1.01× |
+
+Layer 10 contributes 69% of the sum of the four dense layers' baseline variances. Its balanced ratio stays below
+one within each of the first three batch stages (0.65×, 0.71×, 0.64×). Removing the five largest absolute
+baseline differences for that layer gives 0.75×. These checks all use the same seed.
+
+**Verdict.** No additional diagnostic run is needed before testing the radius gains. Expert load scaling has little
+support. Uniform rotation weakens the case for separate head gains. The large Q/K norm growth leaves a shared
+Q/K schedule worth investigating, although the run cannot establish that the growth hurts loss. The radius pool
+tests how shifting the relative update sizes of up and down projections affects loss. Start with one seed and a
+fresh control. If a global split is inconclusive, layer 10 is the most specific follow-up suggested by these data.

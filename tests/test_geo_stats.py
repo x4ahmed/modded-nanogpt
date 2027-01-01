@@ -171,7 +171,7 @@ class TestSummary(unittest.TestCase):
 
     def test_numbers(self):
         records = []
-        for step in (0, 75, 100):
+        for step in (0, 75, 100, 125):
             counts = [[10.0 * (e + 1) for e in range(8)] for _ in range(5)]
             theta = [0.0] * 80
             cos = [0.0] * 80
@@ -182,7 +182,7 @@ class TestSummary(unittest.TestCase):
                         m = (2 * k + proj) * 8 + e
                         theta[m] = 0.001 * (8 - e)  # busier experts turn less
                         cos[m] = 0.1 * e  # and have cleaner gradients
-                        dlogr[m] = G * (0.01 * (e + 1) if proj == 0 else 0.02 * (e + 1))
+                        dlogr[m] = G * (0.01 * (e + 1) if proj == 0 else 0.02 * (e + 1)) * step
             heads = dict(r=[1.0, 1.0 + step / 1000] * 2, dlogr=[0.0] * 4, theta=[0.001, 0.002, 0.01, 0.02])
             layout = dict(num_heads=2, attention_layers=[0, 3], moe_layers=MOE)
             records.append(dict(step=step, experts=counts, layout=layout,
@@ -199,7 +199,10 @@ class TestSummary(unittest.TestCase):
         self.assertIn("share vs gradient halves cosine (steps >= 64): median rank correlation up +1.00 down +1.00", text)
         self.assertIn("least-used - most-used up -0.70 down -0.70", text)
         self.assertIn("Q heads: rotation spread within layers, median CV 0.33, max/min 2.0", text)
-        self.assertIn("correlation +1.00", text)  # down = 2 x up in every pair
+        self.assertIn("correlation +1.00", text)  # down = 2 x up in every expert pair
+        self.assertIn("balanced 1.27x, reverse 0.77x", text)
+        self.assertIn("dense layer 10: baseline SD 0.00e+00", text)
+        self.assertIn("undefined (zero variance)", text)
 
 
 G = 0.25
