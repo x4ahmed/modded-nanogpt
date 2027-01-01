@@ -16,6 +16,8 @@ under PORTABLE and default to values sized for one 32 GB RTX 5090:
   RTX_WARMUP_RANKS       rank slices per warmup step (default 1: compiles every graph and exercises the
                          accumulation path; the warmup is untimed and its state is discarded).
   RTX_MAX_STEPS          stop after this many optimizer steps (smoke tests); the run then validates.
+  RTX_GEO_STATS          1 to log #466's geometry every RTX_GEO_STATS_EVERY steps (default 25) of the timed run
+                         into TRACK1_OUTPUT_DIR/geo-stats.jsonl (portable/geo_stats.py). Diagnostic only.
 """
 import math
 import os
@@ -32,6 +34,11 @@ VAL_SEQ_LEN = int(os.environ.get("RTX_VAL_SEQ_LEN", "262144"))
 EVAL_CE_SLAB_ROWS = int(os.environ.get("RTX_EVAL_CE_SLAB_ROWS", "4096"))
 WARMUP_RANKS = int(os.environ.get("RTX_WARMUP_RANKS", "1"))
 MAX_STEPS = int(os.environ["RTX_MAX_STEPS"]) if os.environ.get("RTX_MAX_STEPS") else None
+if os.environ.get("RTX_GEO_STATS", "0") not in ("0", "1"):
+    raise ValueError("RTX_GEO_STATS must be 0 or 1")
+GEO_STATS = os.environ.get("RTX_GEO_STATS", "0") == "1"
+GEO_STATS_EVERY = int(os.environ.get("RTX_GEO_STATS_EVERY", "25"))
+assert GEO_STATS_EVERY >= 1
 
 assert MAX_MICROBATCH_TOKENS % 2048 == 0, "microbatches are whole 2048-token units"
 assert NGRAM_DIVISOR >= 1 and NGRAM_DIVISOR & (NGRAM_DIVISOR - 1) == 0 and NGRAM_DIVISOR <= 2048

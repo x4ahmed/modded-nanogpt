@@ -1,0 +1,140 @@
+"""Summarize an RTX_GEO_STATS log (portable/geo_stats.py) into the numbers that decide docs/ideas-466.md's follow-ups.
+
+    python tools/geo_stats_summary.py logs/<run>/geo-stats-<label>.jsonl
+
+1. Expert loads: each MoE layer's per-expert token share per logged step (min, max, how often an expert is below 5%).
+2. Expert rotation and gradient noise against load (steps >= 64, when Geo also moves the down projections): the rank
+   correlation across a layer's 8 experts between share and rotation angle, and between share and the two halves'
+   gradient cosine; and the least-used expert's value over the most-used one's.
+3. Q/K per head: the spread of rotation angles across heads (Q and K rows apart), and how far their norms drift.
+4. Up/down radius: the proposed log-radius changes of each MLP and expert pair (applied change / 0.25), their
+   correlation, and the output-scale variance 2 g_up x_up + g_down x_down would have for #466, balanced and reverse.
+5. Norm drift of every bank over the run.
+"""
+import json
+import math
+import statistics as st
+import sys
+from pathlib import Path
+
+LAYERS, EXPERTS, GEO_FROM, G = 5, 8, 64, 0.25
+VARIANTS = {"off (#466)": (0.25, 0.25), "balanced": (0.1875, 0.375), "reverse": (0.3125, 0.125)}
+
+
+def ranks(xs):
+    order = sorted(range(len(xs)), key=lambda i: xs[i])
+    out = [0.0] * len(xs)
+    i = 0
+    while i < len(order):
+        j = i
+        while j + 1 < len(order) and xs[order[j + 1]] == xs[order[i]]:
+            j += 1
+        for k in range(i, j + 1):
+            out[order[k]] = (i + j) / 2
+        i = j + 1
+    return out
+
+
+def spearman(a, b):
+    ra, rb = ranks(a), ranks(b)
+    ma, mb = st.mean(ra), st.mean(rb)
+    num = sum((x - ma) * (y - mb) for x, y in zip(ra, rb))
+    den = math.sqrt(sum((x - ma) ** 2 for x in ra) * sum((y - mb) ** 2 for y in rb))
+    return num / den if den else float("nan")
+
+
+def med(xs):
+    xs = [x for x in xs if x == x]
+    return st.median(xs) if xs else float("nan")
+
+
+def moe_index(layer, proj, expert):
+    return (layer * 2 + proj) * EXPERTS + expert
+
+
+def summarize(records):
+    lines = [f"{len(records)} logged steps, {records[0]['step']}..{records[-1]['step']}"]
+    # 1. Expert loads.
+    lines.append("1. expert token shares per layer: median over steps of min / max share, steps with an expert < 5%")
+    shares = {}
+    for rec in records:
+        if rec.get("experts"):
+            shares[rec["step"]] = [[c / max(sum(layer), 1.0) for c in layer] for layer in rec["experts"]]
+    for k in range(LAYERS):
+        mins = [min(s[k]) for s in shares.values()]
+        maxs = [max(s[k]) for s in shares.values()]
+        low = sum(1 for m in mins if m < 0.05) / max(len(mins), 1)
+        lines.append(f"   layer {k}: min {med(mins):.3f} max {med(maxs):.3f}; below 5% in {100 * low:.0f}% of steps; "
+                     f"lowest seen {min(mins, default=float('nan')):.4f}")
+    # 2. Rotation and gradient noise against load.
+    late = [r for r in records if r["step"] >= GEO_FROM and r["step"] in shares]
+    for name, get in (("rotation angle", lambda r: r["banks"]["moe_bank"]["theta"]),
+                      ("gradient halves cosine", lambda r: r["grads"]["moe_bank"]["cos"])):
+        rho, ratio = {0: [], 1: []}, {0: [], 1: []}
+        for rec in late:
+            values = get(rec)
+            for k in range(LAYERS):
+                s = shares[rec["step"]][k]
+                lo, hi = min(range(EXPERTS), key=lambda e: s[e]), max(range(EXPERTS), key=lambda e: s[e])
+                for proj in (0, 1):
+                    v = [values[moe_index(k, proj, e)] for e in range(EXPERTS)]
+                    rho[proj].append(spearman(s, v))
+                    if v[hi]:
+                        ratio[proj].append(v[lo] / v[hi])
+        lines.append(f"2. experts, share vs {name} (steps >= {GEO_FROM}): median rank correlation up {med(rho[0]):+.2f} "
+                     f"down {med(rho[1]):+.2f}; least-used / most-used up {med(ratio[0]):.2f} down {med(ratio[1]):.2f}")
+    # 3. Q/K per head.
+    for half in ("q", "k"):
+        cvs, spans, drift = [], [], []
+        for rec in records:
+            b = rec["banks"][f"qk_{half}"]
+            th = [t for t, r in zip(b["theta"], b["r"]) if r > 0]
+            if len(th) > 1 and st.mean(th) > 0:
+                cvs.append(st.pstdev(th) / st.mean(th))
+                spans.append(max(th) / max(min(th), 1e-30))
+        first, last = records[0]["banks"][f"qk_{half}"]["r"], records[-1]["banks"][f"qk_{half}"]["r"]
+        drift = [b / a for a, b in zip(first, last) if a > 0]
+        lines.append(f"3. {half.upper()} heads: rotation spread across heads, median CV {med(cvs):.2f}, max/min "
+                     f"{med(spans):.1f}; norm last/first median {med(drift):.3f} (range {min(drift, default=0):.3f}-"
+                     f"{max(drift, default=0):.3f})")
+    # 4. Up/down radius.
+    xu, xd = [], []
+    for rec in records:
+        if rec["step"] < GEO_FROM:
+            continue
+        mlp, moe = rec["banks"]["mlp_bank"]["dlogr"], rec["banks"]["moe_bank"]["dlogr"]
+        pairs = [(mlp[2 * s], mlp[2 * s + 1]) for s in range(len(mlp) // 2)]
+        pairs += [(moe[moe_index(k, 0, e)], moe[moe_index(k, 1, e)]) for k in range(LAYERS) for e in range(EXPERTS)]
+        for u, d in pairs:
+            if u or d:
+                xu.append(u / G)
+                xd.append(d / G)
+    if len(xu) > 2:
+        vu, vd = st.pvariance(xu), st.pvariance(xd)
+        mu, md = st.mean(xu), st.mean(xd)
+        cov = sum((a - mu) * (b - md) for a, b in zip(xu, xd)) / len(xu)
+        corr = cov / math.sqrt(vu * vd) if vu and vd else float("nan")
+        var = {k: 4 * u * u * vu + d * d * vd + 4 * u * d * cov for k, (u, d) in VARIANTS.items()}
+        base = var["off (#466)"]
+        lines.append(f"4. up/down proposed log-radius changes: sd up {math.sqrt(vu):.2e} down {math.sqrt(vd):.2e}, "
+                     f"correlation {corr:+.2f}; output-scale variance vs #466: " +
+                     ", ".join(f"{k} {v / base:.2f}x" for k, v in var.items()))
+    # 5. Norm drift per bank.
+    drift = []
+    for bank in ("qk_bank", "vo_bank", "mlp_bank", "moe_bank"):
+        first, last = records[0]["banks"][bank]["r"], records[-1]["banks"][bank]["r"]
+        ratios = [b / a for a, b in zip(first, last) if a > 0]
+        drift.append(f"{bank} {med(ratios):.3f}")
+    lines.append("5. norm last/first, median per bank: " + ", ".join(drift))
+    return "\n".join(lines)
+
+
+def main(argv):
+    if len(argv) != 1:
+        sys.exit(__doc__)
+    records = [json.loads(line) for line in Path(argv[0]).read_text(encoding="utf-8").splitlines() if line.strip()]
+    print(summarize(records))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

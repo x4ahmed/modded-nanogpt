@@ -39,6 +39,9 @@ MOE_HIDDEN = 1024
 # dropless) an imbalance costs no time: the loss is only a regularizer.
 MOE_AUX = 0.01
 MOE_TOPK = 1   # experts per token: top-1, the only routing the kernels are used with
+# The port's RTX_GEO_STATS diagnostics (portable/geo_stats.py): sum the router's per-expert token counts of every
+# training microbatch into moe_stat_counts [layer, expert]. Off by default (the compiled graph is then unchanged).
+MOE_COUNT_STATS = os.environ.get("RTX_GEO_STATS", "0") == "1"
 # Frobenius margin of moe_bank's cascade (the dense banks run FROBENIUS_MARGIN = 1.05; see the header).
 MOE_ANVIL_MARGIN = float(os.environ.get("MOE_MARGIN_OVERRIDE", "1.1"))
 MOE_INDEX = {layer: k for k, layer in enumerate(MOE_LAYERS)}
@@ -63,6 +66,8 @@ class MoEMixin:
         self.moe_bank.reshape = (n * 2 * E, MOE_HIDDEN, model_dim)
         # c_proj takes twice the ANVIL lr, as in mlp_bank (_build_param_cfg reads this: the layout is not interleaved)
         self.moe_bank.c_proj_matrices = frozenset(k * 2 * E + E + e for k in range(n) for e in range(E))
+        if MOE_COUNT_STATS:
+            self.register_buffer("moe_stat_counts", torch.zeros(n, E), persistent=False)
         with torch.no_grad():
             for k in range(n):
                 self.moe_bank[k * 2 * E:k * 2 * E + E].uniform_(-bound, bound)
@@ -150,6 +155,8 @@ class MoEMixin:
                 self._moe_g_amax[k], self._moe_post_scales[k:k + 1], self._moe_post_amax[k],
                 self._moe_dpre_scales[k:k + 1], self._moe_dpre_amax[k], self.moe_bank_grad, k,
                 self.moe_grad_accumulate, MOE_TOPK)
+            if MOE_COUNT_STATS:
+                self.moe_stat_counts[k].add_(counts.to(torch.float32))
         else:
             probs = torch.softmax(F.linear(xin, router_w).float(), dim=-1)
             gate, expert = probs.max(dim=-1)

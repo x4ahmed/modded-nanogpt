@@ -73,6 +73,7 @@ from track_1_short.perf.kernels.moe_mlp import prime_grouped_stage_cache
 from track_1_short.perf.kernels.sampled_cross_entropy import SAMPLED_CE_KERNELS, SAMPLED_CE_LUT_KERNELS
 from track_1_short.perf.pinned_batches import PinnedBatchStaging
 from track_1_short.portable import config as rtx
+from track_1_short.portable.geo_stats import GeoStats
 from track_1_short.portable.attention import build_layer_masks, check_truncated_backward
 from track_1_short.portable.data import (
     RankSliceLoader,
@@ -120,6 +121,7 @@ class Trainer:
         self.grads = grads
         self.staging = staging
         self.device = device
+        self.stats = GeoStats.disabled()  # RTX_GEO_STATS sets a real one for a trial's timed loop
 
     def train_step(self, step: int, slices, tables: LocalTables) -> torch.Tensor:
         """One optimizer step over the given rank slices (all 8 on the clock); returns the summed training loss
@@ -130,7 +132,9 @@ class Trainer:
         stage, _ = tm.schedule.lookup(step)
         n = microbatch_count(stage.batch_size)
         loss_sum = torch.zeros((), dtype=torch.float32, device=self.device)
-        for rank_slice in slices:
+        stats = self.stats
+        stats.begin_step(step)
+        for i, rank_slice in enumerate(slices):
             # The record's candidate set(s) of this rank on this step, from its own slice (portable/sampled.py).
             self.sampled.build_rank(step, rank_slice.rank, rank_slice.targets.numpy(), n)
             for m, batch in enumerate(rank_slice.microbatches(n, self.staging)):
@@ -150,8 +154,13 @@ class Trainer:
                 sink.grad = None
                 self.grads.collect()
                 loss_sum += loss.detach()
+            if i == len(slices) // 2 - 1:
+                stats.after_half()
+        stats.before_release()
         self.grads.release(do_adam)
+        stats.before_update()
         deferred = tm.step_optimizers(step, tables, frozenset())
+        stats.after_update()
         assert not deferred
         # The record refreshes the fp8 weight caches right before the next forward (deferred_gathers.py); with nothing
         # in flight here, right after the update is the same point, in its order: attention, the experts' column-major
@@ -372,6 +381,10 @@ def main():
         ########################################
         loader = RankSliceLoader(args.train_files)
         tables = LocalTables(ngram, value_embeds, is_update_step)
+        if rtx.GEO_STATS:
+            stats_out = study / f"geo-stats-{rates['name']}.jsonl"
+            trainer.stats = GeoStats(rtx.GEO_STATS_EVERY, stats_out, print0, uncompiled, optimizer, grads)
+            print0(f"GEO_STATS run every {rtx.GEO_STATS_EVERY} steps out={stats_out}", console=True)
         canon_mask_builder = BackgroundCanonicalMask(model.vocab_size, owner=True, print0=print0)
         # The mask's H2D goes out in chunks between the steps after the last intermediate validation (record #404).
         canon_upload_from = max((s for s in range(total_steps) if s % args.val_loss_every == 0),
@@ -455,6 +468,7 @@ def main():
                 loss_window.zero_()
                 tokens_window = 0
 
+        trainer.stats = GeoStats.disabled()
         gc.enable()
         gc.unfreeze()
         print0(f"final_val_loss={val_loss.item():.6f} training_time_ms={training_time_ms:.0f} "
