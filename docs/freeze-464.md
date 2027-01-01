@@ -1,8 +1,8 @@
 # Idea A: freeze the first layers late in training, on the #464 port
 
-**Status (2027-01-01)** All three RTX 5090 smoke checks passed. One of 24 seed-1400 variants
-has a reported result. Freezing layers 0 and 1 for the last 10% with trainable embeddings
-increased validation loss by 0.003340 and reduced recorded time by 0.55%.
+**Status (2027-01-01)** All three RTX 5090 smoke checks passed. Two of 24 seed-1400 variants
+have reported results. Both stopped layers 0 and 1 for the last 10% and missed the loss
+cutoff. Keeping the embeddings trainable gave the lower loss of the two.
 
 ## Idea
 From step round(1495 x (1 - FRAC)) on, layers 0..K are frozen: the residual after layer K (and layer 3's cache when
@@ -51,6 +51,8 @@ The comparison uses the earlier #464 port run `pr464_s1400`. The freeze branch w
 | Variant | Baseline loss / s | Candidate loss / s | Loss change | Time change |
 | --- | --- | --- | --- | --- |
 | `frz-l1-f0.1-stop-train` | 3.298317 / 843.2 | 3.301657 / 838.6 | +0.003340 | -4.6 s (-0.55%) |
+| `frz-l1-f0.1-stop-freeze` | 3.298317 / 843.2 | 3.310339 / 848.4 | +0.012022 | +5.2 s (+0.61%) |
 
-- At step 1346, layers 0 and 1 stopped receiving gradients and their bank learning rates went to zero. Embeddings kept training.
-- Loss exceeded the +0.003 cutoff. The 4.6 s difference is smaller than the observed timing drift and misses the 1% speed threshold.
+- At step 1346, layers 0 and 1 stopped receiving gradients and their bank learning rates went to zero.
+- Freezing the token and value embeddings and the n-gram table together raised loss by a further 0.008682. This single comparison cannot separate their individual contributions.
+- Both loss changes exceed +0.003. Both time differences are within the observed timing drift. Percentages come from the runner, which uses unrounded times.
