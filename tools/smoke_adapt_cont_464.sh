@@ -2,8 +2,8 @@
 # Smoke checks of the adaptive continuation weight on the #464 port (branch experiment/adapt-cont-464,
 # docs/adapt-cont-464.md), inside a one-RTX-5090 allocation:   bash tools/smoke_adapt_cont_464.sh
 # 1. tests/check_rtx5090.py with the knob off (no proof line) and on: warmup, 2 updates, validation. The on check needs
-#    its proof line and an ADAPT_CONT_DIAG line with tokens > 0 and base_check < 1e-4 (the c = 1 expert is the
-#    record's NLL).
+#    its proof line and an ADAPT_CONT_DIAG line with tokens > 0, base_check < 1e-4 (the c = 1 expert is the
+#    record's NLL) and matched > 0 (some rows have a continuation, so the experts differ).
 # 2. RTX_PREFLIGHT=1 run_rtx.sh with the knob: memory at the real validation length (262,144 tokens).
 # Waits first until no train_gpt_rtx.py runs. Ends with SMOKE_SUMMARY; start the runs only if it says all=pass.
 set -u
@@ -40,6 +40,7 @@ f = dict(re.findall(r"(\w+)=([-+0-9.e]+)", sys.argv[1]))
 bad = []
 if float(f["tokens"]) <= 0: bad.append("no tokens")
 if float(f["base_check"]) >= 1e-4: bad.append("base_check >= 1e-4 (the c = 1 expert is not the record's NLL)")
+if float(f["matched"]) <= 0: bad.append("matched = 0 (no continuation match: the experts never differ, nothing was tested)")
 print("SMOKE on diag:", "ok" if not bad else "; ".join(bad))
 sys.exit(1 if bad else 0)
 PY
@@ -50,7 +51,7 @@ done
 
 echo "SMOKE preflight on (validation at 262,144 tokens)"
 log=logs/smoke-adapt-preflight.txt
-RTX_ADAPT_CONT=1 RTX_PREFLIGHT=1 RTX_LABEL=adapt-preflight bash run_rtx.sh > "$log" 2>&1
+RTX_ADAPT_CONT=1 RTX_PREFLIGHT=1 RTX_LABEL=smoke-adapt-preflight bash run_rtx.sh > "$log" 2>&1
 grep -E "ADAPT_CONT run|PREFLIGHT|headroom|Error|error:" "$log" | cut -c1-240
 grep -q "PREFLIGHT PASS" "$log" && grep -q "ADAPT_CONT run" "$log" && mark preflight 1 || mark preflight 0
 
