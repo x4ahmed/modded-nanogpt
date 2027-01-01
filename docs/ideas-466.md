@@ -79,3 +79,15 @@ Idea 1 first: cheapest, not tried by #466, a clean mechanism. Then idea 3. Each 
 **Cheapest next step for 2 and 3: one diagnostic run** of the #466 control that logs, every 25 steps, each MoE
 layer's per-expert token shares (from the router counts) and the Frobenius norms of the `qk_bank`, `vo_bank`,
 `mlp_bank` and `moe_bank` matrices. If the loads are even, drop 2; if the Q/K norms barely move, drop 3.
+
+## Diagnostic result (2027-01-01, analysis/geo-stats-466 42a6013, seed 1400)
+
+- Expert-specific geometry: **drop.** Loads stay within 9.3-16.3% of a layer's tokens after step 25 (even is 12.5%);
+  rotation and gradient agreement do not track load (rank correlations within +/-0.12, least-used / most-used 1.00).
+- Q/K angle control: **drop.** Heads rotate alike within each layer (CV 4-5%, max/min 1.1). Q/K norms grow about 6x,
+  almost all before step 800, so radius control would act like a large early Q/K learning-rate increase.
+- Asymmetric radius: up and down radii move together in the experts (0.75 correlated after removing the common
+  trend: the split changes their output-scale variance by at most 3%). In the 4 dense MLPs the residual correlation
+  is 0.23 with more noise in the up projection, where balanced would cut that variance to 0.75x. So the pool can only
+  find a small effect, from the dense layers.
+- The #466 port on seed 1400: 3.297999 at 1,463 steps (830.9 s with the logging on).
