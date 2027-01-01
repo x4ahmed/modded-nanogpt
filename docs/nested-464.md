@@ -190,6 +190,12 @@ p="$HOME/speed-run/modded-nanogpt-nested-464-prof/logs/profile-nested464-2027010
 python tools/profile_nested_464.py "$p/control/profile-prof-control_s1400.json" "$p/nested8192/profile-prof-nested8192_s1400.json"
 ```
 
+GEMM algorithm check (2027-01-01): `selected_lt` prints one `[Lt check]` line per (shape, alignment) key when it
+first compares its tuned cuBLAS kernel with the default. All 9 pool runs and both profile runs had 16 checks, all
+True, none after the warmup, so failed checks explain neither the run-to-run noise nor the nested run's extra
+time. Not visible in the logs: the silent fallback to the default kernel when cuBLAS's algorithm list for a call
+lacks the tuned one (unchecked).
+
 ## Commands (RTX 5090)
 
 Setup once (login node); later updates: `git -C ~/speed-run/modded-nanogpt-nested-464 pull --ff-only`.
