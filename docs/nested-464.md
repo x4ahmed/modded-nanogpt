@@ -52,8 +52,7 @@ vocabulary (6,144 exact by frequency + 2,048 weighted uniform tail):
 | steps 965-1106 | 24,576 → 8,192 | 999-1003 | +1.00 ± 0.51 mnat SD | −2.12 ± 0.16% |
 
 Cutting steps instead cost +4.3 mnat for −1.85% there (2 seeds), so pruning beat a step cut. On #464 the block is
-371 steps (vs 284). **By the rule below, the 681-964 analog would be neither GO nor KILL**: nested has to cost at least
-0.6 mnat less than it to pass.
+371 steps (vs 284).
 
 ## Checks
 
@@ -68,16 +67,15 @@ Cutting steps instead cost +4.3 mnat for −1.85% there (2 seeds), so pruning be
   `NESTED warmup chunks=...`, `NESTED complete chunks=5936 grown=...`; the control must have none. A run that
   misses a chunk prints `final_val_loss` and then fails without a `SCREEN_RESULT`.
 
-## Pre-registration (DRAFT: the user confirms before the pool)
+## Judging (user, 2027-01-01: no fixed rule)
 
 - One pool: 5 pairs, seeds 1400-1404, one allocation, one command (`tools/run_nested_464.py`). Each pair has a fresh
   control (pr464): the vocab-prune analog saved 1.64%, less than the 1.8% drift seen between sessions (MoD,
   2027-01-01). Even seeds run the control first, odd seeds the candidate first.
-- Per pair: loss delta (candidate − control, mnat) and time change (%). Decide on the mean over the 5 pairs.
-- **GO** (next: estimate the 8xH100 cost): mean loss ≤ +1.0 mnat **and** mean time ≤ −1.0% (the ideas-464 speed rule).
-- **KILL**: mean loss > +2.0 mnat, **or** mean time > −0.5%.
-- In between: no go. Report, and the user decides.
-- Stopping early on a bad trend is fine. Stopping early on a good trend does not count as a GO.
+- Per pair: loss delta (candidate − control, mnat) and time change (%). The result is judged against the noise this
+  project has measured, not a fixed threshold: paired same-session loss deltas SD ~0.5 mnat (vocab-prune 965-1106
+  ±0.51, pr414-stratified ±0.58), same-seed reruns ~1 mnat, paired time SD ~0.2% (vocab-prune ±0.16%), and the
+  vocab-prune 681-964 analog above (+1.6 mnat / −1.64%).
 
 ## Commands (RTX 5090)
 
