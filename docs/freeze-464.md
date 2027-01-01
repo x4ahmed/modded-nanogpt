@@ -1,7 +1,8 @@
 # Idea A: freeze the first layers late in training, on the #464 port
 
-**Status (2026-12-31):** built on `experiment/freeze-464` (from `experiment/multirate-461`), 14 CPU tests (56/56
-suite), not yet run on a GPU. Runs in the one-seed pool `tools/run_ideas_464.sh` on `experiment/tst-464`.
+**Status (2027-01-01)** All three RTX 5090 smoke checks passed. One of 24 seed-1400 variants
+has a reported result. Freezing layers 0 and 1 for the last 10% with trainable embeddings
+increased validation loss by 0.003340 and reduced recorded time by 0.55%.
 
 ## Idea
 From step round(1495 x (1 - FRAC)) on, layers 0..K are frozen: the residual after layer K (and layer 3's cache when
@@ -31,3 +32,25 @@ Proof line: `FREEZE run layers=0-2 from_step=1346/1495 (last 0.1) weights=stop e
 ## Pre-registration
 Go to 5 seeds: loss change <= +0.001 with a time saving (a speed idea), or any loss change that the saved time pays
 at ~93 ms per mnat on 8xH100. Kill: loss change > +0.003.
+
+## Seed 1400 screen (2027-01-01)
+
+Can the time saved by skipping the early layers' backward pass offset the loss increase?
+Run the freeze grid from the experiment/tst-464 worktree with launcher `fe3bb9b`.
+
+```bash
+IDEAS=frz bash tools/run_ideas_464.sh
+python3 tools/ideas_464_results.py --seed 1400
+```
+
+### Result (2027-01-01, seed 1400)
+
+The comparison uses the earlier #464 port run `pr464_s1400`. The freeze branch was at
+`9ff1e22` after the smoke fix. The pasted summary does not identify the training commit.
+
+| Variant | Baseline loss / s | Candidate loss / s | Loss change | Time change |
+| --- | --- | --- | --- | --- |
+| `frz-l1-f0.1-stop-train` | 3.298317 / 843.2 | 3.301657 / 838.6 | +0.003340 | -4.6 s (-0.55%) |
+
+- At step 1346, layers 0 and 1 stopped receiving gradients and their bank learning rates went to zero. Embeddings kept training.
+- Loss exceeded the +0.003 cutoff. The 4.6 s difference is smaller than the observed timing drift and misses the 1% speed threshold.
