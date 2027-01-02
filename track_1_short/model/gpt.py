@@ -37,6 +37,7 @@ from track_1_short.perf.kernels.qkv_rope import compute_ssmax_log_n
 from track_1_short.perf.kernels.value_embed import value_embed_lookup
 from track_1_short.perf.residual_fusion import rms_norm_with_head, scale, scale_add
 from track_1_short.portable import config as portable_config
+from track_1_short.portable import qkv_impl as portable_qkv_impl
 from track_1_short.sampled_softmax import SampledLoss
 
 # Layer topology (11 layers). Depth cut from record #360 (ANVIL2), one layer deeper: layers 7 and 9 are
@@ -771,13 +772,15 @@ class GPT(MoEMixin, nn.Module):
                     else:
                         attn_in_normed = norm(attn_in)
                     attn_x_f8 = None
-                    if use_fp8:
+                    if use_fp8 and portable_qkv_impl.uses_fp8_input():  # RTX_QKV_IMPL=bf16: no x quantize
                         attn_x_f8 = quantize_dual_layout_fused(attn_in_normed.detach().view(-1, attn_in_normed.size(-1)),
                                                                self._attn_x_scale, fmt=torch.float8_e4m3fn)
                     if 7 in cache:
                         late_attn_in = (attn_in_normed, attn_x_f8)
                 qkv_fp8 = None
-                if use_fp8:
+                if use_fp8 and not portable_qkv_impl.uses_fp8_input():
+                    qkv_fp8 = ()  # RTX_QKV_IMPL=bf16: the training path without fp8 operands
+                elif use_fp8:
                     qkv_fp8 = (*attn_f8_weights[i], self._attn_x_scale, self._attn_grad_scale, *attn_x_f8)
                 B, T = attn_in_normed.size(0), attn_in_normed.size(1)
 

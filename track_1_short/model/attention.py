@@ -41,6 +41,7 @@ def _yarn_build_rows_kernel(freq_ptr, f1_ptr, f2_ptr, lo, hi, D: tl.constexpr, P
 from track_1_short.exact_levers import FA3_NO_SELECT
 from track_1_short.perf.kernels.qkv_rope import PackedFP8QKV, qk_norm_rope_forward
 from track_1_short.portable.config import PORTABLE
+from track_1_short.portable import qkv_impl, qkv_impl_gpu  # noqa: F401  (RTX_QKV_IMPL; installs the kernels)
 
 # Record #360's FA3 build, patched to take unequal query/key and value head widths ((64, 128) and
 # (128, 64)). Pinned to the immutable commit of its v1 tag, and the loaded binary is checked against
@@ -276,7 +277,16 @@ class CausalSelfAttention(nn.Module):
         batched = not (FA3_NO_SELECT and qkv_fp8 is not None)
         lead = (B,) if batched else ()
         # QK norm @Grad62304977 and rotary run in the projection's epilogue on both paths.
-        if qkv_fp8 is not None:
+        if qkv_fp8 is not None and qkv_impl.IMPL != "orig":
+            # RTX_QKV_IMPL (analysis/fp8-overhead-466): the same projection executed another way (portable/qkv_impl.py).
+            q, k, v = qkv_impl.project(
+                qkv_impl.IMPL, x, qk_w.type_as(x), v_w.type_as(x), sa_lambdas[0], qkv_fp8,
+                yarn.factor1[:T], yarn.factor2[:T], H, self.paired, key_offset, Yarn.ROTARY_DIM,
+                attn_args.log_n, attn_args.ssmax_s,
+            )
+            if batched:
+                q, k, v = q[None], k[None], v[None]
+        elif qkv_fp8 is not None:
             weight_f8, weight_f8_t, weight_scale, x_scale, grad_scale, x_f8, x_f8_t = qkv_fp8
             q, k, v = PackedFP8QKV(
                 x, qk_w.type_as(x), v_w.type_as(x),

@@ -610,7 +610,8 @@ class TrainerWiringTests(unittest.TestCase):
                      "canon_mask_builder.release(model.canon_mask)", "canon_mask_builder.poll_upload(model.canon_mask)",
                      "uncompiled.cplm_diag.zero_()", "layer_windows(cfg, False, uncompiled.num_layers)"):
             self.assertIn(text, TRAINER)
-        self.assertEqual(TRAINER.count("quantize_moe_full()"), 2)  # at init and in every trial's reset
+        # at init, in every trial's reset, and in RTX_STEP_BENCH's copy of that reset (analysis/fp8-overhead-466)
+        self.assertEqual(TRAINER.count("quantize_moe_full()"), 3)
         self.assertIn('f"step:{step}/{total_steps} val_loss:{val_loss.item():.7f} train_time:', TRAINER)
         self.assertIn('f"final_val_loss={val_loss.item():.6f} training_time_ms={training_time_ms:.0f} "', TRAINER)
         # The record's per-trial re-initialization uses the same model as the trainer.

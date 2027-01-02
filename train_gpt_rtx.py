@@ -83,6 +83,7 @@ from track_1_short.portable.data import (
 from track_1_short.portable.grads import GradAccumulator
 from track_1_short.portable.kernel_checks import check_moe_kernels
 from track_1_short.portable.memory import MemoryReport, gib
+from track_1_short.portable import qkv_impl, step_bench
 from track_1_short.portable.sampled import PortableSampledSoftmax
 from track_1_short.portable.tables import LocalNgramTable, LocalTables, LocalValueEmbeds
 from track_1_short.sampled_softmax import ALL_CANDIDATE_COUNTS
@@ -156,7 +157,8 @@ class Trainer:
         # The record refreshes the fp8 weight caches right before the next forward (deferred_gathers.py); with nothing
         # in flight here, right after the update is the same point, in its order: attention, the experts' column-major
         # cache (their rows were quantized by the optimizer's publication), the MLP. lm_head only changes on Adam steps.
-        um.quantize_attn_fp8()
+        if qkv_impl.uses_fp8_input():  # RTX_QKV_IMPL=bf16 reads no attention fp8 cache
+            um.quantize_attn_fp8()
         um.build_moe_cols()
         um.quantize_mlp_fp8(refresh_lm=do_adam)
         return loss_sum
@@ -263,6 +265,8 @@ def main():
     print0(f"GEO run (#466) gains [reader r, reader a, writer r, writer a] step 0 {list(g0)} step 64 {list(g64)} "
            f"step {switch} {list(g_late)}; anvil lr x{lr0} -> x{lr_late} at step {switch}; steps {schedule.total_steps}",
            console=True)
+    if qkv_impl.IMPL != "orig" or step_bench.ENABLED:
+        print0(f"QKV_IMPL impl={qkv_impl.IMPL} step_bench={int(step_bench.ENABLED)}", console=True)
     optimizer = training_manager.optimizer
     value_embeds = LocalValueEmbeds(uncompiled.value_embeds, optimizer, device)
     # The experts' backward (and, with EXACT_LEVERS=bankinplace, the dense MLPs') writes the bank's gradient in place.
@@ -331,6 +335,40 @@ def main():
     cuda_rng = torch.cuda.get_rng_state()
     settings = json.loads(os.environ["SCREEN_SETTINGS"])
     study = Path(os.environ["TRACK1_OUTPUT_DIR"]).resolve()
+    if step_bench.ENABLED:
+        # RTX_STEP_BENCH=1 (analysis/fp8-overhead-466): timed blocks of real steps per QKV arm instead of the trials.
+        rates = settings[0]
+        assert int(rates.get("seed", args.train_seed)) == args.train_seed, "the step benchmark runs TRAIN_SEED's model"
+        model.prefix_table.copy_(build_prefix_table_bucket(model.vocab_size, bucket=0, num_buckets=1))
+        sampled.set_prefix_table(model.prefix_table.cpu().numpy())
+        uncompiled.limit_yarn_rebuild(max(rank_tokens))
+
+        def reset_state():
+            # The trial loop's reset below (this process's one seed), line for line.
+            torch.set_rng_state(cpu_rng)
+            torch.cuda.set_rng_state(cuda_rng)
+            uncompiled.canon_mask.zero_()
+            model.zero_grad(set_to_none=True)
+            grads.reset()
+            uncompiled.load_state_dict(initial_state["model"])
+            training_manager.reset(initial_state["optimizer"])
+            screening.apply_rates(training_manager, rates, study)
+            ngram.reset()
+            value_embeds.reset()
+            sampled.reset()
+            uncompiled.rearm_fp8_bootstrap()
+            uncompiled.quantize_attn_fp8()
+            uncompiled.quantize_mlp_fp8(refresh_lm=True)
+            uncompiled.quantize_moe_full()
+            model.train()
+
+        ok = step_bench.run(step_bench.Context(
+            trainer=trainer, training_manager=training_manager, schedule=schedule, uncompiled=uncompiled,
+            reset=reset_state, tables=LocalTables(ngram, value_embeds, is_update_step), train_files=args.train_files,
+            out_dir=study, print0=print0))
+        flush_log()
+        dist.destroy_process_group()
+        sys.exit(0 if ok else 1)
     for rates in settings:
         if not screening.should_run_trial(study, device):
             break
