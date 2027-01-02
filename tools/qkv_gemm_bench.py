@@ -1,54 +1,135 @@
-"""GPU time of the attention Q/K/V projection at the #466 port's shapes, now and with one stream merged away
-(docs/qkv-share-466.md). Run on the RTX 5090:
+"""GPU time of the attention Q/K/V projection GEMMs on the #466 port, now and merged (docs/qkv-share-466.md). Run on
+the RTX 5090:
 
-    python tools/qkv_gemm_bench.py [--tokens 16384,24576] [--iters 50]
+    python tools/qkv_gemm_bench.py [--iters 50]
 
-Per width group (narrow layers 0/2/5: q,k 64 and v 128 per head; half-v layers 1/8: 64/64; wide layers 3/10:
-128/128; 6 heads, dim 768) it times the packed projection's three fp8 GEMMs (forward; input gradient, e5m2 x e4m3;
-weight gradient), as the port runs them, at the current width. A merged layer drops the target's columns from the
-packed GEMM and adds the rank-r correction's inputs to it (width N - heads*d_t + r), then pays a map per head (bf16
-bmm, forward and both gradients), the correction's up-projection (bf16 GEMM, forward and both gradients) and their
-sum. This is an upper bound on what a merge can save: the real projection also fuses QK-norm and rotary into its
-epilogue (unchanged by a merge), and the extras would need kernels at least as fast as these. The H100 ratios
-differ; this is the 5090 port's number.
+Shapes come from the repo, not from constants here: the model (MODEL_KW in train_gpt_rtx.py: 4 heads of 128, dim
+512), the attention width groups and paired layers (gpt.py), and the run's microbatches (the schedule at
+run_rtx.sh's settings: 16,384 / 24,576 / 20,480 tokens, 401,342,464 tokens in all). The GEMMs are the port's own
+(selected_mm, the cuBLASLt path PackedFP8QKV uses): forward x e4m3 x W e4m3 with fast accumulation (paired layers run
+Q/K and V as two GEMMs), backward the e4m3 gradient against the transposed weight and input, bf16 out.
+
+A merged layer drops the target's columns from the packed GEMMs and adds the correction's r inputs to them; then it
+pays the map per head (bf16 bmm, forward and both gradients), the correction's up-projection (bf16 GEMM, forward and
+both gradients) and their sum. A shared code (stack kv or qkv at rank r) replaces the stack's columns by r and pays
+the up-projection r -> the stack's rows. GEMMs only: the real projection also fuses QK-norm and rotary into its
+epilogue (a merge keeps that) and the extras would need kernels at least as fast as these, so the saving is an upper
+bound. This is the 5090 port's number; the 8xH100 ratios differ.
 """
 import argparse
+import ast
+import os
+import re
 import statistics
 import sys
+from pathlib import Path
 
-# The port's per-run training tokens (docs/rtx-466.md: 1,463 steps, 401,342,464 tokens); every attention layer
-# projects every one of them.
-RUN_TOKENS = 401_342_464
-HEADS, DIM = 6, 768
-GROUPS = {"narrow": ((0, 2, 5), 64, 128), "half_v": ((1, 8), 64, 64), "wide": ((3, 10), 128, 128)}
-DIRECTIONS = (("k", "v"), ("v", "k"), ("q", "k"), ("k", "q"), ("q", "v"), ("v", "q"))
+ROOT = Path(__file__).resolve().parents[1]
 BENCH_RANKS = (0, 32, 64, 128)
+PAIRS = (("k", "v"), ("v", "k"), ("q", "k"), ("k", "q"), ("q", "v"), ("v", "q"), ("qk", "v"), ("qv", "k"), ("kv", "q"))
+STACKS = (("kv", (128, 256)), ("qkv", (128, 256, 384)))
 
 
-def widths(qk, v):
-    return {"q": qk, "k": qk, "v": v}
+def model_kw(path=ROOT / "train_gpt_rtx.py"):
+    """MODEL_KW = dict(...) from the trainer's source."""
+    tree = ast.parse(Path(path).read_text())
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "MODEL_KW" for t in node.targets):
+            return {kw.arg: ast.literal_eval(kw.value) for kw in node.value.keywords}
+    raise SystemExit("MODEL_KW not found in train_gpt_rtx.py")
 
 
-def packed_width(qk, v, target=None, rank=0):
-    """Columns of the packed projection GEMM: all three streams, or without the target plus the correction inputs."""
-    full = HEADS * (2 * qk + v)
-    return full if target is None else full - HEADS * widths(qk, v)[target] + rank
+def gpt_constants(path=ROOT / "track_1_short/model/gpt.py"):
+    """The module-level literal assignments of gpt.py (NUM_LAYERS, NO_ATTN_LAYERS, ... as written there)."""
+    out = {}
+    for node in ast.parse(Path(path).read_text()).body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            try:
+                out[node.targets[0].id] = ast.literal_eval(node.value)
+            except ValueError:
+                pass
+    return out
+
+
+def layer_groups():
+    """(name -> (layers, qk width, v width, paired), heads, dim), as gpt.py and MODEL_KW set them."""
+    kw, c = model_kw(), gpt_constants()
+    attn = tuple(i for i in range(c["NUM_LAYERS"]) if i not in c["NO_ATTN_LAYERS"])
+    wide, half_v, paired = c["LONG_WINDOW_LAYERS"], c["HALF_V_LAYERS"], set(c["PAIRED_HEAD_LAYERS"])
+    narrow = tuple(i for i in attn if i not in wide + half_v)
+    hd, nd = kw["head_dim"], c["NARROW_HEAD_DIM"]
+    groups = {"narrow": (narrow, nd, hd), "half_v": (half_v, nd, nd), "wide": (wide, hd, hd)}
+    out = {}
+    for name, (layers, qk, v) in groups.items():
+        kinds = {i in paired for i in layers}
+        assert len(kinds) == 1, f"group {name} mixes paired and unpaired layers"
+        out[name] = (layers, qk, v, kinds.pop())
+    return out, kw["num_heads"], kw["model_dim"]
+
+
+def launcher_env(path=ROOT / "run_rtx.sh"):
+    """run_rtx.sh's defaults (export NAME="${NAME:-value}")."""
+    return dict(re.findall(r'^export (\w+)="\$\{\1:-([^}]*)\}"', Path(path).read_text(), flags=re.M))
+
+
+def run_microbatches():
+    """{microbatch tokens: microbatches per run} of the port's schedule at the launcher's settings."""
+    for key, value in launcher_env().items():
+        os.environ.setdefault(key, value)
+    sys.path.insert(0, str(ROOT))
+    import torch
+    from track_1_short.config import LR_COOLDOWN_FRAC, SPLIT_EMBED_STAGE, TRAINING_STAGES, WS_POST_YARN_EXT, Hyperparameters
+    from track_1_short.portable.config import VIRTUAL_WORLD, microbatches_per_rank
+    from track_1_short.schedule import TrainingSchedule
+    args = Hyperparameters()
+    schedule = TrainingSchedule(TRAINING_STAGES, args.num_scheduled_iterations, args.num_extension_iterations,
+                                device=torch.device("cpu"), cooldown_frac=LR_COOLDOWN_FRAC,
+                                split_embed_stage=SPLIT_EMBED_STAGE, ws_post_yarn_ext=WS_POST_YARN_EXT)
+    counts = {}
+    for stage, (lo, hi) in zip(TRAINING_STAGES, schedule.boundaries):
+        rank_tokens = stage.batch_size // VIRTUAL_WORLD
+        n = microbatches_per_rank(rank_tokens)
+        counts[rank_tokens // n] = counts.get(rank_tokens // n, 0) + (hi - lo) * VIRTUAL_WORLD * n
+    return counts
+
+
+def widths(qk, v, streams):
+    return sum(v if c == "v" else qk for c in streams)
+
+
+def gemm_plan(heads, qk, v, paired, drop=None, rank=0):
+    """Forward GEMM widths and the backward's packed width: all of Q, K, V, or without the `drop` streams plus the r
+    correction (or code) inputs, which ride in the Q/K GEMM of a paired layer."""
+    qk_cols, v_cols = 2 * heads * qk, heads * v
+    if drop:
+        qk_cols -= heads * qk * sum(c in "qk" for c in drop)
+        v_cols -= heads * v * ("v" in drop)
+        qk_cols += rank
+    forward = [w for w in (qk_cols, v_cols) if w] if paired else [qk_cols + v_cols]
+    return forward, qk_cols + v_cols
 
 
 def main(argv=None):
-    import torch  # GPU only
-
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--tokens", default="16384,24576", help="microbatch token counts (the port's stages use these)")
     parser.add_argument("--iters", type=int, default=50)
     parser.add_argument("--warmup", type=int, default=10)
-    parser.add_argument("--bf16", action="store_true", help="bf16 projection GEMMs (checks the tool off the 5090)")
     args = parser.parse_args(argv)
+    groups, heads, dim = layer_groups()
+    counts = run_microbatches()
+    import torch
     if not torch.cuda.is_available():
         raise SystemExit("needs a GPU")
     dev = torch.device("cuda")
-    e4, e5 = torch.float8_e4m3fn, torch.float8_e5m2
+    if torch.cuda.get_device_capability(dev) < (8, 9):
+        raise SystemExit("fp8 GEMMs need compute capability 8.9 or newer (the RTX 5090 is 12.0)")
+    try:
+        from track_1_short.perf.kernels.selected_lt import selected_mm
+        gemm, path = selected_mm, "selected_mm (the port's cuBLASLt path)"
+    except Exception as error:  # noqa: BLE001
+        gemm, path = torch._scaled_mm, f"torch._scaled_mm (selected_mm unavailable: {error!r})"
+    e4 = torch.float8_e4m3fn
     one = torch.ones((), device=dev)
+    bf = torch.bfloat16
 
     def timed(fn):
         for _ in range(args.warmup):
@@ -63,75 +144,72 @@ def main(argv=None):
             times.append(a.elapsed_time(b))
         return statistics.median(times)
 
-    def bf16_gemms(t, n):
-        """The same three GEMMs in bf16 (fallback where fp8 GEMMs are unavailable; not the port's numbers)."""
-        x, w, dy = (torch.randn(*shape, device=dev, dtype=torch.bfloat16) for shape in ((t, DIM), (n, DIM), (t, n)))
+    def f8(*shape):
+        return (torch.randn(*shape, device=dev) * 0.5).to(e4)
+
+    def projection(t, forward, packed):
+        """ms of the packed projection's GEMMs for one microbatch of t tokens."""
+        x, x_t = f8(t, dim), f8(dim, t)
+        ws = [f8(n, dim) for n in forward]
+        w_t, g, g_t = f8(dim, packed), f8(t, packed), f8(packed, t)
 
         def run():
-            x @ w.t()
-            dy @ w
-            dy.t() @ x
+            for w in ws:
+                gemm(x, w.T, scale_a=one, scale_b=one, use_fast_accum=True, out_dtype=bf)
+            gemm(g_t, x_t.T, scale_a=one, scale_b=one, use_fast_accum=False, out_dtype=bf)   # dW
+            gemm(g, w_t.T, scale_a=one, scale_b=one, use_fast_accum=False, out_dtype=bf)     # dx
         return timed(run)
 
-    def fp8_gemms(t, n):
-        """Forward, input-gradient and weight-gradient fp8 GEMMs of a [t, DIM] x [n, DIM]^T projection, in ms."""
-        if not fp8:
-            return bf16_gemms(t, n)
-        x = (torch.randn(t, DIM, device=dev) * 0.5).to(e4)
-        w = (torch.randn(n, DIM, device=dev) * 0.5).to(e4)
-        dy = (torch.randn(t, n, device=dev) * 0.5).to(e5)
-        w_t, dy_t, x_t = w.float().t().contiguous().to(e4), dy.float().t().contiguous().to(e5), x.float().t().contiguous().to(e4)
+    def extras(t, ds, dt, rank, with_map=True):
+        """ms of the map per head (d_s -> d_t) and the rank-r up-projection (-> heads * d_t), forward and gradients."""
+        if not with_map and not rank:
+            return 0.0
+        a, m, g = (torch.randn(*s, device=dev, dtype=bf) for s in ((heads, t, ds), (heads, ds, dt), (heads, t, dt)))
+        r = max(rank, 1)
+        p, u = torch.randn(t, r, device=dev, dtype=bf), torch.randn(r, heads * dt, device=dev, dtype=bf)
+        gf = torch.randn(t, heads * dt, device=dev, dtype=bf)
 
         def run():
-            torch._scaled_mm(x, w.t(), one, one, out_dtype=torch.bfloat16)        # y = x W^T
-            torch._scaled_mm(dy, w_t.t(), one, one, out_dtype=torch.bfloat16)     # dx = dy W
-            torch._scaled_mm(dy_t, x_t.t(), one, one, out_dtype=torch.float32)    # dW = dy^T x
-        return timed(run)
-
-    def extras(t, ds, dt, rank):
-        """Map per head + rank-r up-projection + their sum, forward and both gradients, bf16, in ms."""
-        bf = torch.bfloat16
-        a = torch.randn(HEADS, t, ds, device=dev, dtype=bf)
-        m = torch.randn(HEADS, ds, dt, device=dev, dtype=bf)
-        g = torch.randn(HEADS, t, dt, device=dev, dtype=bf)
-        p = torch.randn(t, max(rank, 1), device=dev, dtype=bf)
-        u = torch.randn(max(rank, 1), HEADS * dt, device=dev, dtype=bf)
-        gf = g.transpose(0, 1).reshape(t, HEADS * dt)
-
-        def run():
-            y = torch.bmm(a, m)                       # map per head
-            torch.bmm(g, m.mT)                        # d source
-            torch.bmm(a.mT, g)                        # d map
+            y = None
+            if with_map:
+                y = torch.bmm(a, m)
+                torch.bmm(g, m.mT)
+                torch.bmm(a.mT, g)
             if rank:
-                z = p @ u                             # correction
-                gf @ u.mT                             # d correction input
-                p.mT @ gf                             # d up-projection
-                (y.transpose(0, 1).reshape(t, HEADS * dt) + z)
+                z = p @ u
+                gf @ u.mT
+                p.mT @ gf
+                if y is not None:
+                    y.transpose(0, 1).reshape(t, heads * dt) + z
         return timed(run)
 
-    fp8 = torch.cuda.get_device_capability(dev) >= (8, 9) and not args.bf16
-    print(f"GPU {torch.cuda.get_device_name(dev)}; per-run tokens {RUN_TOKENS:,}; medians of {args.iters} iterations; "
-          f"projection GEMMs in {'fp8 (as the port)' if fp8 else 'bf16 (FALLBACK: not the port numbers)'}")
-    for t in (int(s) for s in args.tokens.split(",")):
-        per_run = RUN_TOKENS / t
-        total_now = 0.0
-        rows = []
-        for group, (layers, qk, v) in GROUPS.items():
-            now = fp8_gemms(t, packed_width(qk, v))
-            total_now += now * len(layers)
-            print(f"tokens {t} {group:>6} layers {layers}: packed {packed_width(qk, v)} cols, {'fp8' if fp8 else 'bf16'} GEMMs fwd+bwd "
-                  f"{now:.3f} ms per microbatch per layer")
-            for src, tgt in DIRECTIONS:
-                ds, dt = widths(qk, v)[src], widths(qk, v)[tgt]
-                for rank in BENCH_RANKS:
-                    merged = fp8_gemms(t, packed_width(qk, v, tgt, rank)) + extras(t, ds, dt, rank)
-                    saved_run = (now - merged) * len(layers) * per_run / 1000
-                    rows.append((group, f"{src}>{tgt}", rank, now, merged, saved_run))
-        print(f"tokens {t}: all 7 layers' Q/K/V projection GEMMs {total_now:.3f} ms per microbatch = "
-              f"{total_now * per_run / 1000:.1f} s per run")
-        print(f"{'group':>6} {'pair':>4} {'rank':>4} {'now ms':>7} {'merged ms':>9} {'saved s/run':>11}")
-        for group, pair, rank, now, merged, saved in rows:
-            print(f"{group:>6} {pair:>4} {rank:>4} {now:7.3f} {merged:9.3f} {saved:+11.2f}")
+    per_run = lambda ms_by_t: sum(ms_by_t[t] * n for t, n in counts.items()) / 1000  # noqa: E731
+    print(f"GPU {torch.cuda.get_device_name(dev)}; GEMMs via {path}; heads {heads}, dim {dim}; microbatches per run "
+          f"{dict(sorted(counts.items()))} ({sum(t * n for t, n in counts.items()):,} tokens); medians of {args.iters}")
+    total_now = 0.0
+    rows = []
+    for name, (layers, qk, v, paired) in groups.items():
+        fwd, packed = gemm_plan(heads, qk, v, paired)
+        now = per_run({t: projection(t, fwd, packed) for t in counts})
+        total_now += now * len(layers)
+        print(f"{name:>6} layers {layers} (qk {qk}, v {v}{', paired' if paired else ''}): forward GEMMs {fwd}, packed "
+              f"{packed}: {now:.2f} s per run per layer")
+        for src, tgt in PAIRS:
+            for rank in BENCH_RANKS:
+                fwd_m, packed_m = gemm_plan(heads, qk, v, paired, tgt, rank)
+                merged = per_run({t: projection(t, fwd_m, packed_m)
+                                  + extras(t, widths(qk, v, src), widths(qk, v, tgt), rank) for t in counts})
+                rows.append((name, len(layers), f"{src}>{tgt}", rank, now, merged))
+        for st, ranks in STACKS:
+            for rank in ranks:
+                fwd_m, packed_m = gemm_plan(heads, qk, v, paired, st, rank)
+                code = per_run({t: projection(t, fwd_m, packed_m) + extras(t, 1, widths(qk, v, st), rank, with_map=False)
+                                for t in counts})
+                rows.append((name, len(layers), f"shared {st}", rank, now, code))
+    print(f"all attention layers' Q/K/V projection GEMMs: {total_now:.2f} s per run")
+    print(f"{'group':>6} {'variant':>10} {'rank':>4} {'now s':>7} {'merged s':>8} {'saved s/run (all its layers)':>29}")
+    for name, n_layers, variant, rank, now, merged in rows:
+        print(f"{name:>6} {variant:>10} {rank:>4} {now:7.2f} {merged:8.2f} {(now - merged) * n_layers:+29.2f}")
     print("QKV_GEMM_BENCH done")
 
 

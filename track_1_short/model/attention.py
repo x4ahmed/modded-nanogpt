@@ -250,10 +250,11 @@ class CausalSelfAttention(nn.Module):
         self.qk_dim = qk_dim
         self.v_dim = v_dim
         self.paired = paired
-        # RTX_QKV_DIAG (portable/qkv_diag.py): the validation forward adds x^T x of this layer's input here. None
-        # (the default) leaves the eval branch as it was; never in state_dict.
+        # RTX_QKV_DIAG (portable/qkv_diag.py): the validation forward adds x^T x of this layer's input here and keeps a
+        # sample of its rows. None (the default) leaves the eval branch as it was; never in state_dict.
         self.register_buffer("qkv_sigma", None, persistent=False)
         self.register_buffer("qkv_count", None, persistent=False)
+        self.register_buffer("qkv_sample", None, persistent=False)
 
     def forward(
         self, x: Tensor, attn_args: AttnArgs, qk_w: Tensor, v_w: Tensor, o_w: Tensor,
@@ -296,7 +297,7 @@ class CausalSelfAttention(nn.Module):
         else:
             # Validation (no_grad): a bf16 projection and the forward norm/rotary kernel.
             if self.qkv_sigma is not None:
-                qkv_diag.accumulate(x[0], self.qkv_sigma, self.qkv_count)
+                qkv_diag.accumulate(x[0], self.qkv_sigma, self.qkv_count, self.qkv_sample)
             qkv_weight = sa_lambdas[0] * torch.cat((qk_w, v_w)).type_as(x)
             qkv = F.linear(x, qkv_weight)
             qk, v = qkv.split((2 * H * self.qk_dim, H * self.v_dim), dim=-1)

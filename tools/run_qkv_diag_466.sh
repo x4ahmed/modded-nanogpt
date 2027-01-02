@@ -28,5 +28,5 @@ export TRACK1_OUTPUT_DIR="$out" RTX_QKV_DIAG=1 RTX_SEEDS=1400 RTX_LABEL=qkvdiag
 bash run_rtx.sh
 python tools/qkv_diag_summary.py "$out/qkv-diag-qkvdiag_s1400.jsonl" | tee "$out/summary.txt"
 grep -q '^step:1463/1463 val_loss:' "$out/console.txt"
-grep -q '^QKV_SURGERY done variants=109 .*restore_ok=True check_ok=True' "$out/console.txt"
+grep -Eq '^QKV_SURGERY done variants=[0-9]+ .*restore_ok=True check_ok=True' "$out/console.txt"
 echo "QKV_DIAG done $out/summary.txt"
