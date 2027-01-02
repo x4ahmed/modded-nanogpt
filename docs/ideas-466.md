@@ -117,3 +117,10 @@ These numbers come from the four supplied `PAIR_COMPLETE` lines.
 Both splits trail the control on both seeds. The two comparisons within a seed share a control.
 Seed 1402 puts the control last, completing the order rotation. To tie after three seeds, balanced
 needs a loss change of −0.001188 on 1402 and reverse needs −0.001602. Timing remains secondary.
+
+## Radius pool result (2027-01-02, experiment/geo-radius-466 ba44ec9)
+
+Stopped by the user after seeds 1400-1401. Balanced +0.44 / +0.75 mnat (mean +0.59), reverse +0.46 / +1.14 (mean
++0.80) against a fresh #466 control per seed. Both worse, and in the same direction, so the up/down split shows no
+effect and #466's equal gains look at or near the best. Asymmetric radius: **closed, no gain.**
+
