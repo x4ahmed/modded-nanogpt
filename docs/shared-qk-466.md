@@ -158,6 +158,50 @@ bash tools/run_shared_qk_466.sh     # GPU checks, quick benchmark, full benchmar
   Triton kernels now take whole buffers and explicit column / row offsets (split backward: V at offset 0 of G1;
   quant_into: dZ at column H d_v, and Z read from the packed [V|Z] output at column H d_v), so no fp8 view is passed.
 
+## Phase 1 results (2027-01-02, 6aa4ecc, RTX 5090, torch 2.10; run folder shared-qk-466-20270102T055357Z-1994872)
+
+All checks passed: split backward 18/18 (fp8 outputs byte-exact; bf16-output SSMax slope gradients differ from #466's
+only by summation order, at most 0.06% of the order bound, both kernels at <= 0.04% of the fp64 accuracy bound), orig
+steps = PackedFP8QKVFunction bit for bit on all 3 shapes, quant_into, compile 7/7; all 27 + 81 benchmark cases compiled
+(fullgraph) and finished 7 interleaved rounds (graph-mode spread cv <= 0.04). Accuracy vs fp64: orig and hybrid ~3.8%
+on q, k, v, dX and weight gradients, fp8 ~5.3% (SSMax slope gradient up to 14.8% vs 6.2% for orig), bf16 ~0.3%.
+
+Projection path, forward + backward, seconds per run over all 7 attention layers (layer 10 reuses layer 8's x quantize):
+
+| Variant | GPU only (CUDA graph) | saved | compiled, launched normally (the port) | saved |
+|---|---|---|---|---|
+| orig (#466) | 58.43 | | 104.85 | |
+| fp8 r128 | 54.14 | +4.29 | 128.42 | -23.57 |
+| fp8 r192 | 57.61 | +0.82 | 128.81 | -23.96 |
+| hybrid r128 | 57.97 | +0.46 | 108.23 | -3.38 |
+| hybrid r192 | 65.52 | -7.09 | 108.64 | -3.79 |
+| bf16 r128 | 58.75 | -0.32 | 62.85 | +42.00 |
+| bf16 r192 | 67.17 | -8.74 | 70.96 | +33.89 |
+
+- GPU time: only fp8 r128 saves clearly, +4.29 s per run (7% of the projection path, ~0.5% of the 848 s run): about
+  +0.56 s per half-V layer and +1.6 s per wide layer; the paired narrow layers gain nothing (+packed is slower still).
+  At ~4.8 s per mnat that buys ~0.9 mnat against an extrapolated loss of ~13.8 mnat (Phase 2, sum of the r128 layers).
+  Per layer none pays either (largest: layer 10 fp8 r128, +1.57 s ~ 0.33 mnat vs +3.5 estimated; layer 1 fp8 r192
+  saves +0.01 s). No case met the screening flag.
+- Bottleneck, GPU side: the projection GEMMs run at 290-330 of the measured 419 fp8 TFLOP/s (compute-bound); QK-norm,
+  rotary and the fused backward are memory-bound; the shared path adds three GEMMs at 100-220 TF (small K = r or small
+  N) and two ~5 us quantize kernels, which eat most of the arithmetic saving. Ideal-fusion ceiling (Z quantize, dZ
+  quantize, Z->QK and dZ GEMMs fused away, their tensor-core time kept; isolated, L2-warm steps, so optimistic): fp8
+  r128 +8.2 s, hybrid r128 +6.0 s, fp8 r192 +4.9 s, bf16 r128 +3.6 s per run: at most ~1.7 mnat, still far below the
+  estimated loss (it would pay only if the r192 estimate were ~6x too pessimistic).
+- Port: the #466 projection itself is host-bound: eager 0.98 ms per microbatch against 0.29 ms of kernels (56-76% GPU
+  idle, the host's issue time equals the wall time). fp8 and hybrid add selected_mm calls, each with a cuBLASLt plan
+  and heuristic query per call, and lose time. bf16's +42 s comes from leaving selected_mm for torch.mm, not from
+  sharing: the same swap on the unchanged projection (not measured, and not a variant to add without discussing) would
+  likely gain the same, and it does not transfer to the CUDA-graphed 8xH100 record, where host cost vanishes.
+- Per optimizer step: cache refresh 6-10 us per shape (<= 0.015 s per run). Optimizer cost for P/A/B not measured.
+- The compiled-mode profiler rows are not usable (one ~1 ms "kernel" per iteration, probably the compiled graph's GPU
+  range): the eager profiler and the graph timings carry the kernel analysis.
+
+Verdict (for the user): no layer, rank or precision passes on either GPU time or port time. The measured hardware
+ceiling (~0.9 mnat now, ~1.7 mnat with perfect fusion) is 8-15x below the extrapolated loss, so a training experiment is
+not recommended.
+
 ## Status
 
 Phase 2 done (above). Phase 1 built and CPU-tested 2027-01-02; not yet run on a GPU. No training experiment until the
