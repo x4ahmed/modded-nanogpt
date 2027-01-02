@@ -33,6 +33,7 @@ def _split_backward_kernel(
     v_dim: tl.constexpr,
     qk_row_stride: tl.constexpr,
     v_row_stride: tl.constexpr,
+    v_offset: tl.constexpr,
     stride_qkt: tl.constexpr,
     stride_qkh: tl.constexpr,
     factor_stride_t: tl.constexpr,
@@ -137,7 +138,7 @@ def _split_backward_kernel(
         else:
             tl.store(qk_row + token[:, None] * qk_row_stride + feature[None, :], dx_b, mask=qk_mask)
 
-    v_feature = logical_head * v_dim + offs_v
+    v_feature = v_offset + logical_head * v_dim + offs_v
     if V_FP8:
         qv = (grad_v_raw.to(tl.float32) / scale).to(tl.float8e4nv)
         tl.store(v_row + token[:, None] * v_row_stride + v_feature[None, :], qv, mask=v_mask)
@@ -160,6 +161,7 @@ def _split_backward_wide_kernel(
     v_dim: tl.constexpr,
     qk_row_stride: tl.constexpr,
     v_row_stride: tl.constexpr,
+    v_offset: tl.constexpr,
     stride_qkt: tl.constexpr,
     stride_qkh: tl.constexpr,
     factor_stride_t: tl.constexpr,
@@ -270,7 +272,7 @@ def _split_backward_wide_kernel(
     v_mask = token_mask[:, None] & (offs_v[None, :] < v_dim)
     gv_raw = tl.load(grad_v + token[:, None] * stride_grad_v_t + logical_head * stride_grad_v_h + offs_v[None, :],
                      mask=v_mask, other=0.0)
-    v_feat = logical_head * v_dim + offs_v
+    v_feat = v_offset + logical_head * v_dim + offs_v
     if V_FP8:
         qv = (gv_raw.to(tl.float32) / scale).to(tl.float8e4nv)
         tl.store(v_row + token[:, None] * v_row_stride + v_feat[None, :], qv, mask=v_mask)
@@ -282,8 +284,10 @@ def _split_backward_wide_kernel(
 
 def norm_rope_backward(grad_q, grad_k, grad_v, qk, factor1, factor2, spec, log_n, ssmax_s, grad_scale, qk_out, v_out):
     """The QK-norm/rotary/SSMax backward and the V gradient. v_out None: #466's own fused kernel into qk_out's packed
-    [T, QK|V] buffers (e4m3, both layouts). Else the split kernel: QK into qk_out, V into v_out, each (row, transposed
-    or None, fp8?) with any row stride (transposed rows: the token count). Returns grad(ssmax_s) or None."""
+    [T, QK|V] buffers (e4m3, both layouts). Else the split kernel: QK into qk_out = (row, transposed or None, fp8?),
+    V into v_out = (row, transposed or None, fp8?, offset): whole buffers, V written at columns [offset, offset + H d_v)
+    of row and rows [offset, offset + H d_v) of transposed (no views: under torch.compile a kernel writing into a view
+    of an fp8 buffer makes inductor emit fp8 copy kernels this Triton cannot build). Returns grad(ssmax_s) or None."""
     num_heads, v_dim = spec.heads, spec.v_dim
     grad_v = grad_v.reshape(-1, num_heads, v_dim)
     tokens, heads2, qk_dim = qk.shape
@@ -313,43 +317,52 @@ def norm_rope_backward(grad_q, grad_k, grad_v, qk, factor1, factor2, spec, log_n
         kernel[grid](grad_q, grad_k, grad_v, qk, factor1, factor2, row, transposed, grad_scale, *ss_args,
                      qkv_dim=2 * num_heads * qk_dim + num_heads * v_dim, **common)
     else:
-        (qk_row, qk_t, qk_fp8), (v_row, v_t, v_fp8) = qk_out, v_out
-        for row, transposed, fp8 in (qk_out, v_out):
-            assert row.stride(1) == 1 and row.dtype == (torch.float8_e4m3fn if fp8 else torch.bfloat16)
+        (qk_row, qk_t, qk_fp8), (v_row, v_t, v_fp8, v_offset) = qk_out, v_out
+        for row, transposed, fp8, width, offset in ((qk_row, qk_t, qk_fp8, heads2 * qk_dim, 0),
+                                                   (v_row, v_t, v_fp8, num_heads * v_dim, v_offset)):
+            assert row.is_contiguous() and row.dtype == (torch.float8_e4m3fn if fp8 else torch.bfloat16)
+            assert row.shape[0] == tokens and row.shape[1] >= offset + width
             assert (transposed is not None) == fp8
-            assert transposed is None or (transposed.stride(1) == 1 and transposed.stride(0) == tokens)
+            assert transposed is None or (transposed.is_contiguous() and transposed.shape[1] == tokens
+                                          and transposed.shape[0] >= offset + width)
         kernel = _split_backward_wide_kernel if qk_dim > 64 else _split_backward_kernel
         kernel[grid](grad_q, grad_k, grad_v, qk, factor1, factor2,
                      qk_row, qk_row if qk_t is None else qk_t, v_row, v_row if v_t is None else v_t, grad_scale,
-                     *ss_args, qk_row_stride=qk_row.stride(0), v_row_stride=v_row.stride(0),
+                     *ss_args, qk_row_stride=qk_row.stride(0), v_row_stride=v_row.stride(0), v_offset=v_offset,
                      QK_FP8=qk_fp8, V_FP8=v_fp8, **common)
     return gss.sum(dim=1).to(ssmax_s.dtype) if use_ssmax else None
 
 
 @triton.jit
 def _quant_into_kernel(src, scale_ptr, row, transposed, tokens, n,
-                       src_stride: tl.constexpr, row_stride: tl.constexpr, t_stride: tl.constexpr,
+                       src_stride: tl.constexpr, src_col: tl.constexpr, row_stride: tl.constexpr,
+                       dst_col: tl.constexpr, t_stride: tl.constexpr,
                        WRITE_T: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_N: tl.constexpr):
     offs_t = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
     offs_n = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
     mask = (offs_t[:, None] < tokens) & (offs_n[None, :] < n)
-    values = tl.load(src + offs_t[:, None] * src_stride + offs_n[None, :], mask=mask, other=0.0).to(tl.float32)
+    values = tl.load(src + src_col + offs_t[:, None] * src_stride + offs_n[None, :], mask=mask, other=0.0).to(tl.float32)
     scale = tl.load(scale_ptr)
     q = tl.maximum(tl.minimum(values / scale, 448.0), -448.0).to(tl.float8e4nv)
-    tl.store(row + offs_t[:, None] * row_stride + offs_n[None, :], q, mask=mask)
+    tl.store(row + dst_col + offs_t[:, None] * row_stride + offs_n[None, :], q, mask=mask)
     if WRITE_T:
-        tl.store(transposed + offs_n[:, None] * t_stride + offs_t[None, :], tl.trans(q),
+        tl.store(transposed + (dst_col + offs_n[:, None]) * t_stride + offs_t[None, :], tl.trans(q),
                  mask=(offs_n[:, None] < n) & (offs_t[None, :] < tokens))
 
 
-def quant_into(src, scale, row, transposed):
-    """row[t, j] = e4m3(clamp(src[t, j] / scale, +-448)); transposed[j, t] the same (if given). Any row strides."""
-    tokens, n = src.shape
-    assert src.stride(1) == 1 and row.stride(1) == 1 and row.shape == (tokens, n)
-    assert transposed is None or (transposed.shape == (n, tokens) and transposed.stride(1) == 1)
+def quant_into(src, scale, row, transposed, n=None, src_col=0, dst_col=0):
+    """row[t, dst_col + j] = e4m3(clamp(src[t, src_col + j] / scale, +-448)) for j < n (default: all of src past
+    src_col); transposed[dst_col + j, t] the same (if given). Whole, contiguous buffers with column offsets, never views
+    (see norm_rope_backward)."""
+    tokens = src.shape[0]
+    n = src.shape[1] - src_col if n is None else n
+    assert src.is_contiguous() and row.is_contiguous() and row.dtype == torch.float8_e4m3fn
+    assert src.shape[1] >= src_col + n and row.shape == (tokens, row.shape[1]) and row.shape[1] >= dst_col + n
+    assert transposed is None or (transposed.is_contiguous() and transposed.shape[1] == tokens
+                                  and transposed.shape[0] >= dst_col + n)
     block_t, block_n = 64, 64
     grid = (triton.cdiv(tokens, block_t), triton.cdiv(n, block_n))
     _quant_into_kernel[grid](src, scale, row, row if transposed is None else transposed, tokens, n,
-                             src_stride=src.stride(0), row_stride=row.stride(0),
+                             src_stride=src.stride(0), src_col=src_col, row_stride=row.stride(0), dst_col=dst_col,
                              t_stride=0 if transposed is None else transposed.stride(0),
                              WRITE_T=transposed is not None, BLOCK_T=block_t, BLOCK_N=block_n, num_warps=4)

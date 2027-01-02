@@ -57,6 +57,22 @@ class TestReference(unittest.TestCase):
             for h in range(H):
                 torch.testing.assert_close(q[2 * t + h // (H // 2), h % (H // 2)], n[t, h] * (1 + h % 2))
 
+    def test_ssmax_grad_reference_matches_autograd(self):
+        for sp in SPECS.values():
+            g = torch.Generator().manual_seed(5)
+            T, H, d = 40, sp.heads, sp.qk_dim
+            qk = torch.randn(T, 2 * H, d, generator=g, dtype=F64)
+            width = d * (2 if sp.paired else 1)
+            f1, f2 = torch.randn(T, width, generator=g, dtype=F64), torch.randn(T, width, generator=g, dtype=F64)
+            log_n = torch.linspace(-3, 3, T, dtype=F64)
+            s = torch.tensor([0.5, -0.4, 0.2, 0.0], dtype=F64, requires_grad=True)
+            q, _ = sq.reference_norm_rope(qk, f1, f2, H, 64, sp.paired, sp.key_offset, log_n, s)
+            gq = torch.randn(q.shape, generator=g, dtype=F64)
+            (q * gq).sum().backward()
+            grad, magnitude = sq.ssmax_grad_reference(qk, gq, f1, f2, sp, log_n, s.detach())
+            torch.testing.assert_close(grad, s.grad)
+            self.assertTrue(bool((magnitude >= grad.abs()).all()))
+
     def test_shared_is_the_projection_with_low_rank_qk(self):
         sp = SPECS["half_v"]
         g = torch.Generator().manual_seed(1)

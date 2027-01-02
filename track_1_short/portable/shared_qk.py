@@ -105,6 +105,23 @@ def reference_norm_rope(qk, factor1, factor2, heads, rotary_dim, paired, key_off
     return q, k
 
 
+def ssmax_grad_reference(qk, grad_q, factor1, factor2, spec: LayerSpec, log_n, ssmax_s):
+    """fp64 gradient of the SSMax slopes s_h at these inputs, and per head the sum of the absolute values it is built
+    from: grad_h = sum_t log_n[t] [1 + s_h log_n[t] > 0.25] sum_d g[t,h,d] y[t,h,d] (y the unscaled rotated query).
+    The second is the scale of the rounding error of any fp32 evaluation of that double sum."""
+    T, H, d = qk.shape[0], spec.heads, spec.qk_dim
+    y, _ = reference_norm_rope(qk.detach().double(), factor1.double(), factor2.double(), H, spec.rotary_dim,
+                               spec.paired, spec.key_offset)
+    g = grad_q.detach().double()
+    if spec.paired:   # the kernel layout [2T, H/2, d] back to [T, H, d]
+        y, g = (t.reshape(T, 2, H // 2, d).reshape(T, H, d) for t in (y, g))
+    ln, s = log_n.double(), ssmax_s.double()
+    weight = ln[:, None] * ((1 + s[None, :] * ln[:, None]) > 0.25)
+    grad = ((g * y).sum(-1) * weight).sum(0)
+    magnitude = ((g * y).abs().sum(-1) * weight.abs()).sum(0)
+    return grad, magnitude
+
+
 def reference_projection(x, wq, wk, wv, s, spec: LayerSpec, factor1, factor2, log_n=None, ssmax_s=None):
     """The #466 projection: (q, k, v) from x [T, dim], Wq/Wk [H d_qk, dim], Wv [H d_v, dim], scale s."""
     T = x.shape[0]
@@ -200,11 +217,12 @@ class EmulatedKernels:
         return row, row.T.contiguous()
 
     @staticmethod
-    def quant_into(src, scale, row, transposed):
-        q = torch.clamp(src.float() / scale, -FP8_MAX, FP8_MAX).to(E4M3)
-        row.copy_(q)
+    def quant_into(src, scale, row, transposed, n=None, src_col=0, dst_col=0):
+        n = src.shape[1] - src_col if n is None else n
+        q = torch.clamp(src[:, src_col:src_col + n].float() / scale, -FP8_MAX, FP8_MAX).to(E4M3)
+        row[:, dst_col:dst_col + n].copy_(q)
         if transposed is not None:
-            transposed.copy_(q.T)
+            transposed[dst_col:dst_col + n].copy_(q.T)
 
     @staticmethod
     def rope_fwd(qk, factor1, factor2, spec, log_n, ssmax_s):
@@ -221,14 +239,16 @@ class EmulatedKernels:
         dqk, dss = _norm_rope_backward_torch(qk, grad_q, grad_k, factor1, factor2, spec, log_n, ssmax_s)
         dqk = dqk.to(BF16).reshape(T, -1)          # the kernels round the QK gradient to bf16 first
         gv = grad_v.reshape(T, -1)
-        parts = [(torch.cat((dqk, gv), dim=1), qk_out)] if v_out is None else [(dqk, qk_out), (gv, v_out)]
-        for src, (row, transposed, fp8) in parts:
+        parts = ([(torch.cat((dqk, gv), dim=1), (*qk_out, 0))] if v_out is None
+                 else [(dqk, (*qk_out, 0)), (gv, v_out)])
+        for src, (row, transposed, fp8, offset) in parts:
+            cols = slice(offset, offset + src.shape[1])
             if fp8:
                 q = (src.float() / grad_scale).to(E4M3)
-                row.copy_(q)
-                transposed.copy_(q.T)
+                row[:, cols].copy_(q)
+                transposed[cols].copy_(q.T)
             else:
-                row.copy_(src.to(BF16))
+                row[:, cols].copy_(src.to(BF16))
         return dss
 
 
@@ -253,8 +273,8 @@ class RealKernels:
     def x_quant(self, x, scale):
         return self._x_quant(x, scale, fmt=E4M3)
 
-    def quant_into(self, src, scale, row, transposed):
-        self._k.quant_into(src, scale, row, transposed)
+    def quant_into(self, src, scale, row, transposed, n=None, src_col=0, dst_col=0):
+        self._k.quant_into(src, scale, row, transposed, n, src_col, dst_col)
 
     def rope_fwd(self, qk, factor1, factor2, spec, log_n, ssmax_s):
         return self._rope(qk, factor1, factor2, spec.heads, spec.rotary_dim, spec.paired, spec.key_offset, log_n, ssmax_s)
@@ -368,7 +388,7 @@ def shared_steps(inp: Inputs, K, config: str, packed_zv: bool = False):
                 st["z"] = K.gemm_f8(st["x_f8"], c["w1_f8"][hv:].T, inp.x_scale, st["w1_scale"], True)
             else:
                 vz = K.gemm_f8(st["x_f8"], c["w1_f8"].T, inp.x_scale, st["w1_scale"], True)
-                st["v"], st["z"] = vz[:, :hv], vz[:, hv:]
+                st["vz"], st["v"], st["z"] = vz, vz[:, :hv], vz[:, hv:]
         if packed_zv:
             st["v"] = st["v"].contiguous()
     steps.append(("gemm1", gemm1))
@@ -378,7 +398,10 @@ def shared_steps(inp: Inputs, K, config: str, packed_zv: bool = False):
             T = inp.x.shape[0]
             st["z_f8"] = torch.empty(T, r, dtype=E4M3, device=dev)
             st["z_f8_t"] = torch.empty(r, T, dtype=E4M3, device=dev)
-            K.quant_into(st["z"], inp.z_scale, st["z_f8"], st["z_f8_t"])
+            if "vz" in st:   # Z is the tail of the packed [V|Z] output: the whole buffer, from column H d_v
+                K.quant_into(st["vz"], inp.z_scale, st["z_f8"], st["z_f8_t"], n=r, src_col=hv)
+            else:
+                K.quant_into(st["z"], inp.z_scale, st["z_f8"], st["z_f8_t"])
         steps.append(("z_quant", z_quant))
 
     def gemm2(st):
@@ -404,8 +427,7 @@ def shared_steps(inp: Inputs, K, config: str, packed_zv: bool = False):
         g1_t = torch.empty(hv + r, T, dtype=E4M3, device=dev) if v_fp8 else None
         st.update(g2=g2, g2_t=g2_t, g1=g1, g1_t=g1_t)
         st["dss"] = K.fused_bwd(*inp.grads, st["qk3"], inp.factor1, inp.factor2, sp, inp.log_n, inp.ssmax_s,
-                                inp.grad_scale, (g2, g2_t, qk_fp8),
-                                (g1[:, :hv], None if g1_t is None else g1_t[:hv], v_fp8))
+                                inp.grad_scale, (g2, g2_t, qk_fp8), (g1, g1_t, v_fp8, 0))
     steps.append(("split_bwd", split_bwd))
 
     def gemm_dz(st):
@@ -426,7 +448,7 @@ def shared_steps(inp: Inputs, K, config: str, packed_zv: bool = False):
         if config == "bf16":
             st["g1"][:, hv:].copy_(st["dz"])
         else:
-            K.quant_into(st["dz"], inp.grad_scale, st["g1"][:, hv:], st["g1_t"][hv:])
+            K.quant_into(st["dz"], inp.grad_scale, st["g1"], st["g1_t"], dst_col=hv)
     steps.append(("dz_into_g1", dz_into_g1))
 
     def gemm_dx(st):

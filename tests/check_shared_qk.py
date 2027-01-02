@@ -4,8 +4,11 @@
 
 1. split backward: the new kernels (portable/shared_qk_kernels.py) against #466's fused backward on every shape, with
    SSMax, at a token count that is and one that is not a multiple of the kernels' 32-token block. fp8 QK and V gradients
-   byte for byte (row and transposed), the SSMax slope gradient bit for bit, bf16 outputs against the same rounding,
-   and the destination columns the kernel must not touch left as they were.
+   byte for byte (row and transposed), bf16 outputs against the same rounding, and the destination columns the kernel
+   must not touch left as they were. The SSMax slope gradient must match bit for bit, or else (measured 2027-01-02:
+   the bf16-output variants compile to a different kernel and can sum in another fp32 order) it must be measured
+   against fp64: no less accurate than #466's kernel, and within an fp32 summation-order bound of it,
+   2 (ceil(log2 T) + ceil(log2 d) + 2) 2^-24 sum|terms| per head (portable/shared_qk.ssmax_grad_reference).
 2. quant_into against torch (strided source and destinations): bytes, allowing the rare one-code difference a
    different fp32 division rounding can make.
 3. orig: the step list against PackedFP8QKVFunction, the trainer's own autograd Function, bit for bit (q, k, v, dX,
@@ -18,6 +21,7 @@
 """
 import argparse
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -82,8 +86,18 @@ def main(argv=None):
                     g1 = torch.full((T, hv + r), 7.0, dtype=torch.bfloat16, device=dev)
                     g1_t = None
                 dss = sk.norm_rope_backward(gq, gk, gv, qk, *factors, spec, log_n, inp.ssmax_s, inp.grad_scale,
-                                            (g2, g2_t, qk_fp8), (g1[:, :hv], None if g1_t is None else g1_t[:hv], v_fp8))
-                parts = {"dss": bool(torch.equal(dss, dss_ref))}
+                                            (g2, g2_t, qk_fp8), (g1, g1_t, v_fp8, 0))
+                parts = {"dss_bitwise": bool(torch.equal(dss, dss_ref))}
+                if not parts["dss_bitwise"]:
+                    g64, magnitude = sq.ssmax_grad_reference(qk, gq, *factors, spec, log_n, inp.ssmax_s)
+                    bound = 2 * (math.ceil(math.log2(T)) + math.ceil(math.log2(spec.qk_dim)) + 2) * 2.0 ** -24 * magnitude
+                    gap = (dss.double() - dss_ref.double()).abs()
+                    err_new, err_orig = (dss.double() - g64).abs(), (dss_ref.double() - g64).abs()
+                    parts["dss"] = bool((gap <= bound).all() and (err_new <= err_orig + bound).all())
+                    parts["dss_stats"] = {"gap_over_bound": float((gap / bound).max()),
+                                          "gap_over_magnitude": float((gap / magnitude).max()),
+                                          "err_new_over_magnitude": float((err_new / magnitude).max()),
+                                          "err_orig_over_magnitude": float((err_orig / magnitude).max())}
 
                 def codes(a, b):
                     d = (u8(a).int() - u8(b).int()).abs()
@@ -123,7 +137,7 @@ def main(argv=None):
         scale = torch.tensor([0.02], device=dev)
         dst = torch.zeros(T, 256 + n, dtype=torch.float8_e4m3fn, device=dev)
         dst_t = torch.zeros(256 + n, T, dtype=torch.float8_e4m3fn, device=dev)
-        sk.quant_into(src, scale, dst[:, 256:], dst_t[256:])
+        sk.quant_into(big, scale, dst, dst_t, n=n, src_col=448 - n, dst_col=256)   # whole buffers, offsets
         ref = torch.clamp(src.float() / scale, -448, 448).to(torch.float8_e4m3fn)
         diff = (u8(dst[:, 256:]).int() - u8(ref).int()).abs()
         mism = float((diff != 0).float().mean())

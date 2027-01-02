@@ -123,9 +123,9 @@ r192 would have to save >= ~1.1 s per run of GPU time to pay for its estimated l
 `track_1_short/portable/shared_qk.py` (paths, references, emulated kernels, cost model), `shared_qk_kernels.py`
 (Triton: split backward, quant_into), `tools/shared_qk_bench.py`, `tools/shared_qk_quality.py`,
 `tools/shared_qk_summary.py`, `tools/run_shared_qk_466.sh`, `tests/check_shared_qk.py` (GPU), `tests/test_shared_qk.py`
-(CPU, 13: references, every path against fp64 on emulated kernels, step lists, costs, shapes from the repo, the
+(CPU, 14: references, every path against fp64 on emulated kernels, step lists, costs, shapes from the repo, the
 schedule's microbatches, the quality math and committed results, the summary on a synthetic benchmark file). Suite
-64/64.
+65/65.
 
 ```bash
 bash tools/run_shared_qk_466.sh     # GPU checks, quick benchmark, full benchmark, summary (~40-60 min)
@@ -140,6 +140,21 @@ bash tools/run_shared_qk_466.sh     # GPU checks, quick benchmark, full benchmar
 - Shared input quantization: layers 8 and 10 read the same input, quantized once (by layer 8). Layer 10's times for
   orig, fp8 and hybrid no longer include the x quantize (its measured step is subtracted), which had overstated the
   bf16 variants' saving there; the all-layer totals sum layer by layer.
+
+## First GPU check (2027-01-02, ed868c7 debug run) and fixes
+
+- Passed: split backward fp8 outputs byte-exact and bf16 outputs within one e4m3 code (<= 6.2e-6 of elements) on every
+  shape; orig steps bit-exact vs PackedFP8QKVFunction; quant_into; accuracy of all 27 variant/shape cases within bounds
+  (fp8 ~5.3%, hybrid and orig ~3.8%, bf16 ~0.3% on q, k, v, dX, weight gradients).
+- Failed 1: the SSMax slope gradient of the split kernel was not bit-identical to #466's whenever the QK gradient is
+  written in bf16 (the other parts of those cases all passed): the bf16-output variant compiles to another kernel and
+  can sum in a different fp32 order. Now measured against fp64 (portable/shared_qk.ssmax_grad_reference): accepted only
+  if no less accurate than #466's kernel and within 2 (ceil(log2 T) + ceil(log2 d) + 2) 2^-24 sum|terms| of it; the
+  measured ratios are recorded. Every other check stays strict.
+- Failed 2: fp8 and hybrid did not compile with fullgraph=True: writing through views of fp8 buffers (g1[:, hv:],
+  g1_t[hv:]) made inductor emit fp8 copy kernels with an fp8 NaN constant this Triton cannot build (get_fp8e4nv). The
+  Triton kernels now take whole buffers and explicit column / row offsets (split backward: V at offset 0 of G1;
+  quant_into: dZ at column H d_v, and Z read from the packed [V|Z] output at column H d_v), so no fp8 view is passed.
 
 ## Status
 
