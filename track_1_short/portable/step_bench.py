@@ -1,28 +1,42 @@
-"""RTX_STEP_BENCH=1: timed blocks of complete #466 training steps, one per stage, for each QKV arm (analysis/fp8-overhead-466,
-docs/fp8-overhead-466.md). train_gpt_rtx.py calls run() after its warmup instead of the trials; nothing here runs
-otherwise.
+"""RTX_STEP_BENCH=1: complete #466 training steps, timed per QKV arm on every distinct workload of the real schedule
+(analysis/fp8-overhead-466, docs/fp8-overhead-466.md). train_gpt_rtx.py calls run() after its warmup instead of the
+trials; nothing here runs otherwise.
 
 Arms: orig, direct, cached, bf16 (RTX_QKV_IMPL values, portable/qkv_impl.py) and noplan (orig's QKV, and every
 selected_mm call in the model, QKV, dense MLP, lm_head and sampled head, runs torch._scaled_mm without cuBLASLt planning;
 portable/lt_audit.py; bitwise the same arithmetic).
 
-Protocol. Blocks: RTX_STEP_BENCH_BLOCK consecutive steps (default 4: two Adam and two non-Adam steps) from the middle of
-each schedule stage, each step the trainer's own train_step (all 8 rank slices as microbatches, gradient accumulation,
-the optimizer step, table events, the fp8 cache refresh). Data: each block's steps read the training data's first
-batches at that stage's batch size and sequence length, fetched once, the same for every arm and round. Before every
-block: the trial loop's reset (the model and optimizer states saved after the warmup, the tables, the fp8 caches, the
-RNG state), so every arm starts each block from the identical state. Warmup: every arm runs every block once untimed
-(its graphs compile, its plans build). Then RTX_STEP_BENCH_ROUNDS rounds (default 5), each in a new random arm order
-(RTX_STEP_BENCH_SEED): synchronize, time the block's steps end to end, synchronize. The losses are read after the clock.
-After the rounds, untimed: an audit of selected_lt on orig (calls, paths, host time by shape), the weight-cache refresh
-timed alone, and one profiled step per arm on two blocks (GPU busy/idle, kernels, CPU op time; portable/trace_stats.py).
+Workloads (workloads()). Every step of the 1,463 falls in one class by what changes its work: stage (batch, sequence
+length, microbatches), sampled-softmax width P and whether the step is stratified, Adam or not, n-gram / value-embed table
+event or not, embed untied (after the split step) or not, the attention windows, and the fp8 bootstrap (the first
+FP8_EXACT_SCALE_CALLS refreshes use exact scales). One representative step per class (its middle step) is timed; a run's
+seconds are each class's median ms times its number of steps. RTX_STEP_BENCH_CLASSES=per-stage (the smoke) times only
+each stage's most frequent class and reports the covered fraction, with no per-run total.
 
-Checks (a failure fails the run): every loss finite; the model parameters finite after each arm's last block; arms
-other than orig and noplan compiled new graphs (the knob reached the compiled model) and noplan none; for direct, cached
-and noplan, every step whose loss orig reproduces bitwise across its rounds (at least the first step of a block, a
-forward from the identical state, when the forward is deterministic) gives orig's loss bitwise (steps where orig itself
-varies are reported against orig's range, not judged: see equivalence()); bf16's first step differs from orig's (its
-numerics are reported, not judged).
+State (chains()). A class's representative step is timed from the state the real schedule reaches there: from the
+trial loop's post-warmup reset the trainer runs (orig, untimed) the RTX_STEP_BENCH_PRIME steps before it, or continues
+the previous class's chain when that is shorter, so the fp8 delayed scaling is past its bootstrap (or inside it, for the
+bootstrap classes, whose chains start at step 0), the embed is untied after the split step, the table-event gradients
+have their period's steps behind them and the optimizer has state. Then one Snapshot (portable/state_snapshot.py) of
+the whole training state; every run of every arm starts from it. The weights are the post-warmup initial weights plus
+the priming steps, not a trained model's (no full training run: the step's work does not depend on the weight values,
+except through data-dependent routing, which is reported as a limit). Checks at each snapshot: the fp8 bootstrap
+counter and the embed split agree with the class (a failure otherwise).
+
+Protocol per class: the primed state's own step (orig, untimed; the fidelity sample), every other arm's step once
+untimed (compiles, plans), then RTX_STEP_BENCH_ROUNDS rounds, each in a new random arm order (RTX_STEP_BENCH_SEED):
+restore, synchronize, time the step end to end, synchronize. Each sample: the loss and a fingerprint of the result
+(fp64 sum and sum of squares over all parameters and over the n-gram table). Then untimed: a selected_lt audit on orig
+(calls, paths, host time by shape), and one profiled step per arm for each stage in RTX_STEP_BENCH_PROFILE_STAGES (that
+stage's most frequent class). At the end the weight-cache refresh is timed alone.
+
+Checks (a failure fails the run): every sample finite (loss, parameters, table); no graph compiled inside the clock;
+direct, cached and bf16 compiled new graphs (the knob reached the compiled model) and noplan none; the snapshot
+reproduces the primed state (compare() of the fidelity sample against orig's samples does not fail); direct, cached
+and noplan give orig's results (compare() per class: 'pass' when every component orig reproduces bitwise is matched
+bitwise and every other one lies inside orig's noise band; 'fail' otherwise; 'inconclusive' when orig reproduced no
+component bitwise, reported as such and never counted as a pass); bf16's loss differs from orig's (the knob is active;
+its numerics are reported against orig's noise, not judged).
 """
 import gc
 import json
@@ -35,7 +49,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ARMS = ("orig", "direct", "cached", "bf16", "noplan")
+EQUIVALENT_ARMS = ("direct", "cached", "noplan")
 ENABLED = os.environ.get("RTX_STEP_BENCH") == "1"
+KEY_FIELDS = ("stage", "P", "stratified", "adam", "table_event", "untied", "windows", "bootstrap")
+SAMPLE_FIELDS = ("loss", "param_sum", "param_sumsq", "table_sum", "table_sumsq")
+BAND = 3.0   # an untestable component passes inside [min - BAND * range, max + BAND * range] of orig's samples
 
 
 def settings(env=None):
@@ -44,10 +62,18 @@ def settings(env=None):
     if not arms or arms[0] != "orig" or len(set(arms)) != len(arms) or any(a not in ARMS for a in arms):
         raise ValueError(f"RTX_STEP_BENCH_ARMS must start with orig and name distinct arms of {ARMS}, got {arms}")
     rounds = int(env.get("RTX_STEP_BENCH_ROUNDS", "5"))
-    block = int(env.get("RTX_STEP_BENCH_BLOCK", "4"))
-    if rounds < 2 or block < 2:
-        raise ValueError("RTX_STEP_BENCH_ROUNDS and RTX_STEP_BENCH_BLOCK must be >= 2")
-    return {"arms": arms, "rounds": rounds, "block": block, "seed": int(env.get("RTX_STEP_BENCH_SEED", "0")),
+    if rounds < 2:
+        raise ValueError("RTX_STEP_BENCH_ROUNDS must be >= 2")
+    prime = int(env.get("RTX_STEP_BENCH_PRIME", "24"))
+    if prime < 1:
+        raise ValueError("RTX_STEP_BENCH_PRIME must be >= 1")
+    classes = env.get("RTX_STEP_BENCH_CLASSES", "all")
+    if classes not in ("all", "per-stage"):
+        raise ValueError(f"RTX_STEP_BENCH_CLASSES must be all or per-stage, got {classes!r}")
+    if "RTX_STEP_BENCH_BLOCK" in env:
+        raise ValueError("RTX_STEP_BENCH_BLOCK is gone: steps are timed per workload class (RTX_STEP_BENCH_CLASSES)")
+    return {"arms": arms, "rounds": rounds, "prime": prime, "classes": classes,
+            "seed": int(env.get("RTX_STEP_BENCH_SEED", "0")),
             "profile_stages": tuple(int(s) for s in env.get("RTX_STEP_BENCH_PROFILE_STAGES", "1,2").split(",") if s),
             "keep_traces": env.get("RTX_STEP_BENCH_KEEP_TRACES") == "1"}
 
@@ -56,39 +82,104 @@ def arm_impl(arm):
     return "orig" if arm == "noplan" else arm
 
 
-def blocks(boundaries, block_len):
-    """One block per stage: block_len consecutive steps (fewer if the stage is shorter) centred in the stage."""
-    out = []
-    for index, (lo, hi) in enumerate(boundaries):
-        n = min(block_len, hi - lo)
-        start = lo + (hi - lo - n) // 2
-        out.append({"stage": index, "lo": lo, "hi": hi, "steps": list(range(start, start + n))})
-    return out
+def stage_of(step, boundaries):
+    return next(i for i, (lo, hi) in enumerate(boundaries) if lo <= step < hi)
 
 
-def per_run_seconds(ms_per_step_by_stage, boundaries):
-    """Seconds per run: each stage's measured ms per step times its number of steps."""
-    return sum(ms_per_step_by_stage[i] * (hi - lo) for i, (lo, hi) in enumerate(boundaries)) / 1000
+def workloads(total_steps, boundaries, counts, stratified, is_adam, is_update, split_step, window_sizes, exact_calls):
+    """The schedule's distinct step workloads: [{id, key, steps, count, rep}], ordered by representative step (the
+    middle step of the class). bootstrap: the step's fp8 refresh still uses exact scales (the refresh after step s is
+    call s + 2 since the reset, exact while the count before it, s + 1, is below exact_calls)."""
+    groups = {}
+    for s in range(total_steps):
+        key = (stage_of(s, boundaries), int(counts[s]), s in stratified, bool(is_adam(s)), bool(is_update(s)),
+               s > split_step, tuple(int(w) for w in window_sizes(s)), s + 1 < exact_calls)
+        groups.setdefault(key, []).append(s)
+    ordered = sorted(groups.items(), key=lambda kv: kv[1][len(kv[1]) // 2])
+    return [{"id": i, "key": {**dict(zip(KEY_FIELDS, key)), "windows": list(key[6])}, "steps": steps,
+             "count": len(steps), "rep": steps[len(steps) // 2]} for i, (key, steps) in enumerate(ordered)]
 
 
-def equivalence(orig_rounds, arm_rounds):
-    """orig_rounds / arm_rounds: per round, one block's per-step losses, every round from the identical state. For an
-    arm that must compute orig's arithmetic: at every step where orig reproduces its own loss bitwise in all its rounds,
-    the arm must give that loss bitwise in all its rounds (ok). Steps where orig itself varies (nondeterministic
-    reductions in the backward) cannot be judged bitwise: there the arm's losses are reported against orig's own range
-    (inside_orig_range), not judged. testable: at least one step was judged."""
-    ref = orig_rounds[0]
-    steps = range(len(ref))
-    orig_bitwise = [all(r[i] == ref[i] for r in orig_rounds) for i in steps]
-    arm_bitwise = [all(r[i] == ref[i] for r in arm_rounds) for i in steps]
-    lo = [min(r[i] for r in orig_rounds) for i in steps]
-    hi = [max(r[i] for r in orig_rounds) for i in steps]
-    med = [statistics.median(r[i] for r in orig_rounds) for i in steps]
-    return {"ok": all(a for o, a in zip(orig_bitwise, arm_bitwise) if o), "testable": any(orig_bitwise),
-            "orig_bitwise": orig_bitwise, "arm_bitwise": arm_bitwise,
-            "inside_orig_range": [all(lo[i] <= r[i] <= hi[i] for r in arm_rounds) for i in steps],
-            "orig_range": [hi[i] - lo[i] for i in steps],
-            "max_dev_from_orig_median": [max(abs(r[i] - med[i]) for r in arm_rounds) for i in steps]}
+def per_stage(classes):
+    """Each stage's most frequent class (the smoke's subset), in representative-step order."""
+    best = {}
+    for c in classes:
+        s = c["key"]["stage"]
+        if s not in best or c["count"] > best[s]["count"]:
+            best[s] = c
+    return sorted(best.values(), key=lambda c: c["rep"])
+
+
+def chains(classes, prime, split_step, exact_calls):
+    """How each class's state is reached: [{id, rep, start, reset, origin}] in representative-step order. A chain
+    resets to the post-warmup state at max(0, rep - prime) and runs the real steps up to rep, or continues from the
+    previous class's rep when that is within the prime window. origin: the step the chain started from after its last
+    reset. Raises if a class's state cannot be reached as the real run has it."""
+    plan, pos, origin = [], None, None
+    for c in sorted(classes, key=lambda c: c["rep"]):
+        rep = c["rep"]
+        start = max(0, rep - prime)
+        if pos is not None and start <= pos <= rep:
+            link = {"id": c["id"], "rep": rep, "start": pos, "reset": False, "origin": origin}
+        else:
+            origin = start
+            link = {"id": c["id"], "rep": rep, "start": start, "reset": True, "origin": origin}
+        key = c["key"]
+        if key["bootstrap"] and link["origin"] != 0:
+            raise ValueError(f"class {c['id']} (step {rep}) is in the fp8 bootstrap but its chain starts at {origin}")
+        if not key["bootstrap"] and rep - link["origin"] + 1 < exact_calls:
+            raise ValueError(f"class {c['id']} (step {rep}): {rep - link['origin']} priming steps leave the fp8 "
+                             f"refresh in its bootstrap (needs {exact_calls - 1}); raise RTX_STEP_BENCH_PRIME")
+        if key["untied"] and link["origin"] > split_step:
+            raise ValueError(f"class {c['id']} (step {rep}) is after the embed split at {split_step} but its chain "
+                             f"starts at {link['origin']}; raise RTX_STEP_BENCH_PRIME")
+        plan.append(link)
+        pos = rep
+    return plan
+
+
+def compare(orig, arm, band=BAND):
+    """orig / arm: samples (equal-length float lists), every one from the identical state. Per component: testable when
+    orig reproduced it bitwise in all its samples, and then the arm must match it bitwise; otherwise the arm's values
+    must lie inside [min - band * range, max + band * range] of orig's (orig's measured noise). status: 'fail' if any
+    component fails or any value is non-finite, else 'pass' if at least one component was testable, else
+    'inconclusive' (nothing orig reproduces, so no bitwise statement is possible)."""
+    comps = []
+    for i in range(len(orig[0])):
+        ov, av = [o[i] for o in orig], [a[i] for a in arm]
+        finite = all(map(math.isfinite, ov + av))
+        testable = finite and all(x == ov[0] for x in ov)
+        lo, hi = min(ov), max(ov)
+        span = hi - lo
+        if not finite:
+            ok, ratio = False, None
+        elif testable:
+            ok, ratio = all(x == ov[0] for x in av), None
+        else:
+            ok = all(lo - band * span <= x <= hi + band * span for x in av)
+            med = statistics.median(ov)
+            ratio = max(abs(x - med) for x in av) / span
+        comps.append({"testable": testable, "ok": ok, "orig_range": span if finite else None,
+                      "dev_over_range": ratio})
+    status = "fail" if not all(c["ok"] for c in comps) else ("pass" if any(c["testable"] for c in comps)
+                                                              else "inconclusive")
+    return {"status": status, "testable": sum(c["testable"] for c in comps), "components": comps}
+
+
+def arm_verdict(per_class):
+    """An arm's verdict over its classes' compare() results: 'fail' if any class fails, 'pass' if all pass, else
+    'inconclusive' (with the counts)."""
+    counts = {s: sum(1 for v in per_class.values() if v["status"] == s) for s in ("pass", "inconclusive", "fail")}
+    status = "fail" if counts["fail"] else ("pass" if counts["pass"] == len(per_class) else "inconclusive")
+    return {"status": status, **counts}
+
+
+def per_run_seconds(classes, ms_by_class, total_steps):
+    """(seconds per run, covered fraction of the steps): each measured class's median ms x its steps; the seconds are
+    None unless every step's class was measured."""
+    covered = sum(c["count"] for c in classes if c["id"] in ms_by_class)
+    seconds = sum(ms_by_class[c["id"]] * c["count"] for c in classes if c["id"] in ms_by_class) / 1000
+    return (seconds if covered == total_steps else None), covered / total_steps, seconds
 
 
 def spread(values):
@@ -105,6 +196,7 @@ class Context:
     uncompiled: object         # the GPT module
     reset: object              # callable: the trial loop's state reset
     tables: object             # LocalTables for the train steps
+    is_update: object          # ngram_table.is_update_step
     train_files: str
     out_dir: Path
     print0: object
@@ -114,10 +206,12 @@ def run(ctx: Context) -> bool:
     import torch
     import torch._dynamo
 
+    from track_1_short.model.gpt import FP8_EXACT_SCALE_CALLS
     from track_1_short.perf.kernels import selected_lt
     from track_1_short.portable import qkv_impl, qkv_impl_gpu, trace_stats
     from track_1_short.portable.data import RankSliceLoader
     from track_1_short.portable.lt_audit import LtAudit
+    from track_1_short.portable.state_snapshot import Snapshot, fingerprint
 
     cfg = settings()
     say = lambda msg: ctx.print0("STEP_BENCH " + msg, console=True)  # noqa: E731
@@ -125,18 +219,27 @@ def run(ctx: Context) -> bool:
                         ("accumulated_cache_size_limit", 65536)):
         if hasattr(torch._dynamo.config, attr):
             setattr(torch._dynamo.config, attr, value)
-    tm, trainer, um = ctx.training_manager, ctx.trainer, ctx.uncompiled
-    boundaries = [tuple(b) for b in ctx.schedule.boundaries]
-    bl = blocks(boundaries, cfg["block"])
+    tm, trainer, um, sch = ctx.training_manager, ctx.trainer, ctx.uncompiled, ctx.schedule
+    boundaries = [tuple(b) for b in sch.boundaries]
+    every = workloads(sch.total_steps, boundaries, trainer.sampled.counts, trainer.sampled.stratified_steps,
+                      tm.is_adam_step, ctx.is_update, sch.split_step, sch.window_sizes, FP8_EXACT_SCALE_CALLS)
+    chosen = every if cfg["classes"] == "all" else per_stage(every)
+    plan = chains(chosen, cfg["prime"], sch.split_step, FP8_EXACT_SCALE_CALLS)
+    by_id = {c["id"]: c for c in every}
+    profile_ids = {c["id"] for c in per_stage(chosen) if c["key"]["stage"] in cfg["profile_stages"]}
+    say(f"start arms={','.join(cfg['arms'])} rounds={cfg['rounds']} prime={cfg['prime']} classes={len(chosen)} of "
+        f"{len(every)} (covering {sum(c['count'] for c in chosen)} of {sch.total_steps} steps) resets="
+        f"{sum(link['reset'] for link in plan)} priming_steps={sum(link['rep'] - link['start'] for link in plan)}")
+
     loader = RankSliceLoader(ctx.train_files)
-    for b in bl:
-        stage, _ = ctx.schedule.lookup(b["steps"][0])
-        b["batch_size"], b["seq_len"] = stage.batch_size, stage.train_max_seq_len
-        b["slices"] = {s: loader.next_step(stage.batch_size, stage.train_max_seq_len) for s in b["steps"]}
-    del loader
-    say(f"start arms={','.join(cfg['arms'])} rounds={cfg['rounds']} blocks="
-        + ";".join(f"stage{b['stage']}:{b['steps'][0]}-{b['steps'][-1]}" for b in bl))
+
+    def next_slices(step):
+        stage, _ = sch.lookup(step)
+        return loader.next_step(stage.batch_size, stage.train_max_seq_len)
+
+    rep_slices = {c["id"]: next_slices(c["rep"]) for c in chosen}
     audit = LtAudit(selected_lt)
+    params = [p for _, p in um.named_parameters()]
 
     def select(arm):
         qkv_impl.set_impl(arm_impl(arm))
@@ -148,130 +251,184 @@ def run(ctx: Context) -> bool:
             audit.noplan = False
             audit.uninstall()
 
-    def run_block(b, steps=None):
-        losses = []
-        for step in (steps or b["steps"]):
-            tm.advance_schedule(step)
-            tm.optimizer.monitor.step = step
-            losses.append(trainer.train_step(step, b["slices"][step], ctx.tables))
-        return losses
+    def step_once(step, slices):
+        tm.advance_schedule(step)
+        tm.optimizer.monitor.step = step
+        return trainer.train_step(step, slices, ctx.tables)
 
-    def prepare(arm):
-        select(arm)
-        ctx.reset()
-        gc.collect()
-        torch.cuda.synchronize()
-
-    def timed(arm, b):
-        prepare(arm)
-        torch.cuda.reset_peak_memory_stats()
-        gc.disable()
-        start = time.perf_counter()
-        losses = run_block(b)
-        torch.cuda.synchronize()
-        ms = (time.perf_counter() - start) * 1000 / len(b["steps"])
-        gc.enable()
-        return ms, [float(x) for x in losses], torch.cuda.max_memory_allocated()
+    def sample(loss):
+        return [float(loss)] + fingerprint(params, (trainer.ngram.table,))
 
     def unique_graphs():
         return int(torch._dynamo.utils.counters["stats"].get("unique_graphs", 0))
 
+    snap = Snapshot((trainer, ctx.tables, tm))
+
+    def from_snapshot(arm):
+        select(arm)
+        snap.restore()
+        gc.collect()
+        torch.cuda.synchronize()
+
+    def timed(arm, c):
+        from_snapshot(arm)
+        torch.cuda.reset_peak_memory_stats()
+        gc.disable()
+        start = time.perf_counter()
+        loss = step_once(c["rep"], rep_slices[c["id"]])
+        torch.cuda.synchronize()
+        ms = (time.perf_counter() - start) * 1000
+        gc.enable()
+        return ms, sample(loss), torch.cuda.max_memory_allocated()
+
     failures = []
-    result = {"settings": {k: v for k, v in cfg.items()}, "blocks": [{k: v for k, v in b.items() if k != "slices"}
-                                                                     for b in bl],
-              "boundaries": boundaries, "arms": {}}
-
-    # ---- warmup: every arm, every block, untimed ----
-    for arm in cfg["arms"]:
-        before = unique_graphs()
-        for b in bl:
-            ms, losses, _ = timed(arm, b)
-            if not all(map(math.isfinite, losses)):
-                failures.append(f"warmup {arm} stage {b['stage']}: non-finite loss {losses}")
-        new = unique_graphs() - before
-        result["arms"][arm] = {"new_graphs": new, "ms": {b["stage"]: [] for b in bl}, "losses": {b["stage"]: [] for b in bl},
-                               "peak_bytes": {b["stage"]: [] for b in bl}}
-        say(f"warm arm={arm} new_graphs={new}")
-        if arm in ("direct", "cached", "bf16") and new == 0:
-            failures.append(f"{arm}: no new graphs compiled, so the knob did not reach the compiled model")
-        if arm == "noplan" and new != 0:
-            failures.append(f"noplan compiled {new} new graphs (it must run orig's graphs)")
-
-    # ---- timed rounds ----
+    result = {"settings": dict(cfg), "boundaries": boundaries, "total_steps": sch.total_steps,
+              "classes": every, "measured": [c["id"] for c in chosen], "plan": plan, "arms": {}, "fidelity": {},
+              "state": {}, "audit_per_step": {}, "profiles": {}}
+    slots = {arm: {"new_graphs": 0, "ms": {}, "samples": {}, "peak_bytes": {}} for arm in cfg["arms"]}
     rng = random.Random(cfg["seed"])
-    for r in range(cfg["rounds"]):
-        order = list(cfg["arms"])
-        rng.shuffle(order)
-        for arm in order:
-            for b in bl:
-                ms, losses, peak = timed(arm, b)
-                slot = result["arms"][arm]
-                slot["ms"][b["stage"]].append(ms)
-                slot["losses"][b["stage"]].append(losses)
-                slot["peak_bytes"][b["stage"]].append(peak)
-                if not all(map(math.isfinite, losses)):
-                    failures.append(f"round {r} {arm} stage {b['stage']}: non-finite loss {losses}")
-                if r == cfg["rounds"] - 1 and b is bl[-1]:
-                    bad = [n for n, p in um.named_parameters() if not bool(torch.isfinite(p).all())]
-                    if bad:
-                        failures.append(f"{arm}: non-finite parameters after its last block: {bad[:5]}")
-            say(f"round={r} arm={arm} ms/step " + " ".join(
-                f"s{b['stage']}={result['arms'][arm]['ms'][b['stage']][-1]:.1f}" for b in bl))
-    if cfg["arms"][0] != "orig":
-        failures.append("orig must be measured")
+    trace_dir = ctx.out_dir / "step_traces"
+    trace_dir.mkdir(parents=True, exist_ok=True)
+    pos = None
+    bench_start = time.perf_counter()
+    for n, link in enumerate(plan):
+        c = by_id[link["id"]]
+        cid, rep = c["id"], c["rep"]
+        # ---- reach the class's state: orig, untimed ----
+        select("orig")
+        if link["reset"]:
+            ctx.reset()
+            pos = link["start"]
+        assert pos == link["start"], (pos, link)
+        g0 = unique_graphs()
+        for step in range(pos, rep):
+            step_once(step, next_slices(step))
+        torch.cuda.synchronize()
+        pos = rep
+        state = {"mlp_quantize_calls": int(um.mlp_quantize_calls), "split_embed": bool(tm.optimizer.split_embed),
+                 "steps_since_reset": rep - link["origin"]}
+        result["state"][cid] = state
+        if (state["mlp_quantize_calls"] < FP8_EXACT_SCALE_CALLS) != c["key"]["bootstrap"]:
+            failures.append(f"class {cid} step {rep}: fp8 refresh counter {state['mlp_quantize_calls']} does not match "
+                            f"bootstrap={c['key']['bootstrap']}")
+        if state["split_embed"] != c["key"]["untied"]:
+            failures.append(f"class {cid} step {rep}: optimizer split_embed={state['split_embed']} but "
+                            f"untied={c['key']['untied']}")
+        snap.capture()
+        if n == 0:
+            result["snapshot_gib"] = snap.nbytes / 2 ** 30
+        # ---- the primed state's own step (fidelity), then every other arm once (compiles, plans) ----
+        direct = sample(step_once(rep, rep_slices[cid]))
+        torch.cuda.synchronize()
+        slots["orig"]["new_graphs"] += unique_graphs() - g0
+        for arm in cfg["arms"][1:]:
+            g0 = unique_graphs()
+            from_snapshot(arm)
+            warm = sample(step_once(rep, rep_slices[cid]))
+            torch.cuda.synchronize()
+            slots[arm]["new_graphs"] += unique_graphs() - g0
+            if not all(map(math.isfinite, warm)):
+                failures.append(f"warmup {arm} class {cid}: non-finite {dict(zip(SAMPLE_FIELDS, warm))}")
+        # ---- timed rounds ----
+        g0 = unique_graphs()
+        for r in range(cfg["rounds"]):
+            order = list(cfg["arms"])
+            rng.shuffle(order)
+            for arm in order:
+                ms, smp, peak = timed(arm, c)
+                slot = slots[arm]
+                slot["ms"].setdefault(cid, []).append(ms)
+                slot["samples"].setdefault(cid, []).append(smp)
+                slot["peak_bytes"].setdefault(cid, []).append(peak)
+                if not all(map(math.isfinite, smp)):
+                    failures.append(f"round {r} {arm} class {cid}: non-finite {dict(zip(SAMPLE_FIELDS, smp))}")
+        if unique_graphs() != g0:
+            failures.append(f"class {cid}: {unique_graphs() - g0} graphs compiled inside the timed rounds")
+        orig_samples = slots["orig"]["samples"][cid]
+        fid = compare(orig_samples, [direct])
+        result["fidelity"][cid] = fid
+        if fid["status"] == "fail":
+            failures.append(f"class {cid}: the restored snapshot does not reproduce the primed state "
+                            f"(primed {direct}, restored {orig_samples})")
+        # ---- selected_lt audit on orig (untimed) ----
+        select("orig")
+        audit.install()
+        audit.audit = True
+        snap.restore()
+        torch.cuda.synchronize()
+        audit.reset()
+        step_once(rep, rep_slices[cid])
+        torch.cuda.synchronize()
+        result["audit_per_step"][cid] = audit.report(per=1)
+        audit.audit = False
+        audit.uninstall()
+        # ---- one profiled step per arm (untimed) ----
+        if cid in profile_ids:
+            for arm in cfg["arms"]:
+                from_snapshot(arm)
+                path = trace_dir / f"{arm}-class{cid}.json"
+                stats = trace_stats.profile_fn(lambda: step_once(rep, rep_slices[cid]), 1, path, warm=0)
+                stats["cpu_ops"] = {k: v for k, v in sorted(stats["cpu_ops"].items(), key=lambda kv: -kv[1]["us"])[:40]}
+                result["profiles"][f"{arm}/stage{c['key']['stage']}/class{cid}"] = stats
+                if not cfg["keep_traces"]:
+                    path.unlink()
+                say(f"profile arm={arm} class={cid} window={stats['window_us'] / 1000:.1f}ms "
+                    f"busy={stats['busy_us'] / 1000:.1f}ms idle={stats['idle_frac']:.3f} kernels={stats['kernels']:.0f}")
+        # ---- back to the state before rep: the next chain continues from here ----
+        from_snapshot("orig")
+        say(f"class {n + 1}/{len(plan)} id={cid} step={rep} count={c['count']} key={json.dumps(c['key'])} "
+            f"fidelity={fid['status']} ms " + " ".join(
+                f"{arm}={statistics.median(slots[arm]['ms'][cid]):.1f}" for arm in cfg["arms"])
+            + f" elapsed={time.perf_counter() - bench_start:.0f}s")
 
-    # ---- per arm: seconds per run, equivalence ----
-    orig = result["arms"]["orig"]
-    for arm, slot in result["arms"].items():
-        med = {b["stage"]: statistics.median(slot["ms"][b["stage"]]) for b in bl}
-        slot["ms_summary"] = {b["stage"]: spread(slot["ms"][b["stage"]]) for b in bl}
-        slot["seconds_per_run"] = per_run_seconds(med, boundaries)
+    # ---- per arm: seconds per run, verdicts ----
+    orig = slots["orig"]
+    for arm, slot in slots.items():
+        med = {cid: statistics.median(v) for cid, v in slot["ms"].items()}
+        slot["ms_summary"] = {cid: spread(v) for cid, v in slot["ms"].items()}
+        slot["seconds_per_run"], slot["coverage"], slot["covered_seconds"] = per_run_seconds(every, med, sch.total_steps)
         slot["peak_gib"] = max(max(v) for v in slot["peak_bytes"].values()) / 2 ** 30
         if arm == "orig":
             continue
-        verdicts = {}
-        for b in bl:
-            o, a = orig["losses"][b["stage"]], slot["losses"][b["stage"]]
-            if arm == "bf16":
-                diffs = [abs(x[i] - o[0][i]) / abs(o[0][i]) for x in a for i in range(len(x))]
-                verdicts[b["stage"]] = {"first_differs": all(x[0] != o[0][0] for x in a), "max_rel_diff": max(diffs),
-                                        "first_rel_diff": abs(a[0][0] - o[0][0]) / abs(o[0][0])}
-                if not verdicts[b["stage"]]["first_differs"]:
-                    failures.append(f"bf16 stage {b['stage']}: first-step loss equals orig's bitwise (knob not active?)")
-            else:
-                verdicts[b["stage"]] = equivalence(o, a)
-                v = verdicts[b["stage"]]
-                if not v["ok"]:
-                    failures.append(f"{arm} stage {b['stage']}: a loss orig reproduces bitwise differs "
-                                    f"(orig {v['orig_bitwise']}, {arm} {v['arm_bitwise']})")
-                say(f"equiv arm={arm} stage={b['stage']} testable={int(v['testable'])} orig_bitwise="
-                    + "".join("1" if x else "0" for x in v["orig_bitwise"]) + " arm_bitwise="
-                    + "".join("1" if x else "0" for x in v["arm_bitwise"]) + " inside_orig_range="
-                    + "".join("1" if x else "0" for x in v["inside_orig_range"]))
-        slot["equivalence"] = verdicts
-        slot["saved_s"] = orig["seconds_per_run"] - slot["seconds_per_run"]
-        say(f"arm={arm} s/run={slot['seconds_per_run']:.2f} saved={slot['saved_s']:+.2f} vs orig "
-            f"{orig['seconds_per_run']:.2f} peak={slot['peak_gib']:.2f}GiB")
-
-    # ---- audit of selected_lt on orig (untimed) ----
-    audit_rows = {}
-    select("orig")
-    audit.install()
-    audit.audit = True
-    for b in bl:
-        ctx.reset()
-        torch.cuda.synchronize()
-        audit.reset()
-        run_block(b)
-        torch.cuda.synchronize()
-        audit_rows[b["stage"]] = audit.report(per=len(b["steps"]))
-    audit.audit = False
-    audit.uninstall()
-    result["audit_per_step"] = audit_rows
+        slot["covered_saved_s"] = orig["covered_seconds"] - slot["covered_seconds"]
+        slot["saved_s"] = (None if slot["seconds_per_run"] is None
+                           else orig["seconds_per_run"] - slot["seconds_per_run"])
+        if arm == "bf16":
+            per = {}
+            for cid, smp in slot["samples"].items():
+                o = orig["samples"][cid]
+                ol, bl = [x[0] for x in o], [x[0] for x in smp]
+                per[cid] = {"loss_differs": all(b != x for b in bl for x in ol),
+                            "loss_rel_diff": abs(statistics.median(bl) - statistics.median(ol)) / abs(statistics.median(ol)),
+                            "dev_over_orig_range": [
+                                (abs(statistics.median(s[i] for s in smp) - statistics.median(s[i] for s in o))
+                                 / ((max(s[i] for s in o) - min(s[i] for s in o)) or float("nan")))
+                                for i in range(len(SAMPLE_FIELDS))]}
+                if not per[cid]["loss_differs"]:
+                    failures.append(f"bf16 class {cid}: a loss equals orig's bitwise (knob not active?)")
+            slot["numerics"] = per
+        elif arm in EQUIVALENT_ARMS:
+            per = {cid: compare(orig["samples"][cid], smp) for cid, smp in slot["samples"].items()}
+            slot["verification"] = per
+            slot["verdict"] = arm_verdict(per)
+            if slot["verdict"]["status"] == "fail":
+                bad = [cid for cid, v in per.items() if v["status"] == "fail"]
+                failures.append(f"{arm}: results differ from orig's beyond orig's own noise in classes {bad}")
+            say(f"verify arm={arm} {json.dumps(slot['verdict'])}")
+        say(f"arm={arm} covered s={slot['covered_seconds']:.2f} saved={slot['covered_saved_s']:+.2f} vs orig "
+            f"{orig['covered_seconds']:.2f} (coverage {slot['coverage']:.3f}) peak={slot['peak_gib']:.2f}GiB "
+            f"new_graphs={slot['new_graphs']}")
+        if arm in ("direct", "cached", "bf16") and slot["new_graphs"] == 0:
+            failures.append(f"{arm}: no new graphs compiled, so the knob did not reach the compiled model")
+        if arm == "noplan" and slot["new_graphs"] != 0:
+            failures.append(f"noplan compiled {slot['new_graphs']} new graphs (it must run orig's graphs)")
+    result["arms"] = slots
+    result["fidelity_verdict"] = arm_verdict(result["fidelity"])
+    say(f"fidelity {json.dumps(result['fidelity_verdict'])}")
     result["cached_plans"] = qkv_impl_gpu.plan_report()
 
     # ---- weight-cache refresh, timed alone (eager, as train_step calls it) ----
-    prepare("orig")
+    from_snapshot("orig")
     refresh = {}
     for name, fn in (("quantize_attn_fp8", um.quantize_attn_fp8), ("build_moe_cols", um.build_moe_cols),
                      ("quantize_mlp_fp8(lm=False)", lambda: um.quantize_mlp_fp8(refresh_lm=False)),
@@ -290,26 +447,6 @@ def run(ctx: Context) -> bool:
             gpus.append(e0.elapsed_time(e1))
         refresh[name] = {"host_ms": statistics.median(hosts), "wall_ms": statistics.median(gpus)}
     result["refresh"] = refresh
-
-    # ---- one profiled step per arm (untimed) ----
-    trace_dir = ctx.out_dir / "step_traces"
-    trace_dir.mkdir(parents=True, exist_ok=True)
-    profiles = {}
-    for arm in cfg["arms"]:
-        for b in bl:
-            if b["stage"] not in cfg["profile_stages"]:
-                continue
-            prepare(arm)
-            path = trace_dir / f"{arm}-stage{b['stage']}.json"
-            step = b["steps"][0]
-            stats = trace_stats.profile_fn(lambda: run_block(b, [step]), 1, path, warm=0)
-            stats["cpu_ops"] = {k: v for k, v in sorted(stats["cpu_ops"].items(), key=lambda kv: -kv[1]["us"])[:40]}
-            profiles[f"{arm}/stage{b['stage']}"] = stats
-            if not cfg["keep_traces"]:
-                path.unlink()
-            say(f"profile arm={arm} stage={b['stage']} window={stats['window_us'] / 1000:.1f}ms "
-                f"busy={stats['busy_us'] / 1000:.1f}ms idle={stats['idle_frac']:.3f} kernels={stats['kernels']:.0f}")
-    result["profiles"] = profiles
     select("orig")
 
     result["failures"] = failures
@@ -317,5 +454,7 @@ def run(ctx: Context) -> bool:
     out.write_text(json.dumps(result, indent=1, default=str))
     for f in failures:
         say("FAIL " + f)
-    say(f"done status={'pass' if not failures else 'fail'} out={out}")
+    verdicts = " ".join(f"{arm}={slots[arm]['verdict']['status']}" for arm in cfg["arms"] if "verdict" in slots[arm])
+    say(f"done status={'pass' if not failures else 'fail'} verification {verdicts or 'none'} "
+        f"fidelity={result['fidelity_verdict']['status']} out={out}")
     return not failures

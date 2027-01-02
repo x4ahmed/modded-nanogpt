@@ -42,9 +42,10 @@ and the half-V dW (768x512x16384). T=20480 and 24576, every dX, and the narrow a
   - bf16: dense bf16 forward and a real bf16 backward: the fused norm/rotary/SSMax backward kernel's own arithmetic
     storing bf16 instead of e4m3, then `torch.mm` for dW and dX. No x quantize, no attention fp8 cache refresh.
   - Proof line in the trainer log when not orig: `QKV_IMPL impl=<x> step_bench=<0|1>`.
-- `RTX_STEP_BENCH=1` (`portable/step_bench.py`): after the trainer's warmup, timed blocks of real training steps per
-  arm instead of the trials, then exit. `RTX_STEP_BENCH_ARMS` (default `orig,direct,cached,bf16,noplan`),
-  `_ROUNDS` (5), `_BLOCK` (4 steps), `_SEED`, `_PROFILE_STAGES` (1,2), `_KEEP_TRACES`.
+- `RTX_STEP_BENCH=1` (`portable/step_bench.py`): after the trainer's warmup, real training steps timed per arm on
+  every distinct workload of the schedule instead of the trials, then exit. `RTX_STEP_BENCH_ARMS` (default
+  `orig,direct,cached,bf16,noplan`), `_ROUNDS` (5), `_PRIME` (24 priming steps), `_CLASSES` (`all` | `per-stage`, the
+  smoke), `_SEED`, `_PROFILE_STAGES` (1,2), `_KEEP_TRACES`.
   - noplan (step bench only): orig's model with every `selected_lt.run` call sent to `torch._scaled_mm` without
     planning (Q/K/V, MLP, lm_head, sampled head; `portable/lt_audit.py`). Bitwise the same result, as run() only
     keeps an algorithm that matched `torch._scaled_mm` byte for byte.
@@ -53,7 +54,8 @@ and the half-V dW (768x512x16384). T=20480 and 24576, every dX, and the narrow a
 
 1. Root cause: `portable/lt_audit.py` wraps `selected_lt.run` / `plan` and classifies every call (planned,
    planned_first, missing, rejected, capture_skip, untuned, long) with its host time and planning time, by shape and
-   model site (qkv / mlp / lm_head). Run once per stage in the step bench, and per case in the microbenchmark.
+   model site (qkv / mlp / lm_head). Run once per workload class in the step bench (weighted by its steps), and per
+   case in the microbenchmark.
 2. Microbenchmark of the original projection (`tools/fp8_overhead_bench.py`): 3 shapes x T in {16384, 20480, 24576} x
    4 implementations, random interleaved rounds. Per case: CUDA-graph GPU time (fwd+bwd, fwd alone, eager under
    graph), compiled fullgraph and eager launched (wall and host issue time), fwd and bwd apart, peak memory and
@@ -61,13 +63,29 @@ and the half-V dW (768x512x16384). T=20480 and 24576, every dX, and the narrow a
    activities only, interval union, idle in [0, 1]), selected_lt paths. Also the x quantize alone, and the isolated
    GEMMs: `torch._scaled_mm`, the same behind a pass-through custom op, `selected_mm`, the cached op and a bf16
    `torch.mm` of the same values, per Q/K/V GEMM shape: host us per call, GPU us per call, compiled marginal host us.
-3. Real training steps (`portable/step_bench.py`, via `run_rtx.sh`): one block of 4 consecutive steps from the middle
-   of each of the 5 stages (two Adam, two non-Adam), each the trainer's own `train_step` (8 rank slices of
-   microbatches, accumulation, optimizer, table events, fp8 cache refresh). The same prefetched batches for every
-   arm and round; the trial loop's reset before every block (the same model, optimizer, tables, caches and RNG);
-   every arm warmed on every block untimed; then 5 rounds in random arm order, synchronized wall time per block,
-   gc off. After: the selected_lt audit on orig, the weight-cache refresh timed alone, one profiled step per arm.
-   Seconds per run: each stage's median ms/step x its steps.
+3. Real training steps (`portable/step_bench.py`, via `run_rtx.sh`), each the trainer's own `train_step` (8 rank
+   slices of microbatches, accumulation, optimizer, table events, fp8 cache refresh).
+   - Workloads: every one of the 1,463 steps falls in one of 39 classes by stage, sampled width P and stratified or
+     not, Adam or not, table event or not, embed untied or not, attention windows, and fp8 bootstrap (the first 15
+     steps' exact-scale refresh). One representative step (the class's middle step) is timed per class; seconds per
+     run = each class's median ms x its steps. This covers the 217 stratified steps (181 in stage 2), the table events
+     of every stage, the split step and the untied final stage.
+   - State: each class's step runs from the state the real schedule reaches there. From the trial reset the trainer
+     runs (orig, untimed) the 24 real steps before it, or continues the previous class's chain (13 resets, 386
+     priming steps in all); the bootstrap classes start at step 0. So delayed fp8 scaling is active (or, for the
+     bootstrap classes, still exact), the embed is untied after the split step, table gradients have their period
+     behind them, and the optimizer has state. Checked at each snapshot: the fp8 refresh counter and the embed split
+     agree with the class. Then one snapshot of the whole training state (`portable/state_snapshot.py`: every
+     reachable tensor storage byte for byte in place, references, Python scalars, numpy arrays, generator and RNG
+     states); every run of every arm starts from it.
+   - Per class: the primed state's own step (the fidelity sample), each other arm once untimed, then 5 rounds in random
+     arm order (restore, synchronize, time the step, synchronize; gc off). Each sample is the loss plus an exact
+     fingerprint of the result (fp64 sum and sum of squares over all parameters and the n-gram table). Then the
+     selected_lt audit on orig, and for stages 1 and 2 one profiled step per arm. The weight-cache refresh is timed
+     alone at the end.
+   - Limits: the weights are the initial weights plus the priming steps, not a trained model's (no full training run).
+     A step's work does not depend on the weight values except through data-dependent routing (MoE loads), which a
+     trained model may spread differently. The data are the first training batches.
 4. Wider inventory: the audit's per-site rows (MLP and lm_head GEMMs go through the same op) and noplan, which removes
    planning model-wide; MoE experts use Triton grouped GEMMs (not selected_lt), the output projection is bf16
    (`projection_lt`, same planning scheme, counted by caller in the audit).
@@ -76,17 +94,31 @@ and the half-V dW (768x512x16384). T=20480 and 24576, every dX, and the narrow a
 
 - `tests/check_fp8_overhead.py` (GPU, all shapes and sizes): direct and cached give orig's bytes on every output and
   gradient, eager and compiled; compiled vs eager reported; the bf16 backward kernel's output cast to e4m3 by the
-  original expression equals the original kernel's bytes (both layouts) and its SSMax gradient bit for bit; bf16
+  original expression equals the original kernel's bytes (both layouts) and its SSMax gradient meets the bounds
+  below; bf16
   within 4 bf16 roundings of fp64 on q, k, v, dX, dW and no less accurate than orig anywhere; pass-through and cached
   GEMM ops give `torch._scaled_mm`'s bytes. Compile failures fail.
 - `tests/check_rtx5090.py --env RTX_QKV_IMPL=<x>` for all four: 2 real updates and full validation, finite losses,
   gradients and updates, and the proof line (none for orig).
-- Step bench: finite losses and parameters; new graphs compiled for direct/cached/bf16 and none for noplan; direct,
-  cached and noplan give orig's loss bitwise at every step where orig reproduces itself bitwise (steps where orig
-  itself varies are reported against orig's range, not judged); bf16's first step differs from orig's.
-- `tests/test_fp8_overhead.py` (CPU, 29 tests): knob, emulated projections vs fp64, the port's planned-shape
-  inventory from selected_lt's tables, the audit against selected_lt.run's real source, trace accounting, step-bench
-  protocol, summary weighting, wiring (the original PackedFP8QKV branch verbatim; the step reset is the trial reset).
+- Step bench (a failure fails the run): finite losses, parameters and table; no graph compiled inside the clock; new
+  graphs for direct/cached/bf16 and none for noplan; the fp8 counter and embed split agree with each class.
+  Comparison per class and component (loss, parameter sum and sum of squares, table sum and sum of squares),
+  `step_bench.compare`: where orig reproduces a component bitwise over its 5 rounds the arm must match it bitwise;
+  elsewhere the arm must lie inside orig's noise band (orig's min/max widened by 3x its range). The class is `pass`
+  (no failure, at least one bitwise-testable component), `fail`, or `inconclusive` (orig reproduced nothing bitwise;
+  reported as such, never counted as a pass). Applied to direct, cached and noplan against orig (any `fail` fails
+  the run), and to the snapshot itself (the primed state's own step against the restored runs). bf16's loss must
+  differ from orig's; its differences are reported in units of orig's noise, not judged.
+- SSMax slope gradient of the bf16 backward kernel: it is a reduction the recompiled kernel may order differently
+  (offline SM120 builds of both kernels lay it out differently), so it passes bit equality or both of the shared-QK
+  study's bounds (6aa4ecc): within two fp32 summation orders of the original kernel's, and within the fp64 accuracy
+  bound (`qkv_impl.ssmax_grad_verdict`); both ratios are reported. The e4m3 gradient bytes stay bit-for-bit.
+- `tests/test_fp8_overhead.py` (CPU, 40 tests): knob, emulated projections vs fp64, the SSMax verdict (reference vs
+  autograd, reordered sums pass, 100x the accuracy bound fails), the port's planned-shape inventory from
+  selected_lt's tables, the audit against selected_lt.run's real source, trace accounting, the step-bench workload
+  classes on the real schedule (every step in one class; stratified, event, untied and bootstrap counts), chains
+  (bootstrap from step 0, delayed scaling, untie reached; too-short priming raises), the comparison rules (bitwise,
+  noise band, inconclusive, non-finite), the snapshot round trip on CPU, summary weighting, wiring.
 
 ## Run (one 5090, inside the allocation)
 
@@ -98,8 +130,9 @@ bash tools/run_fp8_overhead_466.sh 2>&1 | tail -n 200
 
 Stages check -> smoke -> full -> summary (`FP8OVH_STAGES` picks a subset); any failure stops the run. Output in
 `logs/fp8ovh-466-<stamp>/`: `launcher.txt`, `check.json`, `rtx5090-*.txt`, `smoke/`, `bench.json`, `step/step_bench.json`,
-`step/console.txt`, `summary.md`, `summary.json`. Estimated 3-4 h (check ~1 h: four trainer checks with their
-compiles; smoke ~45 min; full ~1.5-2 h).
+`step/console.txt`, `summary.md`, `summary.json`. Estimated 4-5 h (check ~1 h: four trainer checks with their
+compiles; smoke ~1 h: 5 classes, 120 priming steps; full ~2-2.5 h: 39 classes, ~1,600 steps, about 1,200 snapshot
+restores, and the compiles of every step graph for direct, cached and bf16).
 
 ## Results
 

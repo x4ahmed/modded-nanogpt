@@ -5,8 +5,9 @@ the eight questions, from the launcher's raw files.
 
 Seconds per run: each case's ms per microbatch x the layers of its shape x its microbatch size's count in the schedule
 (run_rtx.sh's settings), summed over shapes and sizes; the fp8 paths' x quantize is subtracted for layers that reuse an
-earlier layer's (layer 10 reads layer 8's). Step-bench seconds: each stage's median ms per step x its steps. Missing
-inputs are reported as missing, never filled in.
+earlier layer's (layer 10 reads layer 8's). Step-bench seconds: each workload class's median ms per step x its steps,
+complete only when every class was measured (a partial bench reports its covered steps). Missing inputs are reported as
+missing, never filled in.
 """
 import argparse
 import json
@@ -87,13 +88,14 @@ def weighted_gemm_seconds(rows, key):
 
 
 def audit_per_run(step):
-    """selected_lt host time per run by site and path (orig), from the step bench's per-step audit x stage steps."""
+    """selected_lt host time per run by site and path (orig): each measured workload class's per-step audit x its
+    steps (the step bench's classes; a partial bench covers only its classes' steps)."""
     if not step:
         return None
-    steps = {b["stage"]: b["hi"] - b["lo"] for b in step["blocks"]}
+    counts = {str(c["id"]): c["count"] for c in step["classes"]}
     out = {}
-    for stage, rep in step["audit_per_step"].items():
-        n = steps[int(stage)]
+    for cid, rep in step["audit_per_step"].items():
+        n = counts[str(cid)]
         for row in rep["run"]:
             site = site_of_shape(row["shape"], step)
             slot = out.setdefault((site, row["path"]), {"calls": 0.0, "host_s": 0.0, "plan_s": 0.0})
@@ -108,6 +110,22 @@ def audit_per_run(step):
             slot["plan_s"] += row["us"] * n / 1e6
             slot["host_s"] += row["us"] * n / 1e6
     return {f"{site}/{path}": v for (site, path), v in sorted(out.items())}
+
+
+def step_rows(step):
+    """Per workload class: key, steps per run and each arm's median ms (the step bench's measured classes)."""
+    rows = []
+    for c in step["classes"]:
+        cid = str(c["id"])
+        if cid not in step["arms"]["orig"]["ms_summary"]:
+            continue
+        rows.append({"id": c["id"], "count": c["count"], "rep": c["rep"], "key": c["key"],
+                     "ms": {arm: slot["ms_summary"][cid]["median"] for arm, slot in step["arms"].items()
+                            if cid in slot["ms_summary"]},
+                     "verification": {arm: slot["verification"][cid]["status"] for arm, slot in step["arms"].items()
+                                      if cid in slot.get("verification", {})},
+                     "fidelity": step["fidelity"][cid]["status"]})
+    return rows
 
 
 def site_rule():
@@ -147,7 +165,10 @@ def build(bench, step, check):
     if step:
         for arm, slot in step["arms"].items():
             data["step_s_per_run"][arm] = {"s": slot["seconds_per_run"], "peak_gib": slot["peak_gib"],
-                                           "saved_s": slot.get("saved_s"),
+                                           "saved_s": slot.get("saved_s"), "coverage": slot["coverage"],
+                                           "covered_s": slot["covered_seconds"],
+                                           "covered_saved_s": slot.get("covered_saved_s"),
+                                           "verdict": slot.get("verdict"),
                                            "cv": max(v["cv"] for v in slot["ms_summary"].values())}
     proj = data["projection_s_per_run"]
     errors = (check or {}).get("errors", {})
@@ -159,11 +180,20 @@ def build(bench, step, check):
         saved = []
         for label, a, b in (("graph", p.get("graph"), base_p.get("graph")),
                             ("compiled", p.get("compiled"), base_p.get("compiled")),
-                            ("step", st.get("s"), base_s.get("s"))):
+                            ("step", st.get("s"), base_s.get("s")),
+                            ("step (covered classes)", None if st.get("s") is not None else st.get("covered_s"),
+                             None if st.get("s") is not None else base_s.get("covered_s"))):
             if a is not None and b is not None and arm != "orig":
                 saved.append(f"{label} {b - a:+.2f}")
         err = errors.get(arm)
-        rows.append([arm, fmt(p.get("graph")), fmt(p.get("compiled_host")), fmt(p.get("compiled")), fmt(st.get("s")),
+        if st.get("verdict"):
+            v = st["verdict"]
+            err = (err if isinstance(err, str) else "see check") + (
+                f"; steps vs orig: {v['status']} ({v['pass']} pass, {v['inconclusive']} inconclusive, "
+                f"{v['fail']} fail)")
+        step_s = fmt(st.get("s")) if st.get("s") is not None or not st else (
+            f"partial: {fmt(st.get('covered_s'))} over {st['coverage']:.0%} of steps")
+        rows.append([arm, fmt(p.get("graph")), fmt(p.get("compiled_host")), fmt(p.get("compiled")), step_s,
                      ", ".join(saved) if saved else ("baseline" if arm == "orig" else "n/a"),
                      err if isinstance(err, str) else (json.dumps(err) if err else "see check"),
                      (f"{fmt(peak_mib(bench, arm), 0)} MiB proj / {fmt(st.get('peak_gib'))} GiB step"
@@ -181,7 +211,10 @@ def build(bench, step, check):
         data["refresh"] = step["refresh"]
         data["profiles"] = {k: {kk: v[kk] for kk in ("window_us", "busy_us", "idle_frac", "kernels")}
                             for k, v in step["profiles"].items()}
-        data["step_equivalence"] = {arm: slot.get("equivalence") for arm, slot in step["arms"].items()}
+        data["step_verdicts"] = {arm: slot.get("verdict") for arm, slot in step["arms"].items()}
+        data["step_fidelity"] = step["fidelity_verdict"]
+        data["step_rows"] = step_rows(step)
+        data["step_snapshot_gib"] = step.get("snapshot_gib")
         data["step_failures"] = step["failures"]
     if bench:
         data["bench_failures"] = bench["failures"]
@@ -198,7 +231,7 @@ def markdown(data):
     out += ["| " + " | ".join(str(x) for x in row) + " |" for row in data["table"]]
     out += ["", "Projection columns: the Q/K/V projection of all 7 attention layers over one run's microbatches "
             "(tools/fp8_overhead_bench.py). Step column: complete training steps (portable/step_bench.py), "
-            "the whole model, one run's stages.", ""]
+            "the whole model, every workload class of one run weighted by its steps.", ""]
     proj = data["projection_s_per_run"]
     if proj:
         out += ["## Projection, s/run by mode", "", "| impl | " + " | ".join(next(iter(proj.values())).keys()) + " |",
@@ -225,6 +258,20 @@ def markdown(data):
         out += ["## One profiled step", ""]
         out += [f"- {k}: window {v['window_us'] / 1000:.1f} ms, GPU busy {v['busy_us'] / 1000:.1f} ms, idle "
                 f"{v['idle_frac']:.3f}, kernels {v['kernels']:.0f}" for k, v in data["profiles"].items()]
+        out.append("")
+    if data.get("step_rows"):
+        arms = list(data["step_rows"][0]["ms"])
+        out += ["## Training steps by workload class (median ms per step)", "",
+                f"Snapshot fidelity: {json.dumps(data['step_fidelity'])}. Verification vs orig: "
+                + json.dumps({a: v for a, v in data["step_verdicts"].items() if v}), "",
+                "| class | steps/run | rep | stage | P | strat | adam | event | untied | windows | boot | "
+                + " | ".join(arms) + " | checks |", "|" + "---|" * (11 + len(arms) + 1)]
+        for r in data["step_rows"]:
+            k = r["key"]
+            checks = ", ".join([f"fid {r['fidelity']}"] + [f"{a} {s}" for a, s in r["verification"].items()])
+            out.append(f"| {r['id']} | {r['count']} | {r['rep']} | {k['stage']} | {k['P']} | {int(k['stratified'])} | "
+                       f"{int(k['adam'])} | {int(k['table_event'])} | {int(k['untied'])} | {k['windows']} | "
+                       f"{int(k['bootstrap'])} | " + " | ".join(fmt(r["ms"].get(a), 1) for a in arms) + f" | {checks} |")
         out.append("")
     prev = data["previous"]
     orig_c, bf_c = proj.get("orig", {}).get("compiled"), proj.get("bf16", {}).get("compiled")

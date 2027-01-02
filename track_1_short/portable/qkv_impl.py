@@ -18,6 +18,7 @@ byte on this card; tests/check_fp8_overhead.py checks all three). Everything out
 attention, MLP, MoE, lm_head, optimizer) is unchanged. The kernels come from a backend: qkv_impl_gpu (imported by
 model/attention.py, which installs it as KERNELS) or EmulatedKernels (torch, CPU tests).
 """
+import math
 import os
 
 import torch
@@ -238,6 +239,52 @@ def reference_grads(inp):
     grads = {n: t.grad for n, t in leaf.items()}
     grads["ssmax_s"] = None if ss is None else ss.grad
     return (q.detach(), k.detach(), v.detach()), grads
+
+
+def ssmax_grad_reference(qk, grad_q, factor1, factor2, heads, rotary_dim, paired, key_offset, log_n, ssmax_s):
+    """fp64 gradient of the SSMax slopes s_h at the fused backward's inputs (qk [T, 2H, d] raw, grad_q in the kernel
+    layout), and per head the sum of the absolute values of its terms: grad_h = sum_t log_n[t] [1 + s_h log_n[t] > 0.25]
+    sum_d g[t,h,d] y[t,h,d] (y the unscaled rotated query). The second is the scale of the rounding error of any fp32
+    evaluation of that double sum. Copied from analysis/shared-qk-466 (portable/shared_qk.py, 6aa4ecc)."""
+    T, d = qk.shape[0], qk.shape[-1]
+    y, _ = reference_norm_rope(qk.detach().double(), factor1.double(), factor2.double(), heads, rotary_dim, paired,
+                               key_offset)
+    g = grad_q.detach().double()
+    if paired:   # the kernel layout [2T, H/2, d] back to [T, H, d]
+        y, g = (t.reshape(T, 2, heads // 2, d).reshape(T, heads, d) for t in (y, g))
+    ln, s = log_n.double(), ssmax_s.detach().double()
+    weight = ln[:, None] * ((1 + s[None, :] * ln[:, None]) > 0.25)
+    grad = ((g * y).sum(-1) * weight).sum(0)
+    magnitude = ((g * y).abs().sum(-1) * weight.abs()).sum(0)
+    return grad, magnitude
+
+
+U32 = 2.0 ** -24   # fp32 unit roundoff
+
+
+def ssmax_grad_verdict(new, orig, exact, magnitude, tokens, qk_dim):
+    """Accept a kernel's SSMax slope gradient `new` against #466's kernel's `orig` (both fp32, per head, same inputs) and
+    the fp64 `exact` (ssmax_grad_reference, with its per-head term magnitude). Bit equality passes. Otherwise two
+    independent conditions, per head and relative to sum|terms| (the forward-error scale of a computed sum):
+    - order: |new - orig| <= 2 (ceil(log2 T) + ceil(log2 d) + 2) u: two fp32 evaluations of the same double sum that
+      differ only in summation order (a recompiled kernel may lay its reductions out differently);
+    - accuracy: |new - exact| <= (ceil(log2 T) + ceil(log2 d) + 16) u: the summation chain plus up to 16 roundings per
+      term (rstd, normalize, the rotary products and sum, the dot product's multiply, the log N weight; the inputs are
+      bf16 in both, so the reference sees the same values).
+    The bounds are analysis/shared-qk-466's (portable/shared_qk.ssmax_grad_verdict, 6aa4ecc), unchanged. orig's own
+    error against fp64 is reported. Returns (ok, stats)."""
+    new, orig, exact, magnitude = new.double(), orig.double(), exact.double(), magnitude.double()
+    if torch.equal(new, orig):
+        return True, {"bitwise": True}
+    depth = math.ceil(math.log2(tokens)) + math.ceil(math.log2(qk_dim))
+    order_bound = 2 * (depth + 2) * U32 * magnitude
+    accuracy_bound = (depth + 16) * U32 * magnitude
+    gap, err_new, err_orig = (new - orig).abs(), (new - exact).abs(), (orig - exact).abs()
+    stats = {"bitwise": False, "gap_over_order_bound": float((gap / order_bound).max()),
+             "err_new_over_accuracy_bound": float((err_new / accuracy_bound).max()),
+             "err_orig_over_accuracy_bound": float((err_orig / accuracy_bound).max())}
+    ok = bool((gap <= order_bound).all() and (err_new <= accuracy_bound).all())
+    return ok, stats
 
 
 GRAD_NAMES = ("x", "qk_weight", "v_weight", "qkv_scale", "ssmax_s")

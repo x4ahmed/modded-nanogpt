@@ -8,8 +8,10 @@ Every shape (narrow paired, half-V, wide with the key offset) at every microbatc
 1. direct and cached give orig's bytes: q, k, v, dX, dWqk, dWv, d sa_lambda and d SSMax slope, eager and compiled
    (torch.compile fullgraph=True; compiled is compared with compiled orig); compiled against eager is reported.
 2. the bf16 fused backward kernel is the original's arithmetic: its bf16 gradient, cast to e4m3 by the same Triton
-   expression the original uses ((g.to(fp32) / scale).to(e4m3)), is the original kernel's e4m3 bytes in both layouts,
-   and its SSMax slope gradient is the original's, bit for bit (same inputs).
+   expression the original uses ((g.to(fp32) / scale).to(e4m3)), is the original kernel's e4m3 bytes in both layouts.
+   Its SSMax slope gradient (a reduction whose order the compiler may change) passes bit equality with the original's,
+   or else both of analysis/shared-qk-466's bounds: within two fp32 summation orders of the original's and within the
+   fp64 accuracy bound (qkv_impl.ssmax_grad_verdict); the ratios to both bounds are reported.
 3. accuracy against fp64 (qkv_impl.reference_grads): every value finite; bf16 within 4 bf16 roundings (4 * 2^-8
    relative L2) on q, k, v, dX, dW (the inputs are bf16; each path rounds the scaled weight, the GEMM output, the norm
    output or the gradient, and the weight gradient's scale product once each), and bf16 no less accurate than orig on
@@ -146,12 +148,27 @@ def main(argv=None):
                 row, col, dss = qkv_impl_gpu.fused_backward_fp8(*args_common, inp["grad_scale"], *tail)
                 g16, dss16 = qkv_impl_gpu.fused_backward_bf16(*args_common, *tail)
                 mine = quant(g16, inp["grad_scale"])
+                # The SSMax slope gradient is a reduction over T tokens and d: the recompiled kernel may sum in another
+                # order (offline SM120 builds of both kernels lay the reduction out differently), so it is judged by
+                # the shared-QK study's bounds against #466's kernel and against fp64, not bit for bit.
+                if dss is None or dss16 is None:   # no SSMax on this layer: both kernels must agree on that
+                    dss_ok, dss_stats, dss_finite = dss is None and dss16 is None, {"ssmax": False}, True
+                else:
+                    exact, magnitude = qkv_impl.ssmax_grad_reference(qk, gq, f1, f2, group["heads"], inp["rotary_dim"],
+                                                                     group["paired"], group["key_offset"],
+                                                                     inp["log_n"], inp["ssmax_s"])
+                    dss_ok, dss_stats = qkv_impl.ssmax_grad_verdict(dss16, dss, exact, magnitude, T, group["qk_dim"])
+                    dss_finite = bool(torch.isfinite(dss16).all())
                 k = {"group": group["name"], "tokens": T, "row": same(mine, row),
-                     "transposed": same(mine.T.contiguous(), col), "dss": same(dss16, dss)}
+                     "transposed": same(mine.T.contiguous(), col), "dss": dss_ok, "dss_stats": dss_stats,
+                     "dss_finite": dss_finite}
                 report["kernel"].append(k)
-                if not (k["row"] and k["transposed"] and k["dss"]):
+                if not (k["row"] and k["transposed"]):
                     mism = int((mine.view(torch.uint8) != row.view(torch.uint8)).sum())
-                    fail(f"{tag} bf16 fused backward != original kernel: {k}, {mism} of {row.numel()} bytes differ")
+                    fail(f"{tag} bf16 fused backward gradient != original kernel's bytes: {k}, {mism} of "
+                         f"{row.numel()} bytes differ")
+                if not (dss_ok and k["dss_finite"]):
+                    fail(f"{tag} bf16 fused backward SSMax gradient outside the order/fp64 bounds: {dss_stats}")
 
             # 4. GEMM spellings
             x_f8, x_f8_t = qkv_impl_gpu.x_quant(inp["x"].detach().view(-1, group["dim"]), inp["x_scale"])

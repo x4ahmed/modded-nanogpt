@@ -364,8 +364,8 @@ def main():
 
         ok = step_bench.run(step_bench.Context(
             trainer=trainer, training_manager=training_manager, schedule=schedule, uncompiled=uncompiled,
-            reset=reset_state, tables=LocalTables(ngram, value_embeds, is_update_step), train_files=args.train_files,
-            out_dir=study, print0=print0))
+            reset=reset_state, tables=LocalTables(ngram, value_embeds, is_update_step), is_update=is_update_step,
+            train_files=args.train_files, out_dir=study, print0=print0))
         flush_log()
         dist.destroy_process_group()
         sys.exit(0 if ok else 1)

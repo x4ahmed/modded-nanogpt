@@ -2,8 +2,9 @@
 # The FP8-overhead investigation on ONE RTX 5090 (branch analysis/fp8-overhead-466, docs/fp8-overhead-466.md), in order:
 #   check    GPU correctness (tests/check_fp8_overhead.py), then tests/check_rtx5090.py for each RTX_QKV_IMPL
 #            (2 real updates + full validation, finite losses/grads/updates, the QKV_IMPL proof line)
-#   smoke    quick microbenchmark (T=16384) + a short real-step benchmark (2 rounds, 2-step blocks)
-#   full     full microbenchmark (3 shapes x 3 sizes x 4 implementations) + the real-step benchmark (5 rounds)
+#   smoke    quick microbenchmark (T=16384) + a short real-step benchmark (2 rounds, each stage's most frequent step class)
+#   full     full microbenchmark (3 shapes x 3 sizes x 4 implementations) + the real-step benchmark (5 rounds, all
+#            39 step workload classes of the schedule, each from a primed state snapshot)
 #   summary  tools/fp8_overhead_summary.py -> summary.md / summary.json
 # Any failed stage stops the run (set -e). No full training run.
 #   bash tools/run_fp8_overhead_466.sh [out_dir]          FP8OVH_STAGES="check smoke full summary" (default: all)
@@ -47,7 +48,7 @@ step_bench() {   # $1 = output folder, then RTX_STEP_BENCH_* settings
 if has smoke; then
     python -u tools/fp8_overhead_bench.py --quick --out "$out/smoke/bench.json" 2>&1 | tee "$out/smoke-bench.txt"
     grep -q "FP8OVH_BENCH done cases=12 status=pass" "$out/smoke-bench.txt"
-    step_bench "$out/smoke/step" RTX_STEP_BENCH_ROUNDS=2 RTX_STEP_BENCH_BLOCK=2 RTX_STEP_BENCH_PROFILE_STAGES=1
+    step_bench "$out/smoke/step" RTX_STEP_BENCH_ROUNDS=2 RTX_STEP_BENCH_CLASSES=per-stage RTX_STEP_BENCH_PROFILE_STAGES=1
     python tools/fp8_overhead_summary.py --bench "$out/smoke/bench.json" --step "$out/smoke/step/step_bench.json" \
         --check "$out/check.json" --out "$out/smoke/summary.md" > /dev/null
     echo "FP8OVH_STAGE smoke done $((SECONDS - t0))s"
@@ -56,7 +57,7 @@ fi
 if has full; then
     python -u tools/fp8_overhead_bench.py --out "$out/bench.json" 2>&1 | tee "$out/bench.txt"
     grep -q "FP8OVH_BENCH done cases=36 status=pass" "$out/bench.txt"
-    step_bench "$out/step" RTX_STEP_BENCH_ROUNDS=5 RTX_STEP_BENCH_BLOCK=4
+    step_bench "$out/step" RTX_STEP_BENCH_ROUNDS=5 RTX_STEP_BENCH_CLASSES=all
     echo "FP8OVH_STAGE full done $((SECONDS - t0))s"
 fi
 
