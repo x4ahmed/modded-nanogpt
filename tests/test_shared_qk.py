@@ -73,6 +73,39 @@ class TestReference(unittest.TestCase):
             torch.testing.assert_close(grad, s.grad)
             self.assertTrue(bool((magnitude >= grad.abs()).all()))
 
+    def test_ssmax_verdict_accepts_rounding_and_rejects_errors(self):
+        T, d = 4096, 64
+        magnitude = torch.full((4,), 10.0, dtype=F64)
+        exact = torch.tensor([1.0, -2.0, 0.5, 3.0], dtype=F64)
+        depth = 12 + 6
+        u = sq.U32
+        orig = (exact + 3 * u * magnitude).float()                  # #466's kernel, a few roundings off
+        self.assertEqual(sq.ssmax_grad_verdict(orig.clone(), orig, exact, magnitude, T, d), (True, {"bitwise": True}))
+        reordered = orig.double() + depth * u * magnitude * torch.tensor([1, -1, 0.5, 0], dtype=F64)   # each sum stays within its own error bound
+        ok, stats = sq.ssmax_grad_verdict(reordered.float(), orig, exact, magnitude, T, d)
+        self.assertTrue(ok)                                        # an accepted rounding difference
+        self.assertFalse(stats["bitwise"])
+        self.assertLessEqual(stats["gap_over_order_bound"], 1.0)
+        far = orig.double() + 4 * (depth + 2) * u * magnitude     # beyond any reordering
+        self.assertFalse(sq.ssmax_grad_verdict(far.float(), orig, exact, magnitude, T, d)[0])
+        # both kernels equally wrong: the order bound alone would pass, the fp64 accuracy bound must not
+        wrong = exact + 100 * (depth + 16) * u * magnitude
+        ok, stats = sq.ssmax_grad_verdict((wrong + u * magnitude).float(), wrong.float(), exact, magnitude, T, d)
+        self.assertFalse(ok)
+        self.assertLessEqual(stats["gap_over_order_bound"], 1.0)
+        self.assertGreater(stats["err_new_over_accuracy_bound"], 1.0)
+
+    def test_split_case_verdict_ignores_statistics(self):
+        sys.path.insert(0, str(ROOT / "tests"))
+        import check_shared_qk as chk
+        accepted = {"dss": True, "dss_stats": {"bitwise": False, "gap_over_order_bound": 0.3}, "qk_bf16": True,
+                    "qk_bf16_stats": {"mismatch_share": 2e-6}, "v_bf16": True, "v_bf16_max_abs_diff": 0.0,
+                    "untouched": True}
+        self.assertTrue(chk.split_case_ok(accepted))
+        self.assertFalse(chk.split_case_ok({**accepted, "dss": False}))
+        self.assertFalse(chk.split_case_ok({**accepted, "untouched": False}))
+        self.assertFalse(chk.split_case_ok({"qk_row": True}))     # no SSMax verdict: not a complete case
+
     def test_shared_is_the_projection_with_low_rank_qk(self):
         sp = SPECS["half_v"]
         g = torch.Generator().manual_seed(1)

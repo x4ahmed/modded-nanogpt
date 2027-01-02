@@ -122,6 +122,33 @@ def ssmax_grad_reference(qk, grad_q, factor1, factor2, spec: LayerSpec, log_n, s
     return grad, magnitude
 
 
+U32 = 2.0 ** -24   # fp32 unit roundoff
+
+
+def ssmax_grad_verdict(new, orig, exact, magnitude, tokens, qk_dim):
+    """Accept the split kernel's SSMax slope gradient `new` against #466's `orig` (both fp32, per head) and the fp64
+    `exact` (ssmax_grad_reference, with its per-head term magnitude). Bit-equality passes. Otherwise two independent
+    conditions, both per head and relative to sum|terms| (the standard forward-error scale of a computed sum):
+    - order: |new - orig| <= 2 (ceil(log2 T) + ceil(log2 d) + 2) u: two fp32 evaluations of the same double sum that
+      differ only in summation order (pairwise over d, then over the T tokens in blocks and partials);
+    - accuracy: |new - exact| <= (ceil(log2 T) + ceil(log2 d) + 16) u: the summation chain plus up to 16 roundings per
+      term (rstd, normalize, the rotary products and sum, the dot product's multiply, the log N weight; the inputs are
+      bf16 in both, so the reference sees the same values).
+    Returns (ok, stats)."""
+    new, orig, exact = new.double(), orig.double(), exact.double()
+    if torch.equal(new, orig):
+        return True, {"bitwise": True}
+    depth = math.ceil(math.log2(tokens)) + math.ceil(math.log2(qk_dim))
+    order_bound = 2 * (depth + 2) * U32 * magnitude
+    accuracy_bound = (depth + 16) * U32 * magnitude
+    gap, err_new, err_orig = (new - orig).abs(), (new - exact).abs(), (orig - exact).abs()
+    stats = {"bitwise": False, "gap_over_order_bound": float((gap / order_bound).max()),
+             "err_new_over_accuracy_bound": float((err_new / accuracy_bound).max()),
+             "err_orig_over_accuracy_bound": float((err_orig / accuracy_bound).max())}
+    ok = bool((gap <= order_bound).all() and (err_new <= accuracy_bound).all())
+    return ok, stats
+
+
 def reference_projection(x, wq, wk, wv, s, spec: LayerSpec, factor1, factor2, log_n=None, ssmax_s=None):
     """The #466 projection: (q, k, v) from x [T, dim], Wq/Wk [H d_qk, dim], Wv [H d_v, dim], scale s."""
     T = x.shape[0]

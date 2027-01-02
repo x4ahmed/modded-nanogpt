@@ -123,9 +123,9 @@ r192 would have to save >= ~1.1 s per run of GPU time to pay for its estimated l
 `track_1_short/portable/shared_qk.py` (paths, references, emulated kernels, cost model), `shared_qk_kernels.py`
 (Triton: split backward, quant_into), `tools/shared_qk_bench.py`, `tools/shared_qk_quality.py`,
 `tools/shared_qk_summary.py`, `tools/run_shared_qk_466.sh`, `tests/check_shared_qk.py` (GPU), `tests/test_shared_qk.py`
-(CPU, 14: references, every path against fp64 on emulated kernels, step lists, costs, shapes from the repo, the
+(CPU, 16: references, every path against fp64 on emulated kernels, step lists, costs, shapes from the repo, the
 schedule's microbatches, the quality math and committed results, the summary on a synthetic benchmark file). Suite
-65/65.
+67/67.
 
 ```bash
 bash tools/run_shared_qk_466.sh     # GPU checks, quick benchmark, full benchmark, summary (~40-60 min)
@@ -148,9 +148,11 @@ bash tools/run_shared_qk_466.sh     # GPU checks, quick benchmark, full benchmar
   (fp8 ~5.3%, hybrid and orig ~3.8%, bf16 ~0.3% on q, k, v, dX, weight gradients).
 - Failed 1: the SSMax slope gradient of the split kernel was not bit-identical to #466's whenever the QK gradient is
   written in bf16 (the other parts of those cases all passed): the bf16-output variant compiles to another kernel and
-  can sum in a different fp32 order. Now measured against fp64 (portable/shared_qk.ssmax_grad_reference): accepted only
-  if no less accurate than #466's kernel and within 2 (ceil(log2 T) + ceil(log2 d) + 2) 2^-24 sum|terms| of it; the
-  measured ratios are recorded. Every other check stays strict.
+  can sum in a different fp32 order. Now (portable/shared_qk.ssmax_grad_verdict, after a second review of 88356b1):
+  bit-equality passes; otherwise two independent per-head bounds relative to sum|terms| (ssmax_grad_reference, fp64):
+  within 2 (ceil(log2 T) + ceil(log2 d) + 2) 2^-24 of #466's kernel (summation order) and within
+  (ceil(log2 T) + ceil(log2 d) + 16) 2^-24 of fp64 (accuracy). The bitwise flag is informational, not part of the
+  verdict (88356b1 still counted it). The measured ratios are recorded. Every other check stays strict.
 - Failed 2: fp8 and hybrid did not compile with fullgraph=True: writing through views of fp8 buffers (g1[:, hv:],
   g1_t[hv:]) made inductor emit fp8 copy kernels with an fp8 NaN constant this Triton cannot build (get_fp8e4nv). The
   Triton kernels now take whole buffers and explicit column / row offsets (split backward: V at offset 0 of G1;

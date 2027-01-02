@@ -6,9 +6,9 @@
    SSMax, at a token count that is and one that is not a multiple of the kernels' 32-token block. fp8 QK and V gradients
    byte for byte (row and transposed), bf16 outputs against the same rounding, and the destination columns the kernel
    must not touch left as they were. The SSMax slope gradient must match bit for bit, or else (measured 2027-01-02:
-   the bf16-output variants compile to a different kernel and can sum in another fp32 order) it must be measured
-   against fp64: no less accurate than #466's kernel, and within an fp32 summation-order bound of it,
-   2 (ceil(log2 T) + ceil(log2 d) + 2) 2^-24 sum|terms| per head (portable/shared_qk.ssmax_grad_reference).
+   the bf16-output variants compile to a different kernel and can sum in another fp32 order) pass two independent
+   bounds: within an fp32 summation-order bound of #466's kernel and within an fp64 accuracy bound
+   (portable/shared_qk.ssmax_grad_verdict).
 2. quant_into against torch (strided source and destinations): bytes, allowing the rare one-code difference a
    different fp32 division rounding can make.
 3. orig: the step list against PackedFP8QKVFunction, the trainer's own autograd Function, bit for bit (q, k, v, dX,
@@ -29,6 +29,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 os.environ.setdefault("PORTABLE", "1")
+
+
+VERDICT_KEYS = ("dss", "qk_row", "qk_t", "qk_bf16", "v_row", "v_t", "v_bf16", "untouched")
+
+
+def split_case_ok(parts):
+    """A split-backward case passes when every verdict key it has is True (statistics are informational)."""
+    keys = [k for k in VERDICT_KEYS if k in parts]
+    return bool(keys) and "dss" in parts and all(parts[k] is True for k in keys)
 
 
 def main(argv=None):
@@ -87,17 +96,9 @@ def main(argv=None):
                     g1_t = None
                 dss = sk.norm_rope_backward(gq, gk, gv, qk, *factors, spec, log_n, inp.ssmax_s, inp.grad_scale,
                                             (g2, g2_t, qk_fp8), (g1, g1_t, v_fp8, 0))
-                parts = {"dss_bitwise": bool(torch.equal(dss, dss_ref))}
-                if not parts["dss_bitwise"]:
-                    g64, magnitude = sq.ssmax_grad_reference(qk, gq, *factors, spec, log_n, inp.ssmax_s)
-                    bound = 2 * (math.ceil(math.log2(T)) + math.ceil(math.log2(spec.qk_dim)) + 2) * 2.0 ** -24 * magnitude
-                    gap = (dss.double() - dss_ref.double()).abs()
-                    err_new, err_orig = (dss.double() - g64).abs(), (dss_ref.double() - g64).abs()
-                    parts["dss"] = bool((gap <= bound).all() and (err_new <= err_orig + bound).all())
-                    parts["dss_stats"] = {"gap_over_bound": float((gap / bound).max()),
-                                          "gap_over_magnitude": float((gap / magnitude).max()),
-                                          "err_new_over_magnitude": float((err_new / magnitude).max()),
-                                          "err_orig_over_magnitude": float((err_orig / magnitude).max())}
+                g64, magnitude = sq.ssmax_grad_reference(qk, gq, *factors, spec, log_n, inp.ssmax_s)
+                dss_ok, dss_stats = sq.ssmax_grad_verdict(dss, dss_ref, g64, magnitude, T, spec.qk_dim)
+                parts = {"dss": dss_ok, "dss_stats": dss_stats}
 
                 def codes(a, b):
                     d = (u8(a).int() - u8(b).int()).abs()
@@ -122,7 +123,7 @@ def main(argv=None):
                     parts["v_bf16_max_abs_diff"] = float((g1[:, :hv].float() - want.float()).abs().max())
                     parts["v_bf16_mismatch_share"] = float((g1[:, :hv] != want).float().mean())
                     parts["untouched"] = bool((g1[:, hv:] == 7.0).all())
-                ok = all(v for k, v in parts.items() if isinstance(v, bool))
+                ok = split_case_ok(parts)
                 entry = {"spec": spec.name, "tokens": T, "qk_fp8": qk_fp8, "v_fp8": v_fp8, "ok": bool(ok), "parts": parts}
                 report["split"].append(entry)
                 if not ok:
