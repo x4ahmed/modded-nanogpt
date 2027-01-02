@@ -101,3 +101,19 @@ layer's per-expert token shares (from the router counts) and the Frobenius norms
   noise. The next useful evidence is matched validation loss with a fresh control and both splits.
 - The #466 port on seed 1400: 3.297999 at 1,463 steps against the #464 port's 3.298781 +/- 0.000937 (5 seeds, 1,495
   steps); 830.9 s with the logging on.
+
+## Interim radius results on the RTX 5090
+
+Pool `georadius466-20270101T225520Z-1945325` on `experiment/geo-radius-466`. Each seed has a fresh
+1,463-step #466 control shared by both variants. Positive changes mean higher loss or longer runtime.
+These numbers come from the four supplied `PAIR_COMPLETE` lines.
+
+| Seed | Run order | Balanced Δloss | Balanced Δtime | Reverse Δloss | Reverse Δtime |
+|---|---|---:|---:|---:|---:|
+| 1400 | Reverse, control, balanced | +0.000435 | +3.444% | +0.000463 | +2.023% |
+| 1401 | Control, balanced, reverse | +0.000753 | +2.281% | +0.001139 | +0.991% |
+| Mean | | +0.000594 | +2.863% | +0.000801 | +1.507% |
+
+Both splits trail the control on both seeds. The two comparisons within a seed share a control.
+Seed 1402 puts the control last, completing the order rotation. To tie after three seeds, balanced
+needs a loss change of −0.001188 on 1402 and reverse needs −0.001602. Timing remains secondary.
