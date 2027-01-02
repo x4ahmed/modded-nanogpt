@@ -3,7 +3,8 @@
 Branch `experiment/geo-radius-466` from `experiment/rtx-466` 82ef865 (the #466 port, docs/rtx-466.md). Knob
 `RTX_GEO_RADIUS` = `off` (default, #466: 0.25 and 0.25) | `balanced` (up 0.1875, down 0.375) | `reverse` (up 0.3125,
 down 0.125). Proposed 2027-01-01 in an idea review, built at the user's request with both variants. Status: **built,
-CPU-tested; smoke passed 2027-01-01.** Pool not run yet.
+CPU-tested; smoke passed 2027-01-01. Pool stopped by the user after 2 of 5 seeds (2027-01-02): both
+variants worse, no gain.** See Result below.
 
 Smoke (2027-01-01 at 1ac200b, all pass): #466's Geo kernels match the fp64 reference on the RTX 5090 (worst error
 1.1e-5 of the update's size, tolerance 2e-3, all four gain cases); off, balanced and reverse each passed with their
@@ -64,3 +65,23 @@ Only if it ends with `SMOKE_SUMMARY all=pass` (15 runs, about 15 min each, about
 python -u tools/run_geo_radius_466.py --seeds 1400 1401 1402 1403 1404 2>&1 | tee logs/pool-georadius466.console.txt
 grep -h "^PAIR_COMPLETE" logs/pool-georadius466.console.txt
 ```
+
+## Result (2027-01-02, cf1002c, pool stopped by the user after seeds 1400-1401)
+
+Folder `logs/pairs/georadius466-20270101T225520Z-1945325` (cluster). Loss change against the same seed's fresh #466
+control, at 1,463 steps:
+
+| seed | balanced | reverse |
+|---|---|---|
+| 1400 | +0.44 mnat (+3.44% time) | +0.46 mnat (+2.02%) |
+| 1401 | +0.75 mnat (+2.28%) | +1.14 mnat (+0.99%) |
+| mean | +0.59 | +0.80 |
+
+- Both arms are worse on both seeds; pair noise is about 0.3-0.5 mnat, so neither is clearly outside it yet.
+- The direction check fails: balanced and reverse moved the same way, not opposite ways, so the up/down asymmetry
+  shows no effect; #466's equal 0.25 / 0.25 looks at or near the best split. Caveat: the two arms share one control
+  per seed, so a lucky control lifts both deltas.
+- Time changes are session noise (same kernels, no time effect expected).
+- The diagnostic (analysis/geo-stats-466) had already removed the arms' stated reason (output-scale noise is about
+  0.05% per step); what they tested was the up/down step-size shift. Verdict: closed, no gain.
+
