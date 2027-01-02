@@ -40,6 +40,7 @@ def _yarn_build_rows_kernel(freq_ptr, f1_ptr, f2_ptr, lo, hi, D: tl.constexpr, P
 
 from track_1_short.exact_levers import FA3_NO_SELECT
 from track_1_short.perf.kernels.qkv_rope import PackedFP8QKV, qk_norm_rope_forward
+from track_1_short.portable import qkv_diag
 from track_1_short.portable.config import PORTABLE
 
 # Record #360's FA3 build, patched to take unequal query/key and value head widths ((64, 128) and
@@ -249,6 +250,10 @@ class CausalSelfAttention(nn.Module):
         self.qk_dim = qk_dim
         self.v_dim = v_dim
         self.paired = paired
+        # RTX_QKV_DIAG (portable/qkv_diag.py): the validation forward adds x^T x of this layer's input here. None
+        # (the default) leaves the eval branch as it was; never in state_dict.
+        self.register_buffer("qkv_sigma", None, persistent=False)
+        self.register_buffer("qkv_count", None, persistent=False)
 
     def forward(
         self, x: Tensor, attn_args: AttnArgs, qk_w: Tensor, v_w: Tensor, o_w: Tensor,
@@ -290,6 +295,8 @@ class CausalSelfAttention(nn.Module):
                 q, k, v = q[None], k[None], v[None]
         else:
             # Validation (no_grad): a bf16 projection and the forward norm/rotary kernel.
+            if self.qkv_sigma is not None:
+                qkv_diag.accumulate(x[0], self.qkv_sigma, self.qkv_count)
             qkv_weight = sa_lambdas[0] * torch.cat((qk_w, v_w)).type_as(x)
             qkv = F.linear(x, qkv_weight)
             qk, v = qkv.split((2 * H * self.qk_dim, H * self.v_dim), dim=-1)

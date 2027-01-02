@@ -16,6 +16,13 @@ under PORTABLE and default to values sized for one 32 GB RTX 5090:
   RTX_WARMUP_RANKS       rank slices per warmup step (default 1: compiles every graph and exercises the
                          accumulation path; the warmup is untimed and its state is discarded).
   RTX_MAX_STEPS          stop after this many optimizer steps (smoke tests); the run then validates.
+  RTX_QKV_DIAG           1 to measure how far each attention layer's Q, K and V can be computed from one another
+                         (portable/qkv_diag.py, docs/qkv-share-466.md). Diagnostic only; default 0 = the base run.
+  RTX_QKV_DIAG_STEPS     mid-run points: 'stages' (default: step 0 and every stage end), 'final' (none), or a comma
+                         list of steps. The final model is always measured.
+  RTX_QKV_DIAG_BATCHES   validation chunks (RTX_VAL_SEQ_LEN tokens each) for the mid-run points and the merge test
+                         (default 8).
+  RTX_QKV_DIAG_SURGERY   the merge test after the final validation: full (default, 109 variants) | quick (4) | off.
 """
 import math
 import os
@@ -32,6 +39,17 @@ VAL_SEQ_LEN = int(os.environ.get("RTX_VAL_SEQ_LEN", "262144"))
 EVAL_CE_SLAB_ROWS = int(os.environ.get("RTX_EVAL_CE_SLAB_ROWS", "4096"))
 WARMUP_RANKS = int(os.environ.get("RTX_WARMUP_RANKS", "1"))
 MAX_STEPS = int(os.environ["RTX_MAX_STEPS"]) if os.environ.get("RTX_MAX_STEPS") else None
+if os.environ.get("RTX_QKV_DIAG", "0") not in ("0", "1"):
+    raise ValueError("RTX_QKV_DIAG must be 0 or 1")
+QKV_DIAG = os.environ.get("RTX_QKV_DIAG", "0") == "1"
+QKV_DIAG_STEPS = os.environ.get("RTX_QKV_DIAG_STEPS", "stages").strip()
+QKV_DIAG_BATCHES = int(os.environ.get("RTX_QKV_DIAG_BATCHES", "8"))
+QKV_DIAG_SURGERY = os.environ.get("RTX_QKV_DIAG_SURGERY", "full")
+if QKV_DIAG_STEPS not in ("stages", "final") and not all(s.strip().isdigit() for s in QKV_DIAG_STEPS.split(",")):
+    raise ValueError(f"RTX_QKV_DIAG_STEPS must be 'stages', 'final' or a comma list of steps, got {QKV_DIAG_STEPS!r}")
+if QKV_DIAG_SURGERY not in ("full", "quick", "off"):
+    raise ValueError(f"RTX_QKV_DIAG_SURGERY must be full, quick or off, got {QKV_DIAG_SURGERY!r}")
+assert QKV_DIAG_BATCHES >= 2, "the merge test's standard error needs at least two chunks"
 
 assert MAX_MICROBATCH_TOKENS % 2048 == 0, "microbatches are whole 2048-token units"
 assert NGRAM_DIVISOR >= 1 and NGRAM_DIVISOR & (NGRAM_DIVISOR - 1) == 0 and NGRAM_DIVISOR <= 2048

@@ -55,7 +55,7 @@ from track_1_short.config import (
 from track_1_short.data import cu_seqlens_rows
 from track_1_short.distributed import setup_distributed
 from track_1_short.exact_levers import LEVERS as EXACT_LEVERS, MLP_GRAD_IN_PLACE
-from track_1_short.model.gpt import ATTN_LAYERS, GPT, PAIRED_HEAD_LAYERS, layer_windows
+from track_1_short.model.gpt import ATTN_BANK_ORDER, ATTN_LAYERS, GPT, PAIRED_HEAD_LAYERS, layer_windows
 from track_1_short.model.moe import MOE_EXPERTS, MOE_HIDDEN, MOE_TOPK
 from track_1_short.model.prefix_prediction import build_prefix_table_bucket
 from track_1_short.ngram_table import (NGRAM_ADAM_PERIOD4_START, NGRAM_ADAM_PERIOD8_START, NGRAM_DIM, NGRAM_VOCAB_SIZE,
@@ -83,6 +83,7 @@ from track_1_short.portable.data import (
 from track_1_short.portable.grads import GradAccumulator
 from track_1_short.portable.kernel_checks import check_moe_kernels
 from track_1_short.portable.memory import MemoryReport, gib
+from track_1_short.portable.qkv_diag import QkvDiag
 from track_1_short.portable.sampled import PortableSampledSoftmax
 from track_1_short.portable.tables import LocalNgramTable, LocalTables, LocalValueEmbeds
 from track_1_short.sampled_softmax import ALL_CANDIDATE_COUNTS
@@ -249,6 +250,12 @@ def main():
            f"narrower attention backward windows as FlexAttention masks; steps {schedule.total_steps}", console=True)
 
     uncompiled = model
+    # RTX_QKV_DIAG: capture buffers in every attention layer's eval branch, before compile (portable/qkv_diag.py).
+    qkv = None
+    if rtx.QKV_DIAG:
+        assert args.val_loss_every == 0, "RTX_QKV_DIAG reads the final validation's sums: no intermediate validations"
+        qkv = QkvDiag.for_model(uncompiled, ATTN_BANK_ORDER, rtx.QKV_DIAG_STEPS, rtx.QKV_DIAG_BATCHES,
+                                rtx.QKV_DIAG_SURGERY, print0)
 
     def publish_moe():
         """The experts after moe_bank's update: quantized from the bank (one process owns every matrix), then the
@@ -380,6 +387,24 @@ def main():
         gc.freeze()
         gc.disable()
         uncompiled.limit_yarn_rebuild(max(rank_tokens))
+        if qkv is not None:
+            # The first validation chunks, kept on the GPU for every point (the same tokens each time); before the clock.
+            chunks = validation_batches(args.val_files, args.val_tokens, val_seq, staging)
+            qkv.begin(study, rates["name"], [next(chunks) for _ in range(rtx.QKV_DIAG_BATCHES)], schedule.boundaries,
+                      total_steps)
+            del chunks
+
+        def qkv_eval():
+            """Per-chunk mean validation loss of the diagnostic chunks: the eval graph at the current windows."""
+            cfg = training_manager.get_forward_args()
+            windows = layer_windows(cfg, False, uncompiled.num_layers)
+            losses = []
+            with torch.no_grad():
+                for batch in qkv.batches:
+                    masks, _ = build_layer_masks(batch.cum_seqlens, val_seq, *windows, ATTN_LAYERS, PAIRED_HEAD_LAYERS)
+                    losses.append(model(batch.inputs, batch.targets, batch.cum_seqlens, batch.ngram_ids, cfg,
+                                        window_masks=masks).mean())
+            return torch.stack(losses)
 
         training_time_ms = 0
         loss_window = torch.zeros((), dtype=torch.float32, device=device)
@@ -435,6 +460,20 @@ def main():
                 model.train()
                 torch.cuda.synchronize()
                 t0 = time.perf_counter()
+            if qkv is not None and not last_step and step in qkv.points:
+                # Off the clock: the bf16 expert replica and the full rotary tables, as a validation would have them,
+                # then the eval graph on the diagnostic chunks at the current windows.
+                torch.cuda.synchronize()
+                training_time_ms += 1000 * (time.perf_counter() - t0)
+                training_manager.optimizer.land_bf16_replicas()
+                uncompiled.complete_yarn_tables()
+                model.eval()
+                qkv.measure(step, qkv_eval)
+                uncompiled.cplm_diag.zero_()
+                model.train()
+                flush_log()
+                torch.cuda.synchronize()
+                t0 = time.perf_counter()
             if last_step:
                 break
 
@@ -467,6 +506,12 @@ def main():
         except Exception as error:  # noqa: BLE001
             print0(f"WARNING: spectral audit not saved: {error!r}", console=True)
         flush_log()
+        if qkv is not None:
+            # After the recorded result: the final model's point and the merge test (eval graph, final windows).
+            model.eval()
+            qkv.finish(step, qkv_eval, args.val_tokens)
+            model.train()
+            flush_log()
         del tail_averages, loader, canon_mask_builder
         gc.collect()
 
