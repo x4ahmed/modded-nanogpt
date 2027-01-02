@@ -83,21 +83,33 @@ def main(argv=None):
                     g1_t = None
                 dss = sk.norm_rope_backward(gq, gk, gv, qk, *factors, spec, log_n, inp.ssmax_s, inp.grad_scale,
                                             (g2, g2_t, qk_fp8), (g1[:, :hv], None if g1_t is None else g1_t[:hv], v_fp8))
-                ok = torch.equal(dss, dss_ref)
+                parts = {"dss": bool(torch.equal(dss, dss_ref))}
+
+                def codes(a, b):
+                    d = (u8(a).int() - u8(b).int()).abs()
+                    return {"mismatch_share": float((d != 0).float().mean()), "max_code_diff": int(d.max())}
                 if qk_fp8:
-                    ok &= torch.equal(u8(g2), u8(row[:, :qkf])) and torch.equal(u8(g2_t), u8(tr[:qkf]))
+                    parts["qk_row"] = bool(torch.equal(u8(g2), u8(row[:, :qkf])))
+                    parts["qk_t"] = bool(torch.equal(u8(g2_t), u8(tr[:qkf])))
                 else:
                     # bf16 QK gradient: the original rounds the same bf16 value to e4m3 (torch and Triton fp32
                     # divisions may round one element in 1e4 to the neighbouring code)
                     requant = (g2.float() / inp.grad_scale).to(torch.float8_e4m3fn)
-                    diff = (u8(requant).int() - u8(row[:, :qkf]).int()).abs()
-                    ok &= float((diff != 0).float().mean()) < 1e-4 and int(diff.max()) <= 1
+                    st_q = codes(requant, row[:, :qkf])
+                    parts["qk_bf16"] = st_q["mismatch_share"] < 1e-4 and st_q["max_code_diff"] <= 1
+                    parts["qk_bf16_stats"] = st_q
                 if v_fp8:
-                    ok &= torch.equal(u8(g1[:, :hv]), u8(row[:, qkf:])) and torch.equal(u8(g1_t[:hv]), u8(tr[qkf:]))
-                    ok &= bool((u8(g1[:, hv:]) == 0x55).all()) and bool((u8(g1_t[hv:]) == 0x55).all())
+                    parts["v_row"] = bool(torch.equal(u8(g1[:, :hv]), u8(row[:, qkf:])))
+                    parts["v_t"] = bool(torch.equal(u8(g1_t[:hv]), u8(tr[qkf:])))
+                    parts["untouched"] = bool((u8(g1[:, hv:]) == 0x55).all()) and bool((u8(g1_t[hv:]) == 0x55).all())
                 else:
-                    ok &= torch.equal(g1[:, :hv], gv.reshape(T, -1)) and bool((g1[:, hv:] == 7.0).all())
-                entry = {"spec": spec.name, "tokens": T, "qk_fp8": qk_fp8, "v_fp8": v_fp8, "ok": bool(ok)}
+                    want = gv.reshape(T, -1)
+                    parts["v_bf16"] = bool(torch.equal(g1[:, :hv], want))
+                    parts["v_bf16_max_abs_diff"] = float((g1[:, :hv].float() - want.float()).abs().max())
+                    parts["v_bf16_mismatch_share"] = float((g1[:, :hv] != want).float().mean())
+                    parts["untouched"] = bool((g1[:, hv:] == 7.0).all())
+                ok = all(v for k, v in parts.items() if isinstance(v, bool))
+                entry = {"spec": spec.name, "tokens": T, "qk_fp8": qk_fp8, "v_fp8": v_fp8, "ok": bool(ok), "parts": parts}
                 report["split"].append(entry)
                 if not ok:
                     failures.append(f"split {entry}")
@@ -204,9 +216,11 @@ def main(argv=None):
             report["compile"].append({"variant": variant, "rank": rank, "max_rel_diff": max(errs), "ok": ok})
         except Exception as error:  # noqa: BLE001
             ok = False
-            report["compile"].append({"variant": variant, "rank": rank, "error": repr(error)[:500], "ok": False})
+            import traceback
+            report["compile"].append({"variant": variant, "rank": rank, "error": repr(error)[:800],
+                                      "traceback_tail": traceback.format_exc()[-2000:], "ok": False})
         if not ok:
-            failures.append(f"compile {variant} r={rank}")
+            failures.append(f"compile {variant} r={rank} {report['compile'][-1].get('error', report['compile'][-1])}")
     print(f"SHARED_QK_CHECK compile {'ok' if all(e['ok'] for e in report['compile']) else 'FAIL'} "
           f"{[(e['variant'], e['rank'], round(e.get('max_rel_diff', -1), 5)) for e in report['compile']]}", flush=True)
 
@@ -214,7 +228,7 @@ def main(argv=None):
     Path(args.out).write_text(json.dumps(report, indent=1) + "\n")
     status = "pass" if not failures else "fail"
     for f in failures:
-        print(f"SHARED_QK_CHECK failure: {f}"[:600], flush=True)
+        print(f"SHARED_QK_CHECK failure: {f}"[:1500], flush=True)
     print(f"SHARED_QK_CHECK status={status} out={args.out}", flush=True)
     return 0 if not failures else 1
 
