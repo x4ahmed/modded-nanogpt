@@ -272,7 +272,9 @@ class TestMath(unittest.TestCase):
         s1, s2 = spd(6, 1), spd(6, 2)
         sums = {0: (s1 * 10, 10.0), 8: (s2 * 4, 4.0), 10: (s2 * 4, 4.0), 3: (s1 * 4, 4.0)}
         self.assertEqual(q.shared_input_groups(sums), [[8, 10]])     # 0 and 3: same S, other tokens: not shared
-        sums[10] = (s2 * 4 * (1 + 1e-6), 4.0)
+        sums[10] = (s2 * 4 * (1 + 6e-6), 4.0)                         # fp32 sums of one input in another order
+        self.assertEqual(q.shared_input_groups(sums), [[8, 10]])
+        sums[10] = (s2 * 4 * (1 + 1e-2), 4.0)
         self.assertEqual(q.shared_input_groups(sums), [])
 
 

@@ -515,8 +515,10 @@ def token_cos(x, b, new):
     return float(torch.nn.functional.cosine_similarity(t, m, dim=-1).mean())
 
 
-def shared_input_groups(sums, tol=1e-9):
-    """Layers whose second moments are identical (the same input): groups of two or more, in layer order."""
+def shared_input_groups(sums, tol=1e-4):
+    """Layers whose second moments are identical (the same input): groups of two or more, in layer order. The
+    compiled kernels sum the same input in different orders (layers 8 and 10 differed by 6e-6 of the largest entry in
+    the 2027-01-02 run, which a 1e-9 tolerance missed); different inputs differ at order one."""
     layers = sorted(sums)
     groups, used = [], set()
     for i, a in enumerate(layers):

@@ -293,6 +293,14 @@ First time layer 1 at ranks 128 and 192 including layout, QK normalization, rota
 If a candidate saves time, check its loss with V untouched, then train against a fresh matched #466
 control. Direct tying and the per-head correction tested here are different operations.
 
+Price check (an estimate from the measured layer-1 points, not a measurement): one stream left 1.2–1.8%
+unexplained in layer 1 cost +0.26 to +0.36 mnat (K → Q rank 64: 1.81%, +0.255; Q → K: 1.15%, +0.335;
+V → K: 1.29%, +0.358). A rank-128 Q/K code leaves 1.52% across both streams, so roughly +0.3 to +0.7 mnat.
+At #466's ~0.12 mnat per step and 579 ms per step on the port, 1 mnat is ~4.8 s, so the 1.58 s GEMM saving
+buys ~0.33 mnat before any integration cost. This is at or below break-even. Measuring it needs a rerun,
+because no full model snapshot was saved: add "qk" to `SURGERY_STACKS` in `portable/qkv_diag.py` and to
+`STACKS` in `tools/qkv_gemm_bench.py`.
+
 ### Missing cross-layer validation
 
 The automatic detector required a maximum relative second-moment difference of at most 1e-9.
@@ -300,6 +308,9 @@ The actual value on final fit tokens was 5.29e-6. The model explicitly reuses th
 input for layers 8 and 10, and all 8,192 sampled rows matched bit for bit at all six checkpoints.
 The small discrepancy in accumulated statistics is consistent with numerical differences, with
 no identified root cause. The launcher accepted 140 variants and skipped the 12 cross-layer loss tests.
+Fixed after the run: the detector now accepts differences up to 1e-4 of the largest entry (different inputs
+differ at order one). `tools/qkv_diag_nulls.py <run folder>` reproduces this section's inputs and the
+input-space null above (`nulls.txt`) from the saved files.
 
 The table recovers the planned errors offline using the source layer's moments, the best one-to-one
 head permutation on the fit split, then a sequential residual fit. Each independent column gives the

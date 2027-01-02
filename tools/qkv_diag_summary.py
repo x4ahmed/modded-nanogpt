@@ -6,6 +6,10 @@ Shares are the target's energy left unexplained, in percent (0 = computable from
 against its two controls: "ctrl" (a random source with the real source's output covariance: what any stream of that
 size explains by chance) and "own" (the target's own low-rank factorization at the same multiply-adds). Learned
 redundancy that could save time shows as merge well below both.
+
+Caution (2027-01-02 run): "ctrl" randomizes the source's directions after whitening by S, which removes what any two
+projections of the same anisotropic input share, so it overstates learned redundancy. tools/qkv_diag_nulls.py computes
+the fairer input-space null from the saved .pt files; read "ctrl" only next to it.
 """
 import argparse
 import json
