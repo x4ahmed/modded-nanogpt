@@ -1,5 +1,9 @@
 # Shared Q/K projection on the #466 port (`analysis/shared-qk-466`)
 
+**Status (2027-01-02)**. All RTX 5090 checks and benchmarks passed. No configuration covered its estimated loss
+cost in both timing modes. Hold training pending a decision on the dense BF16 control. Training speed, validation
+loss and 8xH100 transfer remain open.
+
 User request (2027-01-02), after the Q/K/V sharing diagnostic (`analysis/qkv-share-466`, docs/qkv-share-466.md):
 test whether Q and K share a learned low-dimensional subspace that can cut projection time at preserved quality.
 Hardware feasibility first, no training yet. Branch from `experiment/rtx-466` 82ef865 (the local baseline), worktree
@@ -51,8 +55,8 @@ the run's three microbatch sizes (16,384 / 20,480 / 24,576 tokens; 10,720 / 576 
 - **Per step**: each step captured alone; GPU ms, achieved GB/s and TFLOP/s from a first-order byte/FLOP model
   (`step_model`) against this GPU's measured copy bandwidth and large-GEMM rates: memory-, compute- or overhead-bound.
   An **ideal-fusion bound** per shared variant: Z quantize, dZ-into-G1, the Z->QK GEMM and the dZ GEMM fused into
-  neighbours, only their tensor-core time at the peak kept. Optimistic on purpose: if even this cannot beat orig, no
-  fusion can.
+  neighbours, only their tensor-core time at the peak kept. This models one optimistic fusion scenario. Other kernels and
+  memory access patterns can change the result.
 - **torch.profiler**: kernels per iteration and device time by kind (GEMM, QK-norm/rotary, quantize, fused
   elementwise, transpose, copy), and the idle share of the end-to-end time.
 - **Per optimizer step** (timed apart): the weight caches each path refreshes, s per run over 1,463 steps. Not
@@ -158,18 +162,23 @@ bash tools/run_shared_qk_466.sh     # GPU checks, quick benchmark, full benchmar
   Triton kernels now take whole buffers and explicit column / row offsets (split backward: V at offset 0 of G1;
   quant_into: dZ at column H d_v, and Z read from the packed [V|Z] output at column H d_v), so no fp8 view is passed.
 
-## Phase 1 results (2027-01-02, 6aa4ecc, RTX 5090, torch 2.10; run folder shared-qk-466-20270102T055357Z-1994872)
+## Phase 1 results (2027-01-02)
 
-All checks passed: split backward 18/18 (fp8 outputs byte-exact; bf16-output SSMax slope gradients differ from #466's
-only by summation order, at most 0.06% of the order bound, both kernels at <= 0.04% of the fp64 accuracy bound), orig
-steps = PackedFP8QKVFunction bit for bit on all 3 shapes, quant_into, compile 7/7; all 27 + 81 benchmark cases compiled
-(fullgraph) and finished 7 interleaved rounds (graph-mode spread cv <= 0.04). Accuracy vs fp64: orig and hybrid ~3.8%
-on q, k, v, dX and weight gradients, fp8 ~5.3% (SSMax slope gradient up to 14.8% vs 6.2% for orig), bf16 ~0.3%.
+Run `shared-qk-466-20270102T055357Z-1994872` used commit `6aa4ecc`, one RTX 5090, PyTorch 2.10.0+cu128
+and benchmark seed 0. The control reproduced the original #466 packed FP8 projection on all three shapes.
+The launcher completed 27 quick cases over two rounds and 81 full cases over seven interleaved rounds each,
+with full-graph compilation. Only the full benchmark contributes to the table.
 
-Projection path, forward + backward, seconds per run over all 7 attention layers (layer 10 reuses layer 8's x quantize):
+### Projection forward and backward
 
-| Variant | GPU only (CUDA graph) | saved | compiled, launched normally (the port) | saved |
-|---|---|---|---|---|
+Each entry estimates seconds for the seven attention layers over the 1,463-step schedule. For each shape, multiply
+the median over rounds by 10,720, 576 and 8,704 microbatches at 16,384, 20,480 and 24,576 tokens respectively,
+then sum across layers. Layer 10 reuses layer 8's quantized input. The summary subtracts one separately measured
+input quantization there. Positive savings favor the shared variant. These totals exclude attention, optimizer
+updates and the rest of the training step.
+
+| Variant | CUDA graph (s) | Saved (s) | Compiled (s) | Saved (s) |
+|---|---:|---:|---:|---:|
 | orig (#466) | 58.43 | | 104.85 | |
 | fp8 r128 | 54.14 | +4.29 | 128.42 | -23.57 |
 | fp8 r192 | 57.61 | +0.82 | 128.81 | -23.96 |
@@ -178,31 +187,42 @@ Projection path, forward + backward, seconds per run over all 7 attention layers
 | bf16 r128 | 58.75 | -0.32 | 62.85 | +42.00 |
 | bf16 r192 | 67.17 | -8.74 | 70.96 | +33.89 |
 
-- GPU time: only fp8 r128 saves clearly, +4.29 s per run (7% of the projection path, ~0.5% of the 848 s run): about
-  +0.56 s per half-V layer and +1.6 s per wide layer; the paired narrow layers gain nothing (+packed is slower still).
-  At ~4.8 s per mnat that buys ~0.9 mnat against an extrapolated loss of ~13.8 mnat (Phase 2, sum of the r128 layers).
-  Per layer none pays either (largest: layer 10 fp8 r128, +1.57 s ~ 0.33 mnat vs +3.5 estimated; layer 1 fp8 r192
-  saves +0.01 s). No case met the screening flag.
-- Bottleneck, GPU side: the projection GEMMs run at 290-330 of the measured 419 fp8 TFLOP/s (compute-bound); QK-norm,
-  rotary and the fused backward are memory-bound; the shared path adds three GEMMs at 100-220 TF (small K = r or small
-  N) and two ~5 us quantize kernels, which eat most of the arithmetic saving. Ideal-fusion ceiling (Z quantize, dZ
-  quantize, Z->QK and dZ GEMMs fused away, their tensor-core time kept; isolated, L2-warm steps, so optimistic): fp8
-  r128 +8.2 s, hybrid r128 +6.0 s, fp8 r192 +4.9 s, bf16 r128 +3.6 s per run: at most ~1.7 mnat, still far below the
-  estimated loss (it would pay only if the r192 estimate were ~6x too pessimistic).
-- Port: the #466 projection itself is host-bound: eager 0.98 ms per microbatch against 0.29 ms of kernels (56-76% GPU
-  idle, the host's issue time equals the wall time). fp8 and hybrid add selected_mm calls, each with a cuBLASLt plan
-  and heuristic query per call, and lose time. bf16's +42 s comes from leaving selected_mm for torch.mm, not from
-  sharing: the same swap on the unchanged projection (not measured, and not a variant to add without discussing) would
-  likely gain the same, and it does not transfer to the CUDA-graphed 8xH100 record, where host cost vanishes.
-- Per optimizer step: cache refresh 6-10 us per shape (<= 0.015 s per run). Optimizer cost for P/A/B not measured.
-- The compiled-mode profiler rows are not usable (one ~1 ms "kernel" per iteration, probably the compiled graph's GPU
-  range): the eager profiler and the graph timings carry the kernel analysis.
+**BF16 rank 128 won in compiled mode.** It reduced the isolated projection time by 40.1% and cost 0.32 s
+extra in CUDA graph replay. The difference between compiled and replay totals fell from 46.41 s to 4.10 s.
+Launch overhead plausibly matters. The FP8 path uses `selected_mm`, which plans some shapes through cuBLASLt
+and sends others directly to `torch._scaled_mm`. BF16 uses ordinary matrix multiplies. Both precision and
+factorization changed, so the 42.00 s saving cannot be attributed to sharing alone.
 
-Verdict (for the user): no layer, rank or precision passes on either GPU time or port time. The measured hardware
-ceiling (~0.9 mnat now, ~1.7 mnat with perfect fusion) is 8-15x below the extrapolated loss, so a training experiment is
-not recommended.
+**FP8 rank 128 won in CUDA graph replay.** It saved 7.34% of projection time. The wide layers 3 and 10
+contributed 1.64 s and 1.57 s. Each half-V layer saved 0.56 s, and the paired narrow layers were nearly flat.
+The extra three matrix multiplies and two quantization passes absorbed much of the arithmetic saving.
+Using packed V and Z on the paired layers improved compiled hybrid rank 128 to 98.39 s, but graph replay
+took 58.51 s. No packed variant changed the winner in either mode.
 
-## Status
+### What the timings support
 
-Phase 2 done (above). Phase 1 built and CPU-tested 2027-01-02; not yet run on a GPU. No training experiment until the
-user has judged the hardware numbers.
+- Across 60 layer, rank, precision and layout comparisons, five saved time in both modes. At the estimated
+  4.8 s per millinat, 14 cleared the estimated loss cost in compiled mode alone, all BF16. Zero cleared it
+  in graph replay. The 60 comparisons reuse timings from three shapes.
+- Layer 1 BF16 rank 128 saved 7.99 s compiled and 0.30 s in replay. Its estimated 0.633 millinat loss
+  would require a 3.04 s saving. FP8 rank 128 across all layers saved enough in replay for 0.89 millinats
+  versus 13.83 from adding the seven single-layer loss estimates. The latter extrapolates from a different
+  frozen-model intervention. Training and interactions between layers could change it.
+- The optimistic fusion model compares sums of isolated components, giving about 8.2 s for FP8 rank 128,
+  6.0 s for hybrid rank 128, 4.9 s for FP8 rank 192 and 3.6 s for BF16 rank 128. These are modeled savings.
+  Measured cache refresh took 0.027 to 0.046 s in total per schedule across the three shapes.
+- If pursued, the smallest informative test is to time unmodified FP8, dense BF16 and shared BF16 rank 128
+  in the same compiled training step on identical batches. Compare the two BF16 paths to isolate sharing
+  before spending a training run. No further variant has been approved.
+
+### Verification and limitations
+
+All 18 split-backward cases passed. Ten SSMax gradients matched bitwise and eight passed the numerical bounds.
+The largest non-exact difference was 0.056% of the summation-order bound. The summary's `byte-exact` label
+overstates this. All 27 accuracy checks, two quantization checks, three baseline checks and seven compiled
+comparisons passed. Q/K relative errors against each path's FP64 reference were 3.77 to 3.80% for the original
+and hybrid, 5.30 to 5.35% for shared FP8 and 0.28 to 0.29% for shared BF16.
+
+The median coefficient of variation across full cases was 0.10% in replay and 0.38% compiled. In all 81
+compiled profiles, summed profiler durations exceeded separately timed elapsed time. Discard the resulting
+negative idle percentages. The table uses CUDA event timings independently of those profiler sums.
