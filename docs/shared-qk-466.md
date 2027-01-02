@@ -123,13 +123,23 @@ r192 would have to save >= ~1.1 s per run of GPU time to pay for its estimated l
 `track_1_short/portable/shared_qk.py` (paths, references, emulated kernels, cost model), `shared_qk_kernels.py`
 (Triton: split backward, quant_into), `tools/shared_qk_bench.py`, `tools/shared_qk_quality.py`,
 `tools/shared_qk_summary.py`, `tools/run_shared_qk_466.sh`, `tests/check_shared_qk.py` (GPU), `tests/test_shared_qk.py`
-(CPU, 12: references, every path against fp64 on emulated kernels, step lists, costs, shapes from the repo, the
+(CPU, 13: references, every path against fp64 on emulated kernels, step lists, costs, shapes from the repo, the
 schedule's microbatches, the quality math and committed results, the summary on a synthetic benchmark file). Suite
-63/63.
+64/64.
 
 ```bash
 bash tools/run_shared_qk_466.sh     # GPU checks, quick benchmark, full benchmark, summary (~40-60 min)
 ```
+
+## Review fixes (2027-01-02, from a forwarded review of 6fc7038; all three confirmed in the code)
+
+- Gradient dtype: the benchmark's sa_lambdas[0] was a [1] tensor, which promotes the bf16 weight gradients (and their
+  accumulation reads) to fp32; the trainer's is 0-dim and keeps them bf16. Now 0-dim (a test checks the dtypes).
+- Coverage: a torch.compile failure only printed a warning. Compilation is now fullgraph=True (check and benchmark),
+  and the benchmark fails unless all cases (27 quick, 81 full) compiled and completed every round.
+- Shared input quantization: layers 8 and 10 read the same input, quantized once (by layer 8). Layer 10's times for
+  orig, fp8 and hybrid no longer include the x quantize (its measured step is subtracted), which had overstated the
+  bf16 variants' saving there; the all-layer totals sum layer by layer.
 
 ## Status
 

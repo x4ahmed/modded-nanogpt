@@ -120,6 +120,19 @@ def per_run_seconds(ms_by_tokens, counts, layers=1):
     return sum(ms_by_tokens[t] * n for t, n in counts.items()) / 1000 * layers
 
 
+def expected_cases(quick):
+    """Cases a complete benchmark measures: every variant of every shape at every size (27 per size)."""
+    return sum(len(variants_for(s)) for s in specs()) * (1 if quick else len(TOKENS))
+
+
+def x_reusers():
+    """Attention layers that reuse another layer's quantized input (gpt.py: every attention layer after layer 7 reads
+    norm(cache[7]), quantized once by the first of them): all of them but the first, (10,) on #466."""
+    c = gpt_constants()
+    late = [i for i in range(c["NUM_LAYERS"]) if i not in c["NO_ATTN_LAYERS"] and i > 7]
+    return tuple(late[1:])
+
+
 def variants_for(spec):
     from track_1_short.portable.shared_qk import CONFIGS
     out = [("orig", None)]
@@ -334,7 +347,7 @@ def main(argv=None):
                             # Every output and gradient is returned: an unused custom-op result would be removed.
                             st = sq.run_steps(s)
                             return (*sq.outputs(st, sp), st["dx"], *sq.weight_grads(v, st).values())
-                        cfn = torch.compile(body, dynamic=False)
+                        cfn = torch.compile(body, dynamic=False, fullgraph=True)
                         cfn()
                         cfn()
                         case["_cfn"] = cfn
@@ -408,7 +421,7 @@ def main(argv=None):
             a = torch.randn(L, spec.qk_rows // 2, r, device=dev, dtype=torch.bfloat16)
             b = torch.randn(L, spec.qk_rows // 2, r, device=dev, dtype=torch.bfloat16)
             w1 = torch.cat((w["v"], p), dim=1)
-            s = torch.ones(1, device=dev)
+            s = torch.ones((), device=dev)
             plans[("fp8", r)] = [cache_fn(w["v"], p), cache_fn(a, b)]
             plans[("hybrid", r)] = [cache_fn(w["v"], p)]
             plans[("bf16", r)] = [lambda w1=w1, s=s: (w1.float() * s).to(torch.bfloat16)]
@@ -419,10 +432,23 @@ def main(argv=None):
         del w, plans
         torch.cuda.empty_cache()
 
-    out = {"gpu": torch.cuda.get_device_name(dev), "torch": torch.__version__, "quick": args.quick, "peaks": ceilings,
+    failures = [f"compile {c['spec']} T={c['tokens']} {c['variant']} r={c['rank']}: {c['compile_error']}"
+                for c in results if "compile_error" in c]
+    if len(results) != expected_cases(args.quick):
+        failures.append(f"{len(results)} cases measured, expected {expected_cases(args.quick)}")
+    failures += [f"incomplete rounds {c['spec']} T={c['tokens']} {c['variant']} r={c['rank']}" for c in results
+                 if c["graph"] is None or c["graph"]["n"] != rounds
+                 or (not args.no_compile and (c["compiled"] is None or c["compiled"]["n"] != rounds))]
+    out = {"gpu": torch.cuda.get_device_name(dev), "torch": torch.__version__, "quick": args.quick, "failures": failures,
+           "x_reusers": list(x_reusers()), "peaks": ceilings,
            "microbatches": {str(k): v for k, v in counts.items()}, "steps_per_run": steps_per_run,
            "rounds": rounds, "replays": replays, "iters": iters, "cases": results, "cache_refresh": refresh}
     Path(args.out).write_text(json.dumps(out, indent=1) + "\n")
+    for f in failures:
+        print(f"SHARED_QK_BENCH failure: {f}"[:600], flush=True)
+    if failures:
+        print(f"SHARED_QK_BENCH status=fail failures={len(failures)} out={args.out}", flush=True)
+        sys.exit(1)
     print(f"SHARED_QK_BENCH done cases={len(results)} out={args.out}", flush=True)
 
 

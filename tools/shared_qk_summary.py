@@ -27,13 +27,17 @@ def load(path):
     return json.loads(Path(path).read_text()) if path and Path(path).exists() else None
 
 
-def per_run(bench, spec, variant, rank, mode):
-    """Seconds per run per layer of the shape, or None if a size or the mode is missing."""
+def per_run(bench, spec, variant, rank, mode, layer=None):
+    """Seconds per run for one layer of the shape, or None if a size or the mode is missing. A layer that reuses
+    another's quantized input (bench x_reusers: layer 10 reads layer 8's) does not pay the x quantize: its measured
+    x_quant step (graph time of the step alone, also taken off the compiled time) is subtracted."""
     counts = {int(k): v for k, v in bench["microbatches"].items()}
+    reuse = layer is not None and layer in bench.get("x_reusers", [])
     ms = {}
     for c in bench["cases"]:
         if c["spec"] == spec and c["variant"] == variant and c["rank"] == rank and c.get(mode):
-            ms[c["tokens"]] = c[mode]["median"]
+            x_quant = c["components"]["x_quant"]["ms"] if reuse and "x_quant" in c["components"] else 0.0
+            ms[c["tokens"]] = c[mode]["median"] - x_quant
     if set(ms) != set(counts):
         return None
     return per_run_seconds(ms, counts)
@@ -64,12 +68,14 @@ def deliverable(bench, quality, price, out):
         spec = shapes.get(layer)
         if spec is None:
             continue
-        og, oc = per_run(bench, spec, "orig", None, "graph"), per_run(bench, spec, "orig", None, "compiled")
+        og = per_run(bench, spec, "orig", None, "graph", layer)
+        oc = per_run(bench, spec, "orig", None, "compiled", layer)
         est = row["loss_extrapolation_mnat"]
         for variant, rank in variants:
             if rank != r or not any(c["spec"] == spec and c["variant"] == variant for c in bench["cases"]):
                 continue
-            ng, nc = per_run(bench, spec, variant, rank, "graph"), per_run(bench, spec, variant, rank, "compiled")
+            ng = per_run(bench, spec, variant, rank, "graph", layer)
+            nc = per_run(bench, spec, variant, rank, "compiled", layer)
             sg = None if og is None or ng is None else og - ng
             sc = None if oc is None or nc is None else oc - nc
             eg = None if sg is None else sg / price
@@ -176,25 +182,26 @@ def accuracy_table(check, out):
 
 def totals(bench, out):
     out.append("")
-    out.append("== 8. All seven attention layers, each with one variant everywhere (s per run of the projection path)")
-    shapes = {}
+    out.append("== 8. All seven attention layers, each with one variant everywhere (s per run of the projection path; "
+               f"layers {bench.get('x_reusers', [])} reuse an earlier layer's quantized input)")
+    layers = {}
     for c in bench["cases"]:
-        shapes[c["spec"]] = len(c["layers"])
+        for layer in c["layers"]:
+            layers[layer] = c["spec"]
     variants = sorted({(c["variant"], c["rank"]) for c in bench["cases"] if c["variant"] != "orig"}, key=str)
+
+    def total(variant, rank, mode):
+        vals = [per_run(bench, s, variant, rank, mode, layer) for layer, s in layers.items()]
+        return None if any(v is None for v in vals) else sum(vals)
     for mode in ("graph", "compiled"):
-        orig = [per_run(bench, s, "orig", None, mode) for s in shapes]
-        if any(v is None for v in orig):
+        o = total("orig", None, mode)
+        if o is None:
             continue
-        o = sum(v * shapes[s] for v, s in zip(orig, shapes))
         out.append(f"{mode:>8}: orig {o:.2f} s")
         for variant, rank in variants:
-            if "+packed" in variant:
-                continue
-            vals = [per_run(bench, s, variant, rank, mode) for s in shapes]
-            if any(v is None for v in vals):
-                continue
-            n = sum(v * shapes[s] for v, s in zip(vals, shapes))
-            out.append(f"          {variant:>6} r={rank}: {n:.2f} s ({o - n:+.2f} s saved)")
+            n = None if "+packed" in variant else total(variant, rank, mode)
+            if n is not None:
+                out.append(f"          {variant:>6} r={rank}: {n:.2f} s ({o - n:+.2f} s saved)")
 
 
 def main(argv=None):

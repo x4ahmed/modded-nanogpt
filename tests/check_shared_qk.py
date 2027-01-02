@@ -13,7 +13,7 @@
 4. accuracy: every variant against fp64 autograd of its own architecture (portable/shared_qk.accuracy), the shared
    weights chosen so orig computes the same function ([Wq; Wk] = W2 P). A variant fails only on a non-finite value or
    an error far beyond its precision (a wiring bug); the table is the deliverable.
-5. compile: torch.compile of each path against its eager run (inductor rounds the x quantization once instead of
+5. compile: torch.compile(fullgraph=True) of each path against its eager run (inductor rounds the x quantization once instead of
    twice, so a small tolerance).
 """
 import argparse
@@ -197,7 +197,7 @@ def main(argv=None):
             return (*sq.outputs(st, spec), st["dx"], *sq.weight_grads(v, st).values())
         try:
             torch._dynamo.reset()
-            got = torch.compile(body, dynamic=False)()
+            got = torch.compile(body, dynamic=False, fullgraph=True)()
             want = (*sq.outputs(eager, spec), eager["dx"], *sq.weight_grads(variant, eager).values())
             errs = [float((a.double() - b.double()).norm() / b.double().norm().clamp_min(1e-30)) for a, b in zip(got, want)]
             ok = max(errs) < 0.05

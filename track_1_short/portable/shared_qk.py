@@ -278,7 +278,8 @@ class Inputs:
     factor2: torch.Tensor
     log_n: torch.Tensor | None
     ssmax_s: torch.Tensor | None
-    qkv_scale: torch.Tensor         # [1] fp32, sa_lambdas[0]
+    qkv_scale: torch.Tensor         # 0-dim fp32, sa_lambdas[0] (0-dim as in the trainer: a [1] tensor would promote
+                                    # the bf16 weight gradients to fp32)
     x_scale: torch.Tensor           # [1] fp32, the static attention input scale
     grad_scale: torch.Tensor        # [1] fp32, the static attention gradient scale
     weights: dict                   # orig: qk_w, v_w; shared: w1, w2 (bf16 parameters)
@@ -551,7 +552,7 @@ def make_inputs(variant, spec: LayerSpec, tokens, rank=None, device="cpu", seed=
         log_n = (torch.log(pos.float()) - 5.5).to(device)
         ssmax_s = randn(H, std=0.05).float()
     inp = Inputs(spec, rank, x, grads, factors[0], factors[1], log_n, ssmax_s,
-                 qkv_scale=torch.tensor([scale], device=device), x_scale=torch.tensor([8.0 / FP8_MAX], device=device),
+                 qkv_scale=torch.tensor(scale, device=device), x_scale=torch.tensor([8.0 / FP8_MAX], device=device),
                  grad_scale=torch.tensor([1.0 / FP8_MAX], device=device), weights=weights)
     refresh_caches(variant, inp)
     for name, w in weights.items():

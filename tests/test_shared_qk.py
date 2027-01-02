@@ -136,6 +136,20 @@ class TestStepsAndCosts(unittest.TestCase):
             steps = sq.steps_for(v, sq.make_inputs(v, SPECS["half_v"], 16, 128), K)
             self.assertEqual(set(sq.step_model(v, SPECS["half_v"], 16, 128)), {n for n, _ in steps})
 
+    def test_gradient_dtypes_match_the_trainer(self):
+        """sa_lambdas[0] is 0-dim in the trainer: bf16 weight gradients (a [1] scale would promote them to fp32)."""
+        K = sq.EmulatedKernels()
+        for variant, rank in (("orig", None), ("fp8", 128), ("hybrid", 128), ("bf16", 128)):
+            inp = sq.make_inputs(variant, SPECS["half_v"], 32, rank)
+            self.assertEqual(inp.qkv_scale.dim(), 0)
+            st = sq.run_steps(sq.steps_for(variant, inp, K))
+            for name, t in sq.weight_grads(variant, st).items():
+                if name in ("qk_w", "v_w", "w1", "w2"):
+                    self.assertEqual(t.dtype, torch.bfloat16, f"{variant} {name}")
+            self.assertEqual(st["dx"].dtype, torch.bfloat16)
+            self.assertEqual(st["d_qkv_scale"].dtype, torch.float32)
+            self.assertTrue(all(v.dtype == torch.float32 for k, v in inp.caches.items() if k.startswith("acc_")))
+
     def test_macs(self):
         half, wide, narrow = SPECS["half_v"], SPECS["wide"], SPECS["narrow"]
         self.assertEqual(sq.projection_macs("orig", half), (512 + 256) * 512)
@@ -150,6 +164,8 @@ class TestStepsAndCosts(unittest.TestCase):
     def test_specs_match_the_model(self):
         from tools import shared_qk_bench as bench
         self.assertEqual(bench.check_specs(), [s.name for s in sq.specs_466()])
+        self.assertEqual((bench.expected_cases(True), bench.expected_cases(False)), (27, 81))
+        self.assertEqual(bench.x_reusers(), (10,))
 
 
 class TestQuality(unittest.TestCase):
@@ -212,6 +228,7 @@ def fake_bench():
     return {"gpu": "fake", "torch": "x", "quick": False, "rounds": 3, "replays": 5, "iters": 5,
             "peaks": {"copy_gbps": 1500.0, "fp8_tflops": 400.0, "bf16_tflops": 200.0, "graph_kernel_floor_us": 2.0},
             "microbatches": {str(k): v for k, v in counts.items()}, "steps_per_run": 1463, "cases": cases,
+            "x_reusers": [10], "failures": [],
             "cache_refresh": [{"spec": "wide", "variant": "orig", "rank": None, "layers": 2, "ms_per_step": 0.01,
                                "s_per_run": 0.0146}]}
 
@@ -239,3 +256,9 @@ class TestSummary(unittest.TestCase):
         counts = {16384: 10720, 20480: 576, 24576: 8704}
         orig = sum(0.2 * t / 16384 * n for t, n in counts.items()) / 1000
         self.assertIn(f"{orig:7.2f}", line)
+        # layer 10 reuses layer 8's quantized x: its orig time is the wide case minus the x_quant step (0.01 ms)
+        line10 = next(s for s in text.splitlines() if s.strip().startswith("10  128") and " fp8 " in s)
+        line3 = next(s for s in text.splitlines() if s.strip().startswith("3  128") and " fp8 " in s)
+        saved_x = 0.01 * sum(counts.values()) / 1000
+        g10, g3 = float(line10.split("|")[2].split()[0]), float(line3.split("|")[2].split()[0])
+        self.assertAlmostEqual(g3 - g10, saved_x, places=2)
